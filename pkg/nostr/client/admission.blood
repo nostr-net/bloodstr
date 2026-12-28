@@ -10,7 +10,7 @@ pub shareable service Admission default Admission.All {
     /// Whether to take a verified event the relay sent.
     fn event(relay: nostr.RelayUrl, event: nostr.Event) -> bool
     /// The event answering the relay's NIP-42 `challenge`, or `.None` to stay anonymous. It is
-    /// asked in a task of its own, so a slow signer holds up nothing else.
+    /// asked in a separate task on native transports and inline on a hosted transport.
     fn authenticate(relay: nostr.RelayUrl, challenge: str) -> Option<nostr.Event>
 }
 

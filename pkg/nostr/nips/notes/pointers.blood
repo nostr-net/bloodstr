@@ -10,6 +10,14 @@ pub fn relay_hint(tag: nostr.Tag, index: u64) -> Option<nostr.RelayUrl> {
     }
 }
 
+/// The author hint in field `index`. Some clients put a marker or nothing there.
+pub fn pubkey_hint(tag: nostr.Tag, index: u64) -> Option<nostr.PublicKey> {
+    match try tag.optional_public_key(index) {
+        .Ok(pubkey) => pubkey
+        .Err(_) => .None
+    }
+}
+
 /// The hint to write for `relays`: a tag holds one.
 pub fn first_relay(relays: [nostr.RelayUrl]) -> Option<nostr.RelayUrl> {
     if relays.is_empty() { .None } else { .Some(relays[0].clone()) }
@@ -19,7 +27,7 @@ pub fn first_relay(relays: [nostr.RelayUrl]) -> Option<nostr.RelayUrl> {
 pub fn event_pointer(tag: nostr.Tag, author_at: u64) -> nostr.nip19.Event fails { nostr.Error } {
     let relays: Vec<nostr.RelayUrl> = []
     if move relay_hint(tag, 2) is .Some(relay) { relays.push(relay) }
-    nostr.nip19.Event { id: tag.event_id(1)?, author: tag.optional_public_key(author_at)?, relays }
+    nostr.nip19.Event { id: tag.event_id(1)?, author: pubkey_hint(tag, author_at), relays }
 }
 
 /// The address a `[name, address, relay?]` tag points at.

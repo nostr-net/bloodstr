@@ -242,11 +242,11 @@ priv fn answers(mut r: FakeRelay, l: u64, message: nostr.ClientMessage) -> Vec<s
                 r.links[l].subscriptions.push(FakeSubscription { id: subscription_id.clone(), filters: filters.clone() })
             }
         }
-        .Count { subscription_id, filter } => {
+        .Count { subscription_id, filters } => {
             if !r.refuse_requests.is_empty() {
                 out.push(frame(.Closed { subscription_id: subscription_id.clone(), message: r.refuse_requests.clone() }))
             } else {
-                let count = [e.clone() for e in r.events if filter.matcher().matches(e)].len()
+                let count = matching(r.events.view_of(), filters.view_of()).len()
                 out.push(frame(.Count { subscription_id: subscription_id.clone(), count }))
             }
         }

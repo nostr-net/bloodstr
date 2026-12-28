@@ -23,7 +23,7 @@ layer Wallet.Fake: Wallet {
         nostr.nip47.Payment { preimage: "sent ${payment.amount} to ${payment.pubkey}" }
     }
     fn make_invoice(invoice: nostr.nip47.MakeInvoice) -> nostr.nip47.Invoice fails { Wallet.Error } {
-        nostr.nip47.Invoice { invoice: "lnbc1", amount: .Some(invoice.amount) }
+        nostr.nip47.Invoice { invoice: .Some("lnbc1"), amount: .Some(invoice.amount) }
     }
     fn lookup_invoice(lookup: nostr.nip47.LookupInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
         nostr.nip47.Transaction { payment_hash: lookup.payment_hash.clone() ?? "", created_at: nostr.Timestamp { secs: 1 } }
@@ -122,6 +122,75 @@ test "a request the wallet does not hear times out" {
         let uri = nostr.nip47.Uri.new(absent.public_key(), [url.clone()], app.duplicate())
         provide { Wallet.Live(move uri, .{ timeout: std.time.millis(20) }) } {
             assert (try Wallet.balance()) is .Err(e) && e == .TimedOut
+        }
+    }
+}
+
+priv layer Relays.LostReplies: nostr.Relays needs { nostr.Relays } {
+    fn receive(_id: u64, _deadline: Option<u64>) -> Option<nostr.Relays.Update> fails { nostr.Relays.Error } {
+        fail nostr.Relays.Error.Closed
+    }
+    ..
+}
+
+priv layer Relays.LostConfirmation: nostr.Relays needs { nostr.Relays } {
+    fn publish_to(_event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt fails { nostr.Relays.Error } {
+        let url = wallet_relay() catch { _ => fail nostr.Relays.Error.NoRelays }
+        fail nostr.Relays.Error.Failed { failures: [nostr.Relays.Failure { relay: url, refusal: .TimedOut }] }
+    }
+    ..
+}
+
+priv fn check_unknown_outcomes()
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { nostr.Error } {
+    let wallet = nostr.Keys.generate()?
+    defer wallet.wipe()
+    let app = nostr.Keys.generate()?
+    defer app.wipe()
+    let url = wallet_relay()?
+    let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+    let timeout = std.time.millis(0)
+    provide { Wallet.Live(move uri, .{ timeout, cipher: .Some(.Nip44) }), AuthPrompt.Ignore } {
+        assert (try Wallet.pay_invoice(.{ invoice: "lnbc1" })) is .Err(.TimedOut)
+        let remote = Remote { signer: wallet.public_key(), relays: [url], timeout }
+        assert (try ask(remote, app, .Ping)) is .Err(.TimedOut)
+    }
+}
+
+test "a failed publication with a lost confirmation leaves the outcome unknown" {
+    provide { WalletWorld, Relays.LostConfirmation } { check_unknown_outcomes()? }
+}
+
+test "losing the reply subscription after publication leaves the outcome unknown" {
+    provide { WalletWorld, Relays.LostReplies } { check_unknown_outcomes()? }
+}
+
+priv layer Relays.Deadline: nostr.Relays needs { nostr.Relays, std.sys.Clock } {
+    fn receive(_id: u64, deadline: Option<u64>) -> Option<nostr.Relays.Update> {
+        assert deadline == .Some(std.sys.Clock.now())
+        .None
+    }
+    ..
+}
+
+test "negative signing and wallet timeouts do not wait indefinitely" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Relays.Memory, AuthPrompt.Ignore } {
+        let timeout = std.time.Duration { ns: -1 }
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = wallet_relay()?
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        provide { Relays.Deadline, Wallet.Live(move uri, .{ timeout, cipher: .Some(.Nip44) }) } {
+            assert (try Wallet.balance()) is .Err(.TimedOut)
+            let remote = Remote { signer: wallet.public_key(), relays: [url.clone()], timeout }
+            assert (try ask(remote, app, .Ping)) is .Err(.TimedOut)
+            let invited: Result<(), nostr.Signer.Error> = try {
+                let pairing = invite_signer(app, relays: [url], timeout: timeout) { _ => () }?
+                drop_pairing(std.sync.Mutex.new(move pairing))
+            }
+            assert invited is .Err(.TimedOut)
         }
     }
 }
@@ -286,6 +355,18 @@ test "an unreadable notification is reported and the next one still arrives" {
     }
 }
 
+test "a wallet bridge does not report an unknown payment as a refusal" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [wallet_relay()?], nostr.Keys.generate()?)
+        defer uri.wipe()
+        let payment: nostr.nip47.Request = .PayInvoice(.{ invoice: "lnbc1" })
+        let event = payment.sign(uri, .Nip44)?
+        assert respond<nostr.nip47.Payment>(wallet, event, .PayInvoice, .Err(.TimedOut)).is_none()
+    }
+}
+
 // ---------------------------------------------------------------- replays
 
 test "a served wallet carries a request out once, and none made before it began" {
@@ -309,7 +390,7 @@ test "a served wallet carries a request out once, and none made before it began"
                 let old = nostr.Draft { kind: fresh.kind, content: fresh.content.clone(), tags: fresh.tags.clone(), created_at: .Some(at) }.sign(app)?
                 let last = request.sign(uri, .Nip44)?
                 for event in [old.clone(), fresh.clone(), fresh.clone(), last.clone()] {
-                    assert nostr.Relays.publish(event)?.is_accepted()
+                    nostr.Relays.publish(event)?
                 }
                 for expected in [fresh.id, last.id] {
                     let deadline = std.sys.Clock.now() + 5_000_000_000

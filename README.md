@@ -18,7 +18,7 @@ page's `WebSocket` and `window.nostr` in the browser.
 ```blood
 Package {
     name: "hello"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "nostr", source: .Git { url: "https://github.com/nostr-net/bloodstr.git", branch: "main", path: "pkg/nostr" }, caps: [.Clock, .Random] }
         Dep { name: "nostr.client", source: .Git { url: "https://github.com/nostr-net/bloodstr.git", branch: "main", path: "pkg/nostr/client" }, caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
@@ -63,7 +63,8 @@ test "greet publishes one note" {
     provide { std.sys.Host, nostr.Relays.Memory } {
         let keys = nostr.Keys.generate()?
         defer keys.wipe()
-        assert greet(keys)?[0].content == "Hello from Blood"
+        let notes = greet(keys)?
+        assert notes.len() == 1 && notes[0].content == "Hello from Blood"
     }
 }
 ```
@@ -82,7 +83,8 @@ one.
   provides something in memory.
 - **Connections live in a block.** `nostr.client.run` opens them, and closes them when its body ends. Nothing runs on
   behind your back.
-- **Errors are enums** that say what went wrong; secrets are linear, so the compiler refuses to forget wiping them.
+- **Errors** say what went wrong. Most are enums; `Store.Error` and `Outbox.Error` carry a kind and a detail.
+  `nostr.Keys` is linear: move it to a signer or wipe it when done.
 
 ## Packages
 
@@ -114,9 +116,11 @@ Usable on their own:
 
 ## Limits
 
-- **LMDB files** belong to one kind of process at a time: while a program using the C library has them open, bloodstr
-  reads them, but writes fail with `Busy`.
-- **SQLite deletions** scan the events of the same kind; replacing an event does not.
+- **LMDB files** can be read beside a C writer. By default writes fail with `Busy` while a C process has the
+  environment open. The `lmdb` package also has `Locking.ForeignReaders` for use beside C readers.
+- **SQLite deletions** can scan events of the same kind, or the whole table for a large batch.
+- **LMDB counts** read every event in the time range when the filter names no author, kind, ID or tag, because
+  expired events are left out.
 - **In browsers** the client needs JavaScript Promise Integration, and has no proxies.
 - **Without an operating system** `nostr` builds for `wasm32-unknown-unknown`; Blood 0.0.25 has no thumbv7 target.
 
@@ -132,7 +136,8 @@ Usable on their own:
 
 Of NIP-89 only the `client` tag is there.
 
-NIP-01 is the root of `nostr`; a NIP with rules or records of its own is `nostr.nipNN`.
+NIP-01 is the root of `nostr`. Most other NIPs have a `nostr.nipNN` namespace, with lowercase letters
+(`nostr.nipb7`). Some features live on the types they extend, such as NIP-40 expiration on `nostr.Event`.
 
 ## Contributing
 

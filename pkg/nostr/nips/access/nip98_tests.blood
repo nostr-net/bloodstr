@@ -27,9 +27,15 @@ test "the draft names URL, method and body hash" {
 }
 
 test "a header that is not a Nostr authorization is refused" {
-    for header in ["", "Test Nostr", "Nostr", "Nostr ", LOWERCASE, "Nostr !!!"] {
+    for header in ["", "Test Nostr", "Nostr", "Nostr ", "Nostr    ", "Nostr !!!", "Nostr A=", "Nostr AB", "Nostr é"] {
         assert refusal(header, "https://example.com/", .Get, 0)? == .Some(.MalformedHeader)
     }
+}
+
+test "HTTP accepts mixed case schemes, spaces and the unpadded NIP example" {
+    assert decode_header(LOWERCASE)? == decode_header(SNORT.replace("==", ""))?
+    let mixed = VALID.replace("Nostr ", "NoStR   ").replace("==", "")
+    assert refusal(mixed, "https://example.com/", .Get, 1742462605)? == .None
 }
 
 test "an oversized event is refused before decoding" {
@@ -58,6 +64,20 @@ test "an old authorization is refused" {
 test "a valid authorization names its signer" {
     let public_key = nostr.PublicKey.from_hex("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")?
     assert request("https://example.com", .Get)?.verify(VALID, nostr.Timestamp.from_secs(1742462605))? == public_key
+}
+
+test "clients that write the URL of a request differently are accepted" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            for written in ["https://example.com", "https://EXAMPLE.com:443/"] {
+                let draft = nostr.Draft { kind: .HttpAuth, tags: nostr.Tags.from_rows([["u", written.clone()], ["method", "GET"]])? }
+                let event = nostr.Signer.sign(move draft)?
+                let header = "Nostr ${std.enc.base64_str(std.json.encode(event), .Standard)}"
+                assert refusal(header, "https://example.com/", .Get, event.created_at.secs)? == .None
+                assert refusal(header, "https://example.com/api", .Get, event.created_at.secs)? == .Some(.UrlMismatch)
+            }
+        }
+    }
 }
 
 test "a signed authorization covers the request body" {

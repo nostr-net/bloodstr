@@ -86,6 +86,14 @@ test "only a local part and a host name make an identifier" {
     assert !accepts("alice@victim.example@evil.example")
 }
 
+test "DNS limits apply to each label and the whole name" {
+    let label = std.text.repeat("a", 63)
+    let domain = "$label.$label.$label.${std.text.repeat("b", 61)}"
+    assert accepts(domain)
+    assert !accepts("${domain}b")
+    assert !accepts("${label}b.example")
+}
+
 test "the URL is always the well-known one" {
     let id = Identifier.parse("alice@example.com")?
     assert "${id.url()}" == "https://example.com/.well-known/nostr.json?name=alice"
@@ -102,4 +110,11 @@ test "any identifier that is shown parses back" {
             .Err(_) => false
         }
     }
+}
+
+test "names and keys in capital letters are read" {
+    let id = Identifier.parse("Alice@example.com")?
+    assert id.name() == "Alice"
+    let document = "{\"names\":{\"Alice\":\"${std.text.ascii_upper_str(YUKI)}\"}}"
+    assert id.profile(document)?.public_key == nostr.PublicKey.from_hex(YUKI)?
 }

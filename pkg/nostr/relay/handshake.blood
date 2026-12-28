@@ -319,8 +319,6 @@ priv fn read_request(
                 out.push_str(response)
                 return send_answer(hub, mut task, i, move socket, raw, peer, move out, 0, after, deadline)
             }
-            .Refuse { why } =>
-                return refuse(hub, mut task, i, .Reading { socket, raw, peer, input, reads, deadline }, why),
         }
     }
 }

@@ -51,6 +51,32 @@ CREATE TABLE vanished_public_keys (
 ) WITHOUT ROWID;
 "#
 
+/// Additional records, separate from the tables and user_version shared with rust-nostr, and an index of the
+/// events that name an expiration, so that a count reads only those.
+priv const EVENT_RECORDS: str = r#"CREATE TABLE IF NOT EXISTS pending_deletions (
+    event_id BLOB NOT NULL,
+    pubkey BLOB NOT NULL,
+    PRIMARY KEY (event_id, pubkey)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS vanish_cutoffs (
+    pubkey BLOB PRIMARY KEY NOT NULL,
+    vanished_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_events_expiring ON events(pubkey, kind, created_at) WHERE instr(tags, '"expiration"') > 0;
+"#
+
+/// The shared `lists` table has no tie breaker: the ID of the list its time belongs to.
+priv const OUTBOX_RECORDS: str = r#"CREATE TABLE IF NOT EXISTS list_versions (
+    public_key_id INTEGER NOT NULL,
+    event_kind INTEGER NOT NULL,
+    event_created_at INTEGER NOT NULL,
+    event_id BLOB NOT NULL,
+    PRIMARY KEY (public_key_id, event_kind)
+) WITHOUT ROWID;
+"#
+
 priv const OUTBOX_SCHEMA: str = r#"PRAGMA user_version = 1; -- Schema version
 
 CREATE TABLE public_keys(

@@ -19,7 +19,7 @@ test "every kind of ID parses and prints back" {
     expect("osm:way:5013364", .OsmWay("5013364"))?
     expect("osm:relation:62422", .OsmRelation("62422"))?
     expect("iso3166:US-CA", .Country("US-CA"))?
-    expect("isbn:978-3-16-148410-0", .Book("978-3-16-148410-0"))?
+    expect("isbn:9783161484100", .Book("9783161484100"))?
     expect("podcast:guid:feed-guid", .PodcastFeed("feed-guid"))?
     expect("podcast:item:guid:episode-guid", .PodcastEpisode("episode-guid"))?
     expect("podcast:publisher:guid:publisher-guid", .PodcastPublisher("publisher-guid"))?
@@ -29,6 +29,31 @@ test "every kind of ID parses and prints back" {
     expect("ethereum:100:tx:0x98f7812be496f97f80e2e98d66358d1fc733cf34176a8356d171ea7fbbe97ccd", .BlockchainTransaction { chain: "ethereum", chain_id: .Some("100"), hash: "0x98f7812be496f97f80e2e98d66358d1fc733cf34176a8356d171ea7fbbe97ccd" })?
     expect("bitcoin:address:1HQ3Go3ggs8pFnXuHVHRytPCq5fGG8Hbhx", .BlockchainAddress { chain: "bitcoin", address: "1HQ3Go3ggs8pFnXuHVHRytPCq5fGG8Hbhx" })?
     expect("ethereum:100:address:0xd8da6bf26964af9d7eed9e03e53415d37aa96045", .BlockchainAddress { chain: "ethereum", chain_id: .Some("100"), address: "0xd8da6bf26964af9d7eed9e03e53415d37aa96045" })?
+}
+
+test "external identifiers use their canonical query keys" {
+    for pair in [
+        ("isbn:978-3-16-148410-0", "isbn:9783161484100"), ("geo:U4PR", "geo:u4pr"),
+        ("iso3166:us-ca", "iso3166:US-CA"), ("#ÄÖ", "#äö"), ("doi:10.123/ABC", "doi:10.123/abc"),
+        ("https://example.com/?q=%23#part", "https://example.com/?q=%23"),
+        ("isan:0000-0000-401A-0000-7-0000-0000-H", "isan:0000-0000-401A-0000-7"),
+        ("ethereum:1:address:0xAB", "ethereum:1:address:0xab"), ("bitcoin:tx:AB", "bitcoin:tx:ab"),
+    ] {
+        assert "${ExternalId.parse(pair.0)?}" == pair.1
+    }
+    assert nostr.internal.writes(Tag.Id { id: .Book("978-3-16-148410-0") }, ["i", "isbn:9783161484100"])
+}
+
+test "empty and malformed external identifiers are refused" {
+    for value in ["#", "geo:", "osm:way:x", "osm:node:", "isbn:", "ethereum::tx:ff", "ethereum:abc:address:0xab", "bitcoin:tx:", "bitcoin:tx:xyz"] {
+        assert (try ExternalId.parse(value)) is .Err(.InvalidTag { .. })
+    }
+}
+
+test "a chain whose IDs are not hex keeps them as written" {
+    for text in ["solana:tx:5VERv8NMvzbJMEkV8xnrLkEaWRtSz9CosKDYjCJjBRnb", "cosmos:cosmoshub-4:tx:AbC"] {
+        assert "${ExternalId.parse(text)?}" == text
+    }
 }
 
 test "a URL with a chain separator in its path stays a URL" {
@@ -74,7 +99,7 @@ test "i and k tags read and write back" {
 }
 
 test "any blockchain ID survives the round trip" {
-    let words = ["", "a", "tx", "address", "0xab", "1"]
+    let words = ["00", "a", "ff", "abcdef", "0xab", "1"]
     verify.property(name: "nip73_round_trip", trials: 200) { mut t =>
         let chain = ["bitcoin", "ethereum", "geo-chain"][t.pick(3)].clone()
         let chain_id: Option<str> = if t.pick(2) == 0 { .None } else { .Some(["1", "100", "10"][t.pick(3)].clone()) }

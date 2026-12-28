@@ -25,7 +25,7 @@ priv struct Dbs {
 }
 
 /// Opens every database, creating the missing ones.
-priv fn open_dbs(mut w: lmdb.WriteTxn) -> Dbs fails { lmdb.Error } {
+priv fn open_dbs(mut w: lmdb.WriteTxn, metadata: lmdb.Db) -> Dbs fails { lmdb.Error } {
     Dbs {
         events: w.as_read().main_db()
         ci: w.create_db("ci")?
@@ -39,16 +39,17 @@ priv fn open_dbs(mut w: lmdb.WriteTxn) -> Dbs fails { lmdb.Error } {
         deleted_ids_by_author: w.create_db("deleted-ids-by-author")?
         deleted_addresses: w.create_db("deleted-coordinates")?
         vanished: w.create_db("vanished-public-keys")?
-        metadata: w.create_db("metadata")?
+        metadata
     }
 }
 
 /// Opens the databases and brings them to [[DB_VERSION]]; `.Err` holds the version of files a
 /// newer version wrote.
 priv fn prepare(mut w: lmdb.WriteTxn) -> Result<Dbs, u64> fails { lmdb.Error } {
-    let dbs = open_dbs(mut w)?
-    let version = stored_version(w.as_read(), dbs)?
+    let metadata = w.create_db("metadata")?
+    let version = stored_version(w.as_read(), metadata)?
     if version > DB_VERSION { return .Err(version) }
+    let dbs = open_dbs(mut w, metadata)?
     if version == DB_VERSION { return .Ok(dbs) }
     // Version 2 added the kind index, version 3 the deletion records of unknown events.
     if version < 2 { index_kinds(mut w, dbs)? }
@@ -57,8 +58,8 @@ priv fn prepare(mut w: lmdb.WriteTxn) -> Result<Dbs, u64> fails { lmdb.Error } {
     .Ok(dbs)
 }
 
-priv fn stored_version(t: lmdb.ReadTxn, dbs: Dbs) -> u64 fails { lmdb.Error } {
-    let .Some(value) = t.get(dbs.metadata, DB_VERSION_KEY)? else { return 0 }
+priv fn stored_version(t: lmdb.ReadTxn, metadata: lmdb.Db) -> u64 fails { lmdb.Error } {
+    let .Some(value) = t.get(metadata, DB_VERSION_KEY)? else { return 0 }
     if value.len() != 8 { fail lmdb.Error.Corrupted }
     std.bytes.load_u64_le(value, 0)
 }
@@ -115,7 +116,8 @@ priv fn backfill_deletions(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } 
 priv fn clear_all(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
     // Clearing the main database removes every named one with it.
     w.clear(dbs.events)?
-    let created = open_dbs(mut w)?
+    let metadata = w.create_db("metadata")?
+    let created = open_dbs(mut w, metadata)?
     put_version(mut w, created, DB_VERSION)?
 }
 
@@ -202,10 +204,34 @@ priv fn mark_address_deleted(mut w: lmdb.WriteTxn, dbs: Dbs, address: nostr.Addr
     w.put(dbs.deleted_addresses, key.view_of(), value.view_of())?
 }
 
-priv fn is_vanished(t: lmdb.ReadTxn, dbs: Dbs, author: nostr.PublicKey) -> bool fails { lmdb.Error } {
-    t.get(dbs.vanished, author.bytes)?.is_some()
+/// The key of the metadata entry that bounds a request to vanish.
+priv fn vanish_key(mut key: std.bytes.Bytes, author: nostr.PublicKey) {
+    key.clear()
+    key.push_bytes(b"vanished-until:")
+    key.push_bytes(author.bytes)
 }
 
-priv fn mark_vanished(mut w: lmdb.WriteTxn, dbs: Dbs, author: nostr.PublicKey) fails { lmdb.Error } {
+/// The time up to which a vanished author is refused (NIP-62), `.None` when it did not vanish. The
+/// record in `vanished-public-keys` stays empty, as rust-nostr reads it, so the time is kept in the
+/// metadata; an author without one, as rust-nostr records them, is refused at any time.
+priv fn vanished_until(t: lmdb.ReadTxn, dbs: Dbs, author: nostr.PublicKey, mut key: std.bytes.Bytes) -> Option<u64>
+    fails { lmdb.Error }
+{
+    if t.get(dbs.vanished, author.bytes)?.is_none() { return .None }
+    vanish_key(mut key, author)
+    let .Some(value) = t.get(dbs.metadata, key.view_of())? else { return .Some(std.u64.MAX) }
+    if value.len() != 8 { fail lmdb.Error.Corrupted }
+    .Some(std.bytes.load_u64_le(value, 0))
+}
+
+priv fn mark_vanished(mut w: lmdb.WriteTxn, dbs: Dbs, author: nostr.PublicKey, until: u64, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    // Requests arrive in any order: the latest time stays.
+    if vanished_until(w.as_read(), dbs, author, mut key)? is .Some(at) && at >= until { return }
     w.put(dbs.vanished, author.bytes, "")?
+    let value = std.bytes.Bytes.with_capacity(8)
+    value.push_u64_le(until)
+    vanish_key(mut key, author)
+    w.put(dbs.metadata, key.view_of(), value.view_of())?
 }

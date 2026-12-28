@@ -26,7 +26,7 @@ pub fn Reaction.to_draft(r: Reaction) -> nostr.Draft {
     let draft = nostr.Draft { kind: .Reaction, content: r.content.clone() }
     let relay = nostr.internal.first_relay(r.target.relays)
     draft.tags.push(nostr.nip01.Tag.Event { id: r.target.id, relay: relay.clone(), author: r.target.author })
-    if r.address is .Some(address) {
+    if r.address is .Some(address) && address.is_valid() {
         draft.tags.push(nostr.nip01.Tag.Address { address: address.clone(), relay: relay.clone() })
     }
     if r.target.author is .Some(author) { draft.tags.push(nostr.nip01.Tag.PublicKey { pubkey: author, relay: relay.clone() }) }

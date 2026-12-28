@@ -1,0 +1,10 @@
+namespace nostr.browser
+
+test "only an absent handshake timeout disables the browser timer" {
+    assert handshake_ms(.None) == 0
+    assert handshake_ms(.Some(std.time.nanos(1))) == 1
+    assert handshake_ms(.Some(std.time.nanos(1_000_001))) == 2
+    assert handshake_ms(.Some(std.time.seconds(0))) == 1
+    assert handshake_ms(.Some(std.time.seconds(-1))) == 1
+    assert handshake_ms(.Some(std.time.Duration { ns: std.i64.MAX })) == 2_147_483_647
+}

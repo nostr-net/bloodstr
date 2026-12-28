@@ -25,6 +25,26 @@ test "a secret key to and from bech32" {
     assert back.public_key() == keys.public_key()
 }
 
+test "Nostr keys and IDs use Bech32, not Bech32m" {
+    let bytes: [u8; 32] = [1; 32]
+    let npub = bech32.encode("npub", bytes, .Bech32m)?
+    assert (try decode(npub)) is .Err(.Bech32 { .. })
+    assert (try nostr.PublicKey.parse(npub)) is .Err(.Bech32 { .. })
+    assert (try nostr.EventId.from_bech32(bech32.encode("note", bytes, .Bech32m)?)) is .Err(.Bech32 { .. })
+    match move (try nostr.Keys.parse(bech32.encode("nsec", bytes, .Bech32m)?)) {
+        .Ok(keys) => {
+            keys.wipe()
+            assert false
+        }
+        .Err(e) => assert e is .Bech32 { .. }
+    }
+}
+
+test "a note cannot carry nonzero trailing bits" {
+    let bad = "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpwut6lr"
+    assert (try decode(bad)) is .Err(.Bech32 { .. })
+}
+
 test "the public key of an nprofile" {
     assert nostr.PublicKey.from_bech32(NPROFILE)?.to_hex() == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
 }
@@ -46,6 +66,14 @@ test "decode an nprofile" {
     }
     assert entity == Entity.Profile(expected)
     assert encode(entity)? == NPROFILE
+}
+
+test "uppercase entities decode like their lowercase forms" {
+    for text in [NOTE, NEVENT, NPROFILE] {
+        let upper = std.text.ascii_upper_str(text)
+        assert decode(upper)? == decode(text)?
+        assert nostr.nip21.parse("nostr:$upper")? == decode(text)?
+    }
 }
 
 test "an nevent round trip" {
@@ -82,6 +110,24 @@ test "oversized record values are refused" {
     let url = "wss://relay.example.com/${"a".repeat(255)}"
     let event = Event { id: nostr.EventId { bytes: [1; 32] }, relays: [relay(url)?] }
     assert (try event.to_bech32()) is .Err(.TlvTooLong { .. })
+}
+
+test "an address identifier must be UTF-8" {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, b"\xff")?
+    push_tlv(mut out, AUTHOR, key(TEST_AUTHOR)?.bytes)?
+    push_kind(mut out, .LongFormTextNote)?
+    assert (try Address.from_bech32(write_bech32("naddr", out)?)) is .Err(.InvalidTlv)
+}
+
+test "only ASCII relay hints survive decoding" {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, key(TEST_AUTHOR)?.bytes)?
+    push_tlv(mut out, RELAY, "wss://example.com/雪")?
+    push_tlv(mut out, RELAY, b"wss://example.com/\xff")?
+    push_tlv(mut out, RELAY, "wss://example.com/good")?
+    let profile = Profile.from_bech32(write_bech32("nprofile", out)?)?
+    assert profile.relays == [relay("wss://example.com/good")?]
 }
 
 test "a kind out of range is refused" {

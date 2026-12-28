@@ -96,10 +96,9 @@ priv fn take_at(mut s: State, i: u64, mut taken: Vec<u64>) {
 
 /// The newest live pooled connection to `origin`, after dropping the ones idle too long.
 priv fn take_idle(state: std.sync.Mutex<State>, origin: str) -> Option<u64> needs { std.sys.Net } {
-    let now: u64 = std.sync.wait_clock_ns()
     let expired: Vec<u64> = []
     let found: Option<u64> = std.sync.Mutex.with(state, |mut s: State| -> Option<u64> {
-        // `since` is stamped outside the lock, so another task's can be a little ahead of `now`.
+        let now = std.sync.wait_clock_ns()
         while !s.idle.is_empty() && now.saturating_sub(s.idle[0].since) >= IDLE_NS { take_at(mut s, 0, mut expired) }
         loop (i: u64 = s.idle.len()) {
             if i == 0 { break .None }
@@ -131,7 +130,6 @@ priv fn put_idle(state: std.sync.Mutex<State>, origin: str, move wire: Wire) nee
             return
         }
     }
-    let now: u64 = std.sync.wait_clock_ns()
     let evicted: Vec<u64> = []
     std.sync.Mutex.with(state, |mut s: State| {
         let same: u64 = 0
@@ -145,7 +143,7 @@ priv fn put_idle(state: std.sync.Mutex<State>, origin: str, move wire: Wire) nee
             }
         }
         if s.idle.len() >= IDLE_TOTAL { take_at(mut s, 0, mut evicted) }
-        s.idle.push(Idle { origin: origin.clone(), raw, since: now })
+        s.idle.push(Idle { origin: origin.clone(), raw, since: std.sync.wait_clock_ns() })
     })
     for old in evicted { close_boxed_wire(old) }
 }

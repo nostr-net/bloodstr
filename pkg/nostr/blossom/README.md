@@ -36,7 +36,7 @@ test "a blob is uploaded and downloaded again" {
 - `Authorizer` decides what is signed. `Authorizer.None`, the default, signs nothing; `Authorizer.Signed` signs with the ambient `nostr.Signer`.
 - A server that wants payment fails with `.PaymentRequired`; pay, and pass the proof as `payment`.
 
-`http_tls.Live(.None)` reaches TLS 1.3 and 1.2 servers. The ambient `http.Client` must not follow redirects itself (no `http.Client.Redirects`): blob redirects are checked here, and authorization and payments never leave the server's HTTPS origin.
+`http_tls.Live(.None)` reaches TLS 1.3 and 1.2 servers. The ambient `http.Client` must not follow redirects itself (no `http.Client.Redirects`): blob redirects are checked here. Use an HTTPS server for authorization and payments. They go to the original URL even over plain HTTP, but only redirects within the original HTTPS origin keep them.
 
 Covers BUD-01 to BUD-12 as a client. BUD-13 (`PUT` and `POST /<sha256>`) and a server are not implemented.
 

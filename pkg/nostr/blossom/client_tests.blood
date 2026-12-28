@@ -166,6 +166,18 @@ test "media optimization may change the hash and size" {
     }
 }
 
+test "a media descriptor must name its own hash" {
+    let descriptor = stored()?
+    descriptor.url = nostr.Url.parse("https://cdn.example/wrong.png")?
+    let json = std.json.encode(descriptor)
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(201, json), reply(200, "[$json]")]) } {
+        assert (try upload_media(server()?, blob())) is .Err(.InvalidDescriptorUrl { .. })
+        // One odd entry does not make the whole listing unreadable.
+        assert list(server()?, author()?)?.len() == 1
+        assert Script.open_bodies() == 0
+    }
+}
+
 test "the descriptor answer is bounded with and without a content length" {
     let descriptor = stored()?
     for announced in [false, true] {
@@ -224,6 +236,7 @@ test "mirroring sends the blob's URL and metadata" {
                 ("X-Content-Length", "4"),
                 ("X-Content-Type", "application/octet-stream"),
                 ("X-cashu", "cashuBproof"),
+                ("Connection", "close"),
             ],
             .Json { data: "{\"url\":\"https://origin.example/$hash.bin\"}" },
         )?
@@ -255,7 +268,7 @@ test "an empty server list uploads nowhere" {
 
 priv fn legacy_options() -> Options {
     // Text whose Base64 differs between the alphabets, whatever the time and the keys.
-    Options { description: .Some("\u{fff}\u{fff}\u{fff}"), payment: .Some(PaymentProof { method: "cashu", proof: "cashuBproof" }) }
+    Options { description: .Some("\u{fff}\u{fff}\u{fff}") }
 }
 
 test "a signed upload or mirror that is rejected is sent once more with the same event in padded Base64" {
@@ -275,7 +288,6 @@ test "a signed upload or mirror that is rejected is sent once more with the same
                 let first = authorization_bytes(sent[0], .UrlNoPad)
                 assert !first.is_empty()
                 assert authorization_bytes(sent[1], .Standard) == first
-                assert header(sent[1], "X-Cashu") == .Some("cashuBproof")
                 assert body_text(sent[0]) == body_text(sent[1])
                 assert Script.open_bodies() == 0
             }
@@ -295,6 +307,21 @@ test "the legacy encoding is tried once, and only for signed requests the server
             let result = try upload(server()?, blob(), legacy_options())
             assert result is .Err(e) && e == .Refused { status, reason: .None }
             assert Script.sent().len() == 1
+        }
+    }
+}
+
+test "a request with a payment proof is never sent twice" {
+    for status in [400u16, 401, 404] {
+        for mirrored in [false, true] {
+            let replies: Vec<Reply> = [reply(status, ""), reply(201, std.json.encode(stored()?))]
+            provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted(move replies) } {
+                let paid = legacy_options()
+                paid.payment = .Some(PaymentProof { method: "cashu", proof: "cashuBproof" })
+                let result = if mirrored { try mirror(server()?, stored()?, paid) } else { try upload(server()?, blob(), paid) }
+                assert result is .Err(e) && e == .Refused { status, reason: .None }
+                assert Script.sent().len() == 1
+            }
         }
     }
 }
@@ -334,6 +361,15 @@ test "a 402 answer gives the payments the server takes" {
                 PaymentRequest { method: "lightning", request: "lnbc1invoice" },
             ],
         }
+    }
+}
+
+test "unrelated response headers are not payment methods" {
+    let pay = Reply { status: 402, headers: [("X-Request-Id", "a1"), ("X-Cashu", "creqArequest")] }
+    let unrelated = Reply { status: 402, headers: [("X-Content-Type-Options", "nosniff")] }
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([move pay, move unrelated]) } {
+        assert check_upload(server()?, blob_hash(), 4)? == .PaymentRequired([PaymentRequest { method: "cashu", request: "creqArequest" }])
+        assert (try check_upload(server()?, blob_hash(), 4)) is .Err(.InvalidPaymentRequest)
     }
 }
 
@@ -408,6 +444,21 @@ test "a report sends the signed event" {
         report(server()?, event)?
         let want = expected(.Put, "https://cdn.example/report", [("Content-Type", "application/json")], .Json { data: std.json.encode(event) })?
         assert Script.sent() == [want]
+    }
+}
+
+test "a report must be signed and name hashes in its x tags" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Scripted([]) } {
+        let tags = nostr.Tags.new()
+        tags.push_row(["x", blob_hash().to_hex(), "spam"])
+        let changed = signed(nostr.Draft { kind: .Reporting, tags: tags.clone() })?
+        changed.content = "different"
+        tags.push_row(["x", "not a hash", "spam"])
+        let malformed = signed(nostr.Draft { kind: .Reporting, tags })?
+        for event in [changed, malformed] {
+            assert (try report(server()?, event)) is .Err(.NotAReport)
+        }
+        assert Script.sent().is_empty()
     }
 }
 

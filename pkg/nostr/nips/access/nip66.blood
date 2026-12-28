@@ -75,9 +75,16 @@ pub struct Discovery {
 
 priv const NANOS_PER_MILLI: i64 = 1_000_000
 
-pub fn Discovery.to_draft(d: Discovery) -> nostr.Draft {
+priv fn relay_id(value: str) -> str fails { nostr.Error } {
+    if (try nostr.PublicKey.from_hex(value)) is .Ok(key) { return key.to_hex() }
+    let url = nostr.RelayUrl.parse(value) catch { _ => fail nostr.Error.InvalidTag { name: "d" } }
+    url.as_url().as_str().to_owned()
+}
+
+pub fn Discovery.to_draft(d: Discovery) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
-    tags.push_row(["d", d.relay])
+    let relay = relay_id(d.relay)?
+    tags.push_row(["d", relay])
     if d.network is .Some(network) { tags.push_row(["n", network.as_str()]) }
     for name in d.types { tags.push_row(["T", name]) }
     for nip in d.nips { tags.push_row(["N", nip]) }
@@ -89,7 +96,10 @@ pub fn Discovery.to_draft(d: Discovery) -> nostr.Draft {
         let value = "${if support.accepted { "" } else { "!" }}${support.kind.to_u16()}"
         tags.push_row(["k", value])
     }
-    for topic in d.topics { tags.push_row(["t", topic]) }
+    for topic in d.topics {
+        let lower = unicode.lowercase(topic)
+        tags.push_row(["t", lower])
+    }
     if d.geohash is .Some(geohash) { tags.push_row(["g", geohash]) }
     push_time(mut tags, "rtt-open", d.rtt_open)
     push_time(mut tags, "rtt-read", d.rtt_read)
@@ -99,6 +109,7 @@ pub fn Discovery.to_draft(d: Discovery) -> nostr.Draft {
 
 priv fn push_time(mut tags: nostr.Tags, name: str, round_trip: Option<std.time.Duration>) {
     let .Some(time) = round_trip else { return }
+    if time.ns < 0 { return }
     let millis = "${time.ns / NANOS_PER_MILLI}"
     tags.push_row([name, millis])
 }

@@ -95,6 +95,17 @@ priv fn wrapping(inner: nostr.Event) -> nostr.Event needs { std.sys.Clock, std.s
     nostr.Draft { kind: .GiftWrap, content }.sign(keys)?
 }
 
+test "the signature of a signed inner event is dropped" {
+    provide { std.sys.Host } {
+        let sender = alice()?
+        defer sender.wipe()
+        let inner = signed_by_alice(nostr.Draft { kind: .TextNote, content: "signed" })?
+        let content = nostr.nip44.encrypt(sender, public_key_of(bob()?), std.json.encode(inner))?
+        let seal = signed_by_alice(nostr.Draft { kind: .Seal, content })?
+        assert open_with(bob()?, wrapping(seal)?) == .Ok(Gift { sender: sender.public_key(), rumor: inner.into_rumor() })
+    }
+}
+
 test "a wrap around anything but an empty seal is refused" {
     provide { std.sys.Host } {
         let note = signed_by_alice(nostr.Draft { kind: .TextNote })?

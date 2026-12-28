@@ -37,10 +37,50 @@ test "a mute list keeps the order its entries were added in" {
     assert entries == nostr.Tags.from_rows([["p", PUBKEY], ["t", "nostr"], ["e", EVENT], ["word", "spam"]])?
 }
 
-test "private entries are encrypted to the author and read back" {
+test "private list entries are redacted when shown" {
+    let list = List { kind: .MuteList, private: nostr.internal.row(["word", "private-topic"]) }
+    assert !"$list".contains("private-topic")
+}
+
+test "muted words are lowercase" {
+    assert nostr.internal.writes(Tag.Word("ÄRGER"), ["word", "ärger"])
+}
+
+test "a forged list is refused before decryption" {
     provide { std.sys.Host } {
         let keys = nostr.Keys.generate()?
         let author = keys.public_key()
+        provide { nostr.Signer.Local(move keys) } {
+            let draft = List { kind: .MuteList, private: nostr.internal.row(["word", "private"]) }.to_draft()?
+            let forged = event_of(draft, author)
+            let refused = try {
+                let _ = List.parse(forged)?
+                false
+            } catch {
+                nostr.Signer.Error.Failed { cause: .IdMismatch } => true
+                _ => ?
+            }
+            assert refused
+        }
+    }
+}
+
+test "another author's message is not a private list" {
+    provide { std.sys.Host } {
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let content = nostr.nip44.encrypt(other, nostr.Signer.public_key()?, "[]")?
+            let event = nostr.Draft { kind: .MuteList, content }.sign(other)?
+            let read: Option<List> = try List.parse(event)
+            assert read.is_none()
+        }
+    }
+}
+
+test "private entries are encrypted to the author and read back" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
         provide { nostr.Signer.Local(move keys) } {
             let public = nostr.Tags.new()
             public.push(nostr.nip01.Tag.Identifier("friends"))
@@ -50,8 +90,8 @@ test "private entries are encrypted to the author and read back" {
             let draft = list.to_draft()?
             assert draft.kind == .FollowSet
             assert draft.tags == nostr.Tags.from_rows([["d", "friends"], ["p", PUBKEY]])?
-            assert !draft.content.is_empty() && !draft.content.contains("spam")
-            assert List.parse(event_of(draft, author))? == list
+            assert !draft.content.is_empty()
+            assert List.parse(nostr.Signer.sign(move draft)?)? == list
         }
     }
 }
@@ -75,7 +115,7 @@ test "private entries written with NIP-04 are still read" {
         let author = keys.public_key()
         provide { nostr.Signer.Local(move keys) } {
             let content = nostr.Signer.encrypt(author, "[[\"word\",\"spam\"]]", .Nip04)?
-            let list = List.parse(event_of(nostr.Draft { kind: .MuteList, content }, author))?
+            let list = List.parse(nostr.Signer.sign(nostr.Draft { kind: .MuteList, content })?)?
             assert list.private == nostr.Tags.from_rows([["word", "spam"]])?
         }
     }
@@ -87,8 +127,20 @@ test "content that is no private list fails" {
         let author = keys.public_key()
         provide { nostr.Signer.Local(move keys) } {
             let content = nostr.Signer.encrypt(author, "{}", .Nip44)?
-            let list: Option<List> = try List.parse(event_of(nostr.Draft { kind: .MuteList, content }, author))
+            let event = nostr.Signer.sign(nostr.Draft { kind: .MuteList, content })?
+            let list: Option<List> = try List.parse(event)
             assert list is .None
+        }
+    }
+}
+
+test "a set needs a public identifier" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let draft = try List { kind: .FollowSet }.to_draft()
+            assert draft is .Err(.Failed { cause: .MissingTag { .. } })
+            let bad = List { kind: nostr.Kind.from_u16(30007), public: nostr.internal.row(["d", "not a kind"]) }
+            assert (try bad.to_draft()) is .Err(.Failed { cause: .InvalidTag { .. } })
         }
     }
 }

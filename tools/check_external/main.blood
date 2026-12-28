@@ -19,7 +19,7 @@ impl Show for Error {
     }
 }
 
-priv const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+priv const CAPS: str = "[.Clock, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
 
 priv fn run(line: [str], cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
     let command = std.sys.command(line[0])

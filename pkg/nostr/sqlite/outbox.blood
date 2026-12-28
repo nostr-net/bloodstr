@@ -67,7 +67,7 @@ priv fn outbox_error(f: Failure) -> nostr.Outbox.Error {
 priv fn open_outbox(path: str) -> Connection
     needs { std.sys.Fs, std.sys.Random } fails { nostr.Outbox.Error }
 {
-    open_database(.Some(path.clone()), [OUTBOX_SCHEMA], true) catch { f => fail outbox_error(f) }
+    open_database(.Some(path.clone()), [OUTBOX_SCHEMA], true, OUTBOX_RECORDS) catch { f => fail outbox_error(f) }
 }
 
 priv fn in_outbox<T>(move result: Result<T, Failure>) -> T fails { nostr.Outbox.Error } {
@@ -134,7 +134,11 @@ priv fn save_key(mut db: bsqlite.Database, public_key: nostr.PublicKey) -> i64 n
 }
 
 priv fn save_relay(mut db: bsqlite.Database, url: nostr.RelayUrl) -> i64 needs { std.sys.Fs } fails { Failure } {
-    let text = url.as_str_without_trailing_slash().to_owned()
+    // Only an empty path is equivalent to `/` (RFC 6455 section 3).
+    let full: view str = url.as_url().as_str()
+    let text = if url.as_url().path() == "/" && url.as_url().query() is .None && !full.contains("#") {
+        url.as_str_without_trailing_slash().to_owned()
+    } else { full.to_owned() }
     let select = "SELECT id FROM relays WHERE url = ?1"
     if first_int(mut db, select, [bsqlite.OwnedVal.text(text)])? is .Some(id) { return id }
     let _ = change(mut db, "INSERT INTO relays (url) VALUES (?1) ON CONFLICT (url) DO NOTHING", [bsqlite.OwnedVal.text(text)])?
@@ -149,8 +153,15 @@ priv fn replace_list(mut db: bsqlite.Database, event: nostr.Event, list: nostr.O
     let kind = list.kind().to_u16().to_i64()
     let at = as_sql(event.created_at.secs)
     let stored = first_int(mut db, "SELECT event_created_at FROM lists WHERE public_key_id = ?1 AND event_kind = ?2", [.Int(key), .Int(kind)])?
-    if stored is .Some(newest) && newest > at { return }
+    if stored is .Some(newest) {
+        // NIP-01: of two lists of one second, the lower ID stays.
+        if newest > at { return }
+        if newest == at && exists(mut db, "SELECT 1 FROM list_versions WHERE public_key_id = ?1 AND event_kind = ?2 AND event_created_at = ?3 AND event_id <= ?4",
+            [.Int(key), .Int(kind), .Int(at), bsqlite.OwnedVal.blob(event.id.bytes)])? { return }
+    }
     let _ = change(mut db, "INSERT INTO lists (public_key_id, event_kind, event_created_at) VALUES (?1, ?2, ?3) ON CONFLICT (public_key_id, event_kind) DO UPDATE SET event_created_at = excluded.event_created_at", [.Int(key), .Int(kind), .Int(at)])?
+    let _ = change(mut db, "INSERT INTO list_versions (public_key_id, event_kind, event_created_at, event_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (public_key_id, event_kind) DO UPDATE SET event_created_at = excluded.event_created_at, event_id = excluded.event_id",
+        [.Int(key), .Int(kind), .Int(at), bsqlite.OwnedVal.blob(event.id.bytes)])?
     let replaced = match list {
         .ReadWrite => bit(.Read) | bit(.Write)
         .PrivateMessages => bit(.PrivateMessages)
@@ -224,7 +235,7 @@ priv fn pick(mut db: bsqlite.Database, key: i64, source: nostr.Outbox.Source, li
 {
     if limit == 0 { return }
     let taken: u64 = 0
-    each(mut db, "SELECT r.url FROM relays_per_user rpu CROSS JOIN relays r ON rpu.relay_id = r.id WHERE rpu.public_key_id = ?1 AND (rpu.bitflags & ?2) = ?2 ORDER BY rpu.received_events DESC, rpu.last_received_event DESC, rpu.relay_id", [.Int(key), .Int(bit(source))]) { st =>
+    each(mut db, "SELECT r.url FROM relays_per_user rpu CROSS JOIN relays r ON rpu.relay_id = r.id WHERE rpu.public_key_id = ?1 AND (rpu.bitflags & ?2) = ?2 ORDER BY rpu.received_events DESC, rpu.last_received_event DESC, rpu.id", [.Int(key), .Int(bit(source))]) { st =>
         try {
             if (try nostr.RelayUrl.parse(text_column(st, 0)?)) is .Ok(url) && allowed.permits(url) {
                 taken += 1

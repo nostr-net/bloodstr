@@ -50,7 +50,7 @@ pub layer Signer(proxy: Proxy): nostr.Signer needs { std.sys.Clock } {
 }
 
 priv fn account_of(proxy: Proxy, account: std.sync.Mutex<Option<nostr.PublicKey>>) -> nostr.PublicKey
-    fails { nostr.Signer.Error } {
+    needs { std.sys.Clock } fails { nostr.Signer.Error } {
     if account.with({ a => a }) is .Some(known) { return known }
     let hex = text_result(request(proxy, "get_public_key", "{}")?)?
     let asked = nostr.PublicKey.from_hex(hex) catch { _ => fail nostr.Signer.Error.BadResponse }

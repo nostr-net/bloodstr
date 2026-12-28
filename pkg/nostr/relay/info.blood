@@ -6,24 +6,31 @@ priv const CORS: str = "access-control-allow-origin: *\r\naccess-control-allow-h
 priv const PREFLIGHT: str = "HTTP/1.1 204 No Content\r\nconnection: close\r\n"
 
 /// The NIPs a relay implements by itself.
-priv const SUPPORTED_NIPS: [u16; 10] = [1, 9, 11, 40, 42, 45, 50, 62, 70, 77]
+priv const SUPPORTED_NIPS: [u16; 11] = [1, 9, 11, 13, 40, 42, 45, 50, 62, 70, 77]
 
 /// The answer to what has arrived of a request.
 priv enum Answer {
     Incomplete
     Send { response: str, after: After }
-    Refuse { why: str }
+}
+
+priv fn http_error(status: str, headers: str = "connection: close\r\n") -> Answer {
+    .Send { response: "HTTP/1.1 $status\r\n${headers}content-length: 0\r\n\r\n", after: .Close }
+}
+
+priv fn bad_request(why: str) -> Answer needs { std.Log } {
+    log(.Warn, "WebSocket handshake failed: $why")
+    http_error("400 Bad Request")
 }
 
 /// `seen` is how much of `input` an earlier call found incomplete.
-///
-priv fn answer_of(hub: Hub, input: [u8], seen: u64) -> Answer {
+priv fn answer_of(hub: Hub, input: [u8], seen: u64) -> Answer needs { std.Log } {
     let head: wsocket.RequestHead = match try wsocket.RequestHead.read(input, seen) {
         .Ok(read) => match read {
             .Some(head) => head.clone()
             .None => return .Incomplete
         }
-        .Err(e) => return .Refuse { why: "$e" }
+        .Err(e) => return bad_request("$e"),
     }
     if head.header("upgrade") is .None {
         if head.method == "OPTIONS" { return .Send { response: "$PREFLIGHT$CORS\r\n", after: .Close } }
@@ -34,7 +41,9 @@ priv fn answer_of(hub: Hub, input: [u8], seen: u64) -> Answer {
             .Some(response) => .Send { response: response.clone(), after: .Upgrade }
             .None => .Incomplete
         }
-        .Err(e) => .Refuse { why: "$e" }
+        .Err(.MissingHeader { name }) if name == "Sec-WebSocket-Version" =>
+            http_error("426 Upgrade Required", "connection: Upgrade, close\r\nupgrade: websocket\r\nsec-websocket-version: 13\r\n"),
+        .Err(e) => bad_request("$e"),
     }
 }
 
@@ -48,7 +57,14 @@ priv fn to_u32_capped(n: u64) -> u32 { std.num.min(n, std.u32.MAX.to_u64()).to_u
 /// The configured document, with the relay's own NIPs and limits where it names none.
 priv fn document(config: Config) -> nostr.nip11.Document {
     let info = config.info.clone()
-    if info.supported_nips is .None { info.supported_nips = .Some([nip for nip in SUPPORTED_NIPS]) }
+    let requires_work = (config.min_difficulty ?? 0) > 0
+    if info.supported_nips is .None {
+        let nips: Vec<u16> = []
+        for nip in SUPPORTED_NIPS {
+            if nip != 13 || requires_work { nips.push(nip) }
+        }
+        info.supported_nips = .Some(nips)
+    }
     if info.limitation is .None {
         let limits = config.limits
         info.limitation = .Some(nostr.nip11.Limitation {
@@ -59,7 +75,7 @@ priv fn document(config: Config) -> nostr.nip11.Document {
             max_subid_length: .Some(to_u32_capped(limits.max_subscription_id_bytes)),
             min_pow_difficulty: config.min_difficulty,
             auth_required: .Some(config.auth is .ReadAndWrite),
-            restricted_writes: .Some(config.owner is .Some(_)),
+            restricted_writes: .Some(config.owner is .Some(_) || requires_work),
         })
     }
     info

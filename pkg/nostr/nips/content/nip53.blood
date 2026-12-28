@@ -169,7 +169,25 @@ pub struct Activity {
 @derive(Copy, Eq, Show)
 pub enum Activity.Type { Stream, Space, Meeting }
 
-pub fn Activity.to_draft(x: Activity) -> nostr.Draft {
+priv fn Activity.validate(x: Activity) fails { nostr.Error } {
+    if x.type == .Stream { return }
+    let .Some(status) = x.status else { fail nostr.Error.MissingTag { name: "status" } }
+    if x.type == .Space {
+        if !(status is .Open | .Private | .Closed) { fail nostr.Error.InvalidTag { name: "status" } }
+        if x.room.is_none() { fail nostr.Error.MissingTag { name: "room" } }
+        if x.service.is_none() { fail nostr.Error.MissingTag { name: "service" } }
+        for person in x.people { if person.role == .Some(.Host) { return } }
+        fail nostr.Error.InvalidTag { name: "p" }
+    }
+    if !(status is .Planned | .Live | .Ended) { fail nostr.Error.InvalidTag { name: "status" } }
+    let .Some(space) = x.space else { fail nostr.Error.MissingTag { name: "a" } }
+    if space.address.kind != SPACE { fail nostr.Error.InvalidTag { name: "a" } }
+    if x.title.is_none() { fail nostr.Error.MissingTag { name: "title" } }
+    if x.starts.is_none() { fail nostr.Error.MissingTag { name: "starts" } }
+}
+
+pub fn Activity.to_draft(x: Activity) -> nostr.Draft fails { nostr.Error } {
+    x.validate()?
     let tags = nostr.Tags.new()
     tags.push_row(["d", x.identifier])
     push_text(mut tags, "room", x.room)
@@ -177,7 +195,7 @@ pub fn Activity.to_draft(x: Activity) -> nostr.Draft {
     push_text(mut tags, "title", x.title)
     push_text(mut tags, "summary", x.summary)
     push_url(mut tags, "image", x.image)
-    for hashtag in x.hashtags { tags.push_row(["t", hashtag]) }
+    for hashtag in x.hashtags { tags.push_row(["t", unicode.lowercase(hashtag)]) }
     push_url(mut tags, "streaming", x.streaming)
     push_url(mut tags, "recording", x.recording)
     push_url(mut tags, "service", x.service)
@@ -221,7 +239,8 @@ priv fn push_number(mut tags: nostr.Tags, name: str, value: Option<u64>) {
     }
 }
 
-/// Reads an activity; the first tag of a name wins, and tags that do not parse are skipped.
+/// Reads an activity; the first tag of a name wins, and tags that do not parse are skipped. What
+/// `to_draft` requires of a space or meeting is not asked of one that is read: many lack it.
 pub fn Activity.parse(event: nostr.Event) -> Activity fails { nostr.Error } {
     let type: Activity.Type = if event.kind == .LiveEvent {
         .Stream
@@ -275,6 +294,12 @@ priv fn url(tags: nostr.Tags, name: str) -> Option<nostr.Url> {
     (try nostr.Url.parse(value)).ok()
 }
 
+/// NIP-53 calls a presence's target a room; deployed clients name a stream (kind 30311) as often.
+priv fn check_activity(link: Link) fails { nostr.Error } {
+    let kind = link.address.kind
+    if kind != .LiveEvent && kind != SPACE && kind != MEETING { fail nostr.Error.InvalidTag { name: "a" } }
+}
+
 /// A listener in a space (kind 10312); a user is in one room at a time.
 @derive(Eq, Show)
 pub struct Presence {
@@ -283,7 +308,8 @@ pub struct Presence {
     pub hand: Option<bool> = .None
 }
 
-pub fn Presence.to_draft(p: Presence) -> nostr.Draft {
+pub fn Presence.to_draft(p: Presence) -> nostr.Draft fails { nostr.Error } {
+    check_activity(p.space)?
     let tags = nostr.Tags.new()
     tags.push(p.space.clone())
     if p.hand is .Some(hand) { tags.push_row(["hand", if hand { "1" } else { "0" }]) }
@@ -294,6 +320,7 @@ pub fn Presence.parse(event: nostr.Event) -> Presence fails { nostr.Error } {
     if event.kind != PRESENCE { fail nostr.Error.WrongKind { expected: PRESENCE, found: event.kind } }
     let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
     let presence = Presence { space: Link.parse(tag)? }
+    check_activity(presence.space)?
     match event.tags.value("hand") ?? "" {
         "1" => presence.hand = .Some(true)
         "0" => presence.hand = .Some(false)
@@ -311,7 +338,8 @@ pub struct Chat {
     pub reply: Option<nostr.EventId> = .None
 }
 
-pub fn Chat.to_draft(c: Chat) -> nostr.Draft {
+pub fn Chat.to_draft(c: Chat) -> nostr.Draft fails { nostr.Error } {
+    check_activity(c.activity)?
     let tags = nostr.Tags.new()
     tags.push(c.activity.clone())
     if c.reply is .Some(id) { tags.push(id) }
@@ -322,6 +350,7 @@ pub fn Chat.parse(event: nostr.Event) -> Chat fails { nostr.Error } {
     if event.kind != .LiveEventMessage { fail nostr.Error.WrongKind { expected: .LiveEventMessage, found: event.kind } }
     let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
     let chat = Chat { activity: Link.parse(tag)?, content: event.content.clone() }
+    check_activity(chat.activity)?
     if event.tags.find("e") is .Some(parent) { chat.reply = (try parent.event_id(1)).ok() }
     chat
 }

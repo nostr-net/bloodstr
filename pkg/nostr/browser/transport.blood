@@ -10,6 +10,16 @@ priv linear struct Socket {
     open: bool
 }
 
+priv fn timer_ms(timeout: std.time.Duration) -> u32 {
+    let ns = std.num.max(timeout.ns, 0).to_u64()
+    std.num.min((ns + 999_999) / 1_000_000, 2_147_483_647).to_u32()
+}
+
+priv fn handshake_ms(timeout: Option<std.time.Duration>) -> u32 {
+    // Page.open reserves zero for no deadline.
+    match timeout { .Some(limit) => std.num.max(timer_ms(limit), 1), .None => 0 }
+}
+
 /// The browser's `WebSocket` as the transport of `nostr.client`. A page cannot use a proxy. It
 /// sends the browser's headers, not those of `config`, and no pings: the browser answers those of
 /// relays itself.
@@ -19,11 +29,7 @@ pub layer Transport: nostr.client.Transport needs { Page } {
 
     fn connect(url: nostr.RelayUrl, config: wsocket.Config) -> wsocket.Conn fails { wsocket.Error } {
         if config.proxy.is_some() { fail wsocket.Error.Io { fault: std.sys.io_of(std.os.ENOTSUP, "a browser cannot use a proxy") } }
-        let ms: u64 = match config.handshake_timeout {
-            .Some(timeout) => std.num.min(timeout.ns.to_u64() / 1_000_000, 2_147_483_647)
-            .None => 0
-        }
-        let id = Page.open(url.as_str(), ms.to_u32())
+        let id = Page.open(url.as_str(), handshake_ms(config.handshake_timeout))
         let (conn, pipe) = wsocket.Conn.piped(config)
         // The closure cannot take the socket by value, so it takes it out of this slot.
         let slot: Option<Socket> = .Some(Socket { id, pipe, open: false })
@@ -37,9 +43,8 @@ pub layer Transport: nostr.client.Transport needs { Page } {
     fn turn(timeout: std.time.Duration) {
         // Outgoing first, so that what was queued goes out before anything is waited for.
         let sent = sockets.with { mut all => flush(mut all) }
-        let ms: u64 = if sent || timeout.ns <= 0 { 0 } else { std.num.min(timeout.ns.to_u64().saturating_add(999_999) / 1_000_000, 2_147_483_647) }
         // The lock is not held while the module is suspended.
-        let size = Page.next(ms.to_u32())
+        let size = Page.next(if sent { 0 } else { timer_ms(timeout) })
         while size > 0 {
             let event: Vec<u8> = Vec.filled(size.to_u64(), 0)
             Page.take(mut event)

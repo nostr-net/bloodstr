@@ -15,7 +15,9 @@ async function ask(getWindow, request) {
     const { method, args } = JSON.parse(request);
     try {
         const nostr = getWindow()?.nostr;
-        if (!(nostr instanceof Object)) return JSON.stringify({ missing: "window.nostr" });
+        if (!nostr || (typeof nostr !== "object" && typeof nostr !== "function")) {
+            return JSON.stringify({ missing: "window.nostr" });
+        }
         if (!method) return "{}";
         const path = method.split(".");
         const name = path.pop();

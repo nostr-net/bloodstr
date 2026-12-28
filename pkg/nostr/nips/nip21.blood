@@ -11,7 +11,7 @@ pub fn format(entity: nostr.nip19.Entity) -> str fails { nostr.Error } { "nostr:
 
 /// What follows the scheme.
 priv fn entity_of(uri: str) -> view str from { uri } fails { nostr.Error } {
-    if !uri.starts_with("nostr:") {
+    if !nostr.has_nostr_scheme(uri) {
         let scheme: view str = uri[..uri.find(":") ?? 0]
         fail nostr.Error.UnsupportedScheme { scheme: scheme.to_owned() }
     }
@@ -27,3 +27,9 @@ pub fn nostr.EventId.from_nostr_uri(uri: str) -> nostr.EventId fails { nostr.Err
 pub fn nostr.Address.to_nostr_uri(a: nostr.Address) -> str fails { nostr.Error } { "nostr:${a.to_bech32()?}" }
 /// Accepts a `nostr:` URI of an `naddr`.
 pub fn nostr.Address.from_nostr_uri(uri: str) -> nostr.Address fails { nostr.Error } { nostr.Address.from_bech32(entity_of(uri)?)? }
+
+namespace nostr
+
+priv fn has_nostr_scheme(text: str) -> bool {
+    text.len() >= 6 && std.bytes.eq_ignore_ascii_case(text, 0, 6, "nostr:")
+}

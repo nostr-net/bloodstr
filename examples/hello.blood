@@ -25,6 +25,7 @@ test "greet publishes one note" {
     provide { std.sys.Host, nostr.Relays.Memory } {
         let keys = nostr.Keys.generate()?
         defer keys.wipe()
-        assert greet(keys)?[0].content == "Hello from Blood"
+        let notes = greet(keys)?
+        assert notes.len() == 1 && notes[0].content == "Hello from Blood"
     }
 }

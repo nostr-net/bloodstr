@@ -28,7 +28,7 @@ impl Show for Error {
     fn show(x: Error, mut s: str) {
         match x {
             .InvalidUri => s.push("not a remote signer connection URI")
-            .MissingRelay => s.push("the connection URI names no relay")
+            .MissingRelay => s.push("the connection URI names no relay that can be used")
             .MissingSecret => s.push("the connection URI has no secret")
             .UnknownMethod { method } => s.push("unknown method `$method`")
             .InvalidParams { method } => s.push("invalid parameters of `$method`")
@@ -154,7 +154,7 @@ pub enum Request {
         metadata: Option<Metadata>
     }
     GetPublicKey
-    /// NIP-46 wants `created_at` to be set. `author` is the user's key as `pubkey` of the unsigned
+    /// A missing `created_at` takes the current time. `author` is the user's key as `pubkey` of the unsigned
     /// event: some signers refuse one without it, such as those built on rust-nostr.
     SignEvent { draft: nostr.Draft, author: Option<nostr.PublicKey> }
     Encrypt { cipher: nostr.Cipher, peer: nostr.PublicKey, plaintext: str }
@@ -204,7 +204,7 @@ priv struct UnsignedEvent {
 
 /// The request as sent under `id`. For a `connect` with a `bunker://` secret, add it with
 /// [[Secret.add_to]].
-pub fn Request.to_call(r: Request, id: str) -> Call {
+pub fn Request.to_call(r: Request, id: str) -> Call needs { std.sys.Clock } {
     let params: Vec<str> = match r {
         .Connect { signer, permissions, metadata } => {
             let described: str = match metadata { .Some(value) => std.json.encode(value), .None => "" }
@@ -219,7 +219,8 @@ pub fn Request.to_call(r: Request, id: str) -> Call {
         .GetPublicKey | .Ping | .SwitchRelays | .Logout => []
         .SignEvent { draft, author } => {
             let wire = UnsignedEvent {
-                kind: draft.kind, content: draft.content.clone(), tags: draft.tags.clone(), created_at: draft.created_at, pubkey: author,
+                kind: draft.kind, content: draft.content.clone(), tags: draft.tags.clone(),
+                created_at: .Some(draft.created_at ?? nostr.Timestamp.now()), pubkey: author,
             }
             [std.json.encode(wire)]
         }
@@ -248,7 +249,7 @@ pub fn Call.request(c: Call) -> Request fails { Error } {
         .SignEvent => {
             if c.params.is_empty() { fail .InvalidParams { method } }
             let wire = std.json.decode<UnsignedEvent>(c.params[0]) catch { bad => fail Error.Json { cause: bad } }
-            let draft = nostr.Draft { kind: wire.kind, content: wire.content.clone(), tags: wire.tags.clone(), created_at: wire.created_at }
+            let draft = nostr.Draft { kind: wire.kind, content: move wire.content, tags: move wire.tags, created_at: wire.created_at }
             .SignEvent { draft, author: wire.pubkey }
         }
         .Nip04Encrypt | .Nip44Encrypt => {
@@ -290,7 +291,7 @@ pub enum Response {
     Failed(str)
 }
 
-/// Keys, events and texts are not shown.
+/// Events, payloads and authentication URLs are not shown.
 impl Show for Response {
     fn show(x: Response, mut s: str) {
         match x {
@@ -301,7 +302,7 @@ impl Show for Response {
             .Decrypted(_) => s.push("Decrypted(<REDACTED>)")
             .Pong => s.push("Pong")
             .Relays(_) => s.push("Relays")
-            .AuthUrl(url) => s.push("AuthUrl($url)")
+            .AuthUrl(_) => s.push("AuthUrl(<REDACTED>)")
             .Failed(message) => s.push("Failed($message)")
         }
     }
@@ -380,16 +381,19 @@ pub fn Reply.to_event(r: Reply, keys: nostr.Keys, receiver: nostr.PublicKey) -> 
 /// Reads a request sent to `keys`; `event.pubkey` is the client.
 pub fn Call.from_event(event: nostr.Event, keys: nostr.Keys) -> Call fails { Error } {
     let json = open_event(event, keys)?
+    defer std.text.zeroize(mut json)
     std.json.decode<Call>(json) catch { bad => fail Error.Json { cause: bad } }
 }
 
 /// Reads a response sent to `keys`.
 pub fn Reply.from_event(event: nostr.Event, keys: nostr.Keys) -> Reply fails { Error } {
     let json = open_event(event, keys)?
+    defer std.text.zeroize(mut json)
     std.json.decode<Reply>(json) catch { bad => fail Error.Json { cause: bad } }
 }
 
-priv fn seal_event(json: str, keys: nostr.Keys, receiver: nostr.PublicKey) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn seal_event(move json: str, keys: nostr.Keys, receiver: nostr.PublicKey) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    defer std.text.zeroize(mut json)
     let content = nostr.nip44.encrypt(keys, receiver, json) catch { e => fail Error.Crypto { cause: e } }
     let tags = nostr.Tags.new()
     tags.push(receiver)
@@ -448,13 +452,14 @@ priv fn Secret.reveal(s: Secret) -> str {
     std.bytes.to_str(s.text.expose_bytes()) ?? ""
 }
 
-priv fn holds(s: Secret, text: str) -> bool { std.crypto.ct_eq(s.text.expose_bytes(), text) }
+priv fn holds(s: Secret, text: str) -> bool { !text.is_empty() && std.crypto.ct_eq(s.text.expose_bytes(), text) }
 
 /// Client of a `bunker://` connection: puts the secret into the `connect` request.
 pub fn Secret.add_to(s: Secret, mut call: Call) {
     if call.method != "connect" { return }
     if call.params.is_empty() { call.params.push("") }
     if call.params.len() == 1 { call.params.push("") }
+    std.text.zeroize(mut call.params[1])
     call.params[1] = s.reveal()
 }
 
@@ -466,6 +471,7 @@ pub fn Secret.opens(s: Secret, call: Call) -> bool {
 /// Client of a `nostrconnect://` connection: whether the response echoes the secret, without
 /// which anyone could have sent it.
 pub fn Secret.confirms(s: Secret, reply: Reply) -> bool {
+    if reply.error is .Some(message) && !message.is_empty() { return false }
     match reply.result { .Some(result) => holds(s, result), .None => false }
 }
 
@@ -486,20 +492,23 @@ pub fn BunkerUri.new(signer: nostr.PublicKey, move relays: Vec<nostr.RelayUrl>, 
     BunkerUri { signer, relays, secret: move secret }
 }
 
+/// Relays that are not valid URLs are left out, as long as one is left.
 pub fn BunkerUri.parse(text: str) -> BunkerUri fails { Error } {
     let (signer, query) = split_uri(text, BUNKER_SCHEME)?
     let relays: Vec<nostr.RelayUrl> = []
-    let secret: Option<str> = .None
+    let secret = ""
+    defer std.text.zeroize(mut secret)
     let at: u64 = 0
-    while next_param(query, mut at)? is .Some(param) {
+    loop {
+        let .Some(param) = next_param(query, mut at)? else { break }
         match param.key {
-            "relay" => relays.push(relay_url(param.value)?)
-            "secret" => secret = .Some(param.value.clone())
+            "relay" => if (try nostr.RelayUrl.parse(param.value)) is .Ok(relay) { relays.push(relay) }
+            "secret" => take_secret(mut secret, move param.value)?
             _ => {}
         }
     }
     if relays.is_empty() { fail .MissingRelay }
-    let held: Option<Secret> = match secret { .Some(value) => .Some(Secret.new(value)), .None => .None }
+    let held: Option<Secret> = if secret.is_empty() { .None } else { .Some(Secret.new(secret)) }
     BunkerUri { signer, relays, secret: move held }
 }
 
@@ -512,9 +521,9 @@ pub fn BunkerUri.to_uri(u: BunkerUri) -> std.crypto.Secret<Vec<u8>> {
         separator = "&"
         out.push("relay=")
         // Relay URLs go in as they are unless they would break the query.
-        let text: view str = relay.as_str_without_trailing_slash()
+        let text: view str = relay.as_str()
         if text.contains("&") || text.contains("#") || text.contains("%") || text.contains("+") {
-            std.url.encode_form(mut out, text.to_owned())
+            std.url.encode_form(mut out, text)
         } else {
             out.push(text)
         }
@@ -569,29 +578,32 @@ pub fn ConnectUri.new(
     ConnectUri { client, relays, secret, permissions, metadata }
 }
 
-/// Also reads the `metadata=` JSON of older clients, which wins over `name`, `url` and `image`.
+/// Relays that are not valid URLs are left out, as long as one is left. Also reads the `metadata=` JSON of older
+/// clients, which wins over `name`, `url` and `image`.
 pub fn ConnectUri.parse(text: str) -> ConnectUri fails { Error } {
     let (client, query) = split_uri(text, CONNECT_SCHEME)?
     let relays: Vec<nostr.RelayUrl> = []
     let permissions: Vec<Permission> = []
     let metadata = Metadata {}
     let blob: Option<Metadata> = .None
-    let secret: Option<str> = .None
+    let secret = ""
+    defer std.text.zeroize(mut secret)
     let at: u64 = 0
-    while next_param(query, mut at)? is .Some(param) {
+    loop {
+        let .Some(param) = next_param(query, mut at)? else { break }
         match param.key {
-            "relay" => relays.push(relay_url(param.value)?)
+            "relay" => if (try nostr.RelayUrl.parse(param.value)) is .Ok(relay) { relays.push(relay) }
             "perms" => permissions = parse_permissions(param.value)
             "name" => metadata.name = .Some(param.value.clone())
             "url" => metadata.url = .Some(web_url(param.value)?)
             "image" => metadata.image = .Some(web_url(param.value)?)
             "metadata" => blob = .Some(std.json.decode<Metadata>(param.value) catch { bad => fail Error.Json { cause: bad } })
-            "secret" => secret = .Some(param.value.clone())
+            "secret" => take_secret(mut secret, move param.value)?
             _ => {}
         }
     }
     if relays.is_empty() { fail .MissingRelay }
-    let .Some(secret) = move secret else { fail .MissingSecret }
+    if secret.is_empty() { fail .MissingSecret }
     if move blob is .Some(value) { metadata = move value }
     ConnectUri { client, relays, secret: Secret.new(secret), permissions, metadata }
 }
@@ -604,7 +616,7 @@ pub fn ConnectUri.to_uri(u: ConnectUri) -> std.crypto.Secret<Vec<u8>> {
         out.push(separator)
         separator = "&"
         out.push("relay=")
-        std.url.encode_form(mut out, relay.as_str_without_trailing_slash().to_owned())
+        std.url.encode_form(mut out, relay.as_str())
     }
     if u.metadata.name is .Some(name) {
         out.push("&name=")
@@ -650,14 +662,29 @@ impl Show for ConnectUri {
     }
 }
 
-/// The public key and query of a URI of the given scheme.
-priv fn split_uri(text: str, scheme: str) -> (nostr.PublicKey, str) fails { Error } {
-    let url = nostr.Url.parse(text) catch { _ => fail Error.InvalidUri }
-    if !std.text.eq_ignore_ascii_case(url.scheme(), scheme) { fail .InvalidUri }
-    let .Some(host) = url.host() else { fail .InvalidUri }
-    let key = nostr.PublicKey.from_hex(host.to_owned()) catch { _ => fail Error.InvalidUri }
-    let query: str = match url.query() { .Some(q) => q.to_owned(), .None => "" }
+/// The authority is just a key. Borrow the query so the URI secret is not copied.
+priv fn split_uri(uri: str, scheme: str) -> (nostr.PublicKey, view str) from { uri } fails { Error } {
+    // Pasted URIs come with line ends.
+    let text: view str = std.text.trim_view(uri)
+    let colon = text.find("://") catch { _ => fail Error.InvalidUri }
+    if !std.text.eq_ignore_ascii_case(text[..colon], scheme) { fail .InvalidUri }
+    let rest: view str = text[colon + 3..text.find("#") ?? text.len()]
+    let end = rest.find("?") ?? rest.len()
+    let host: view str = rest[..end]
+    if host.ends_with("/") { host = host[..host.len() - 1] }
+    let key = nostr.PublicKey.from_hex(host) catch { _ => fail Error.InvalidUri }
+    let query: view str = if end < rest.len() { rest[end + 1..] } else { "" }
     (key, query)
+}
+
+priv fn take_secret(mut secret: str, move value: str) fails { Error } {
+    // An empty `secret=` is no secret.
+    if value.is_empty() { return }
+    if !secret.is_empty() {
+        std.text.zeroize(mut value)
+        fail .InvalidUri
+    }
+    secret = move value
 }
 
 /// The next `key=value` of a query, form decoded.
@@ -669,19 +696,15 @@ priv fn next_param(query: str, mut at: u64) -> Option<std.url.Param> fails { Err
     .Some(param)
 }
 
-priv fn relay_url(text: str) -> nostr.RelayUrl fails { Error } {
-    nostr.RelayUrl.parse(text) catch { e => fail Error.Invalid { cause: e } }
-}
-
 priv fn web_url(text: str) -> nostr.Url fails { Error } {
     nostr.Url.parse(text) catch { e => fail Error.Invalid { cause: e } }
 }
 
 priv fn push_secret(mut out: str, secret: Secret) {
-    let text = secret.reveal()
     out.push("secret=")
-    std.url.encode_form(mut out, text)
-    std.text.zeroize(mut text)
+    let bytes = secret.text.expose_bytes()
+    std.text.reserve(mut out, 3 * bytes.len())
+    std.url.encode_form_bytes(mut out, bytes)
 }
 
 priv fn into_secret(move text: str) -> std.crypto.Secret<Vec<u8>> {

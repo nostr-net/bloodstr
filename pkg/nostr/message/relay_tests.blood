@@ -9,6 +9,12 @@ priv fn hinted(move hints: Vec<RelayMessage.Hint>) -> RelayMessage { .Eose { sub
 
 test "a valid notice" { assert relay_parse(r#"["NOTICE","Invalid event format!"]"#)? == .Notice("Invalid event format!") }
 
+test "whitespace separates words in relay message prefixes" {
+    for word in ["one\u{b}two", "one\u{a0}two", "one\u{3000}two"] {
+        assert RelayMessage.Prefix.parse("$word: reason").is_none()
+    }
+}
+
 test "invalid notices" {
     assert rejects(r#"["NOTICE"]"#)
     assert rejects(r#"["NOTICE": 404]"#)

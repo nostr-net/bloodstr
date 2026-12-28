@@ -6,7 +6,7 @@ priv fn dial_one(addr: str, port: u16, deadline: Option<u64>) -> std.os.Fd needs
     let target: std.sys.SocketAddr = try {
         std.sys.SocketAddr.parse(text)?
     } catch { std.Malformed { .. } => fail Fault.Connect { detail: "unusable address $addr" } }
-    if expired(deadline) { fail Fault.Timeout { phase: .Connect } }
+    check_deadline(deadline, .Connect)?
     let started: std.os.TcpConnectStart = try {
         std.sys.Net.connect_start(target)?
     } catch {
@@ -109,6 +109,7 @@ priv fn handshake13(move fd: std.os.Fd, roots: std.sync.Shared<tls.TrustStore>, 
     }
     let client: tls.Client = tls.Client.from_shared(name.clone(), std.sync.Shared.share(roots), ["http/1.1"], [])
     let initial: tls.io.Handshake = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    std.mem.volatile_zero(mut seed)
     client.close()
     loop (hs: tls.io.Handshake = initial) {
         let drive: tls.io.Drive = try {
@@ -181,10 +182,11 @@ priv fn anchors(state: std.sync.Mutex<State>) -> std.sync.Shared<tls.TrustStore>
 /// once; `tls12`'s downgrade sentinel check sends it back to 1.3 if it can do better.
 priv fn connect(state: std.sync.Mutex<State>, url: http.Url, origin: str, deadline: Option<u64>) -> Wire
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fault } {
+    check_deadline(deadline, .Connect)?
     let addrs: Vec<str> = try {
         http.HostLookup.resolve(url.host)?
     } catch { _ => fail Fault.Dns { host: url.host.clone() } }
-    if expired(deadline) { fail Fault.Timeout { phase: .Connect } }
+    check_deadline(deadline, .Connect)?
     if url.scheme is http.Scheme.Http { return Wire.Plain { fd: dial(addrs, url.port, deadline)? } }
     let name: tls.ServerName = try {
         tls.ServerName.parse(url.host)?

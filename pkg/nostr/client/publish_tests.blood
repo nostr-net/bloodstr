@@ -8,6 +8,23 @@ priv fn greet(keys: nostr.Keys) needs { nostr.Relays, std.sys.Clock, std.sys.Ran
     let _ = nostr.Relays.publish(note.sign(keys)?)?
 }
 
+test "withdrawing an unwritten event removes its frame without withdrawing another copy" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        let id = nostr.EventId { bytes: [7; 32] }
+        publication(mut r, 1, id)
+        publication(mut r, 2, id)
+        apply(mut r, .Withdraw { ticket: Ticket { id: 1 } }, 2 * SECOND)
+        assert sent(mut r) == ["[\"EVENT\"]"]
+        hear(mut r, ok_frame(id, true, ""))?
+        assert told(mut r) == ["accepted"]
+        publication(mut r, 3, id)
+        tick(mut r, 12 * SECOND, 0)
+        assert sent(mut r).is_empty()
+        assert told(mut r) == ["refused: the relay is unreachable: not sent before the deadline"]
+    }
+}
+
 test "the example program publishes to the configured relay" {
     provide { Virtual } {
         set_date()
@@ -70,8 +87,8 @@ test "an event a relay already has is accepted" {
             run(relays: [A]) { client =>
                 provide { Live(client) } {
                     let event = note(keys, "twice")?
-                    assert nostr.Relays.publish(event)?.is_accepted()
-                    assert nostr.Relays.publish(event)?.is_accepted()
+                    nostr.Relays.publish(event)?
+                    let _ = nostr.Relays.publish(event)?
                 }
             }?
         }
@@ -157,7 +174,7 @@ test "an event sent while the relay connects arrives once it is connected" {
             defer keys.wipe()
             run(relays: [A]) { client =>
                 assert status_of(client, A)? == .Connecting
-                provide { Live(client) } { assert nostr.Relays.publish(note(keys, "early")?)?.is_accepted() }
+                provide { Live(client) } { nostr.Relays.publish(note(keys, "early")?)? }
                 assert status_of(client, A)? == .Connected
             }?
             assert count_frames(net, A, "[\"EVENT\"")? == 1
@@ -177,9 +194,8 @@ test "a relay that does not answer times the publication out" {
             run(relays: [A], publish_timeout: .Some(seconds(3))) { client =>
                 provide { Live(client) } {
                     let started = now()
-                    let receipt = nostr.Relays.publish(note(keys, "x")?)?
-                    assert !receipt.is_accepted()
-                    assert receipt.refused[0].refusal is .TimedOut
+                    let published = try nostr.Relays.publish(note(keys, "x")?)
+                    assert published is .Err(.Failed { failures }) && failures[0].refusal is .TimedOut
                     assert now() - started >= 3_000_000_000
                     assert now() - started < 4_000_000_000
                 }
@@ -202,8 +218,8 @@ test "a relay that cannot be reached refuses at once after it failed repeatedly"
                 run_for(client, seconds(30))?
                 provide { Live(client) } {
                     let started = now()
-                    let receipt = nostr.Relays.publish(note(keys, "x")?)?
-                    assert receipt.refused[0].refusal is .Unreachable { .. }
+                    let published = try nostr.Relays.publish(note(keys, "x")?)
+                    assert published is .Err(.Failed { failures }) && failures[0].refusal is .Unreachable { .. }
                     assert now() == started
                 }
             }?
@@ -234,6 +250,26 @@ test "fetch merges the answers of the relays, newest first and each event once" 
                 }
                 run_for(client, seconds(1))?
                 assert count_frames(net, A, "[\"CLOSE\"")? == 2
+            }?
+        }
+    }
+}
+
+test "an empty filter set matches nothing without sending a malformed REQ" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let found = try nostr.Relays.fetch([])
+                    assert found is .Ok(events) && events.is_empty()
+                    let sub = nostr.Relays.subscribe([])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    assert next_of(mut sub)? is .None
+                    assert count_frames(net, A, "[\"REQ\"")? == 0
+                }
             }?
         }
     }
@@ -274,6 +310,42 @@ test "fetch keeps what one relay served when another refuses, and fails when all
                     let refused = try nostr.Relays.fetch([kind_filter(.TextNote)], .Some([url(B)?]))
                     assert refused is .Err(.Failed { failures }) && failures.len() == 1
                         && "${failures[0].refusal}" == "the relay refused: blocked: reads denied"
+                }
+            }?
+        }
+    }
+}
+
+test "a bare refusal message does not turn a failed fetch into success" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.refuse_requests = "reads denied" }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let result = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert result is .Err(.Failed { failures }) && failures[0].refusal is .Rejected { message, .. }
+                        && message == "reads denied"
+                }
+            }?
+        }
+    }
+}
+
+test "cancellation is not a successful empty fetch or zero count" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    scope {
+                        std.tasks.scope_token().cancel()
+                        assert (try nostr.Relays.fetch([kind_filter(.TextNote)])) is .Err(.Closed)
+                        assert (try nostr.Relays.count(kind_filter(.TextNote))) is .Err(.Closed)
+                    }
+                    assert nostr.Relays.count(kind_filter(.TextNote))? == 0
                 }
             }?
         }
@@ -385,6 +457,25 @@ test "a fetch that reaches its limit counts each event once" {
             }?
             run(relays: [A], max_fetched_events: 2) { client =>
                 provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 2 }
+            }?
+        }
+    }
+}
+
+test "simultaneous requests stay distinct even with repeating randomness" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), std.sys.Random.Fixed } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let first = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer first.close()
+                    let second = nostr.Relays.subscribe([kind_filter(.Reaction)])?
+                    defer second.close()
+                    assert content_of(next_of(mut first)?) == "<caught up>"
+                    assert content_of(next_of(mut second)?) == "<caught up>"
+                }
             }?
         }
     }

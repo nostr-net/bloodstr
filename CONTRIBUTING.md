@@ -8,13 +8,13 @@ You need Blood 0.0.25 (`BLOOD_VERSION` in [ci.yml](.github/workflows/ci.yml)); r
 |---|---|
 | `just precommit` | `blood check`, `blood lint`, `blood test`: all have to be clean |
 | `just check-external` | Checks every package as a dependency of a program outside this repository, where Blood is stricter |
-| `just check-wasm` | Builds the WebAssembly packages and runs them; needs Node 22 and Bun |
+| `just check-wasm` | Builds the WebAssembly packages and runs them; needs `wasm-ld`, Node 22 and Bun with JSPI |
 
-GitHub runs the first two for pull requests that change code. It does not run `just check-wasm`: run that yourself when
-a change can affect WebAssembly.
+GitHub runs the first two for pull requests to `main` that change code. The WebAssembly job runs only when started
+by hand. Run `just check-wasm` when a change can affect WebAssembly.
 
-While you work on one package, `blood test pkg/nostr/client` is enough. Tests run without network and on virtual time;
-the few that open real sockets are tagged `live`.
+While you work on one package, `blood test pkg/nostr/client` is enough. Many tests use virtual time and simulated
+sockets. Use `--skip-tag live` to skip the loopback tests tagged `live`.
 
 ## Conventions
 

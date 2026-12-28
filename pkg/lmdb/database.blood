@@ -38,25 +38,22 @@ pub enum Width {
 /// A database with one value per key.
 @derive(Copy)
 pub struct Db {
-    priv slot: u64
-    priv keys: Order
-    /// `.Lexical` except for a main database that C created with sorted duplicates.
-    priv values: Order
+    priv owner: u64
+    priv slot: u32
+    priv flags: u16
 }
 
 /// A database with a sorted set of values under each key.
 @derive(Copy)
 pub struct MultiDb {
-    priv slot: u64
-    priv keys: Order
-    priv values: Order
+    priv handle: Db
 }
 
 /// A `Db` ordered by the caller's comparator. Function values cannot be shared between tasks, so
 /// make it from the `Db` where it is used.
 @derive(Copy)
 pub struct OrderedDb {
-    priv slot: u64
+    priv handle: Db
     priv cmp: Compare
     priv dcmp: Compare
 }
@@ -69,17 +66,17 @@ pub struct OrderedMultiDb {
 
 /// The same database with keys ordered by `keys`. Order it the same way every time.
 pub fn Db.ordered_by(db: Db, keys: fn([u8], [u8]) -> std.Ordering) -> OrderedDb {
-    OrderedDb { slot: db.slot, cmp: .Custom(keys), dcmp: .Builtin(db.values) }
+    OrderedDb { handle: db, cmp: .Custom(keys), dcmp: .Builtin(value_order(db.flags)) }
 }
 
 /// The same database with keys ordered by `keys`; values keep the order it was created with.
 pub fn MultiDb.ordered_by(db: MultiDb, keys: fn([u8], [u8]) -> std.Ordering) -> OrderedMultiDb {
-    OrderedMultiDb { db: OrderedDb { slot: db.slot, cmp: .Custom(keys), dcmp: .Builtin(db.values) } }
+    OrderedMultiDb { db: db.handle.ordered_by(keys) }
 }
 
 /// The same database with each key's values ordered by `values`.
 pub fn OrderedMultiDb.values_ordered_by(db: OrderedMultiDb, values: fn([u8], [u8]) -> std.Ordering) -> OrderedMultiDb {
-    OrderedMultiDb { db: OrderedDb { slot: db.db.slot, cmp: db.db.cmp, dcmp: .Custom(values) } }
+    OrderedMultiDb { db: OrderedDb { dcmp: .Custom(values), ..db.db } }
 }
 
 /// Every handle: each operation on a database takes one.
@@ -93,11 +90,13 @@ pub trait MultiHandle {
 }
 
 impl DbHandle for Db {
-    fn ordered(db: Self) -> OrderedDb { OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+    fn ordered(db: Self) -> OrderedDb {
+        OrderedDb { handle: db, cmp: .Builtin(key_order(db.flags)), dcmp: .Builtin(value_order(db.flags)) }
+    }
 }
 
 impl DbHandle for MultiDb {
-    fn ordered(db: Self) -> OrderedDb { OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+    fn ordered(db: Self) -> OrderedDb { db.handle.ordered() }
 }
 
 impl DbHandle for OrderedDb {
@@ -110,7 +109,7 @@ impl DbHandle for OrderedMultiDb {
 
 impl MultiHandle for MultiDb {
     fn ordered_multi(db: Self) -> OrderedMultiDb {
-        OrderedMultiDb { db: OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+        OrderedMultiDb { db: db.ordered() }
     }
 }
 
@@ -210,7 +209,8 @@ priv fn grow_dbs(mut t: ReadTxn, slot: u64) {
 /// The record of the named database `name` in the main database.
 priv fn find_record(t: ReadTxn, name: str) -> Option<Tree> fails { Error } {
     let path: Path = empty_path()
-    if !descend(t, t.st.main, .Builtin(.Lexical), name, mut path)? { return .None }
+    if (t.st.main.flags & (MD_INTEGERKEY | MD_DUPSORT)) != 0 { fail .WrongDatabaseKind }
+    if !descend(t, t.st.main, .Builtin(key_order(t.st.main.flags)), name, mut path)? { return .None }
     let p: [u8] = page(t, path.pg[path.n - 1])?
     let n = node(p, path.ix[path.n - 1])?
     if (n.flags & (F_SUBDATA | F_DUPDATA)) != F_SUBDATA { fail .NotDatabase }
@@ -236,30 +236,38 @@ priv fn load_known(mut t: ReadTxn) {
 
 /// The tree of `db` as the transaction sees it.
 priv fn tree_of(t: ReadTxn, db: OrderedDb) -> Tree fails { Error } {
-    if db.slot == 0 { return t.st.main }
-    if db.slot < t.st.dbs.len() && t.st.dbs[db.slot].loaded { return t.st.dbs[db.slot].tree }
-    let name: str = db_name(t, db.slot)
-    let .Some(tree) = find_record(t, name)? else { fail .StaleDatabase }
+    if db.handle.owner != t.st.owner { fail .StaleDatabase }
+    let slot: u64 = db.handle.slot.to_u64()
+    let tree = if slot == 0 {
+        t.st.main
+    } else if slot < t.st.dbs.len() && t.st.dbs[slot].loaded {
+        t.st.dbs[slot].tree
+    } else {
+        let .Some(found) = find_record(t, db_name(t, slot))? else { fail .StaleDatabase }
+        found
+    }
+    if tree.flags != db.handle.flags { fail .StaleDatabase }
     tree
 }
 
 /// The writer's copy of the tree of `db`, to change and hand back to `store_tree`.
 priv fn load_tree(mut t: ReadTxn, db: OrderedDb) -> Tree fails { Error } {
-    if db.slot == 0 { return t.st.main }
-    grow_dbs(mut t, db.slot)
-    if !t.st.dbs[db.slot].loaded {
-        let tree: Tree = tree_of(t, db)?
-        t.st.dbs[db.slot] = DbState { loaded: true, dirty: false, tree }
+    let tree = tree_of(t, db)?
+    let slot: u64 = db.handle.slot.to_u64()
+    if slot != 0 {
+        grow_dbs(mut t, slot)
+        if !t.st.dbs[slot].loaded { t.st.dbs[slot] = DbState { loaded: true, dirty: false, tree } }
     }
-    t.st.dbs[db.slot].tree
+    tree
 }
 
 priv fn store_tree(mut t: ReadTxn, db: OrderedDb, tree: Tree) {
-    if db.slot == 0 {
+    let slot: u64 = db.handle.slot.to_u64()
+    if slot == 0 {
         t.st.main = tree
     } else {
-        t.st.dbs[db.slot].tree = tree
-        t.st.dbs[db.slot].dirty = true
+        t.st.dbs[slot].tree = tree
+        t.st.dbs[slot].dirty = true
     }
 }
 
@@ -291,7 +299,7 @@ priv fn open_or_create(mut t: ReadTxn, name: str, bits: u16) -> (u64, Tree) fail
     tree_write(tree, mut record)
     let main: Tree = t.st.main
     mark_changed(mut t)
-    tree_put(mut t, mut main, .Builtin(.Lexical), name, record.view_of(), F_SUBDATA) catch {
+    tree_put(mut t, mut main, .Builtin(key_order(main.flags)), name, record.view_of(), F_SUBDATA) catch {
         e => {
             t.st.failed = true
             fail e
@@ -302,38 +310,38 @@ priv fn open_or_create(mut t: ReadTxn, name: str, bits: u16) -> (u64, Tree) fail
     (slot, tree)
 }
 
-priv fn single(slot: u64, tree: Tree) -> Db fails { Error } {
+priv fn single(t: ReadTxn, slot: u64, tree: Tree) -> Db fails { Error } {
     if (tree.flags & MD_DUPSORT) != 0 { fail .WrongDatabaseKind }
-    Db { slot, keys: key_order(tree.flags), values: .Lexical }
+    Db { owner: t.st.owner, slot: slot.to_u32(), flags: tree.flags }
 }
 
-priv fn multi(slot: u64, tree: Tree) -> MultiDb fails { Error } {
+priv fn multi(t: ReadTxn, slot: u64, tree: Tree) -> MultiDb fails { Error } {
     if (tree.flags & MD_DUPSORT) == 0 { fail .WrongDatabaseKind }
-    MultiDb { slot, keys: key_order(tree.flags), values: value_order(tree.flags) }
+    MultiDb { handle: Db { owner: t.st.owner, slot: slot.to_u32(), flags: tree.flags } }
 }
 
 /// The main database, whose keys also name the named databases.
 pub fn ReadTxn.main_db(txn: ReadTxn) -> Db {
-    Db { slot: 0, keys: key_order(txn.st.main.flags), values: value_order(txn.st.main.flags) }
+    Db { owner: txn.st.owner, slot: 0, flags: txn.st.main.flags }
 }
 
 /// The existing database `name` with one value per key.
 pub fn ReadTxn.open_db(txn: ReadTxn, name: str) -> Db fails { Error } {
     let .Some((slot, tree)) = find_db(txn, name)? else { fail .DatabaseNotFound }
-    single(slot, tree)?
+    single(txn, slot, tree)?
 }
 
 /// The existing multi-database `name`.
 pub fn ReadTxn.open_multi_db(txn: ReadTxn, name: str) -> MultiDb fails { Error } {
     let .Some((slot, tree)) = find_db(txn, name)? else { fail .DatabaseNotFound }
-    multi(slot, tree)?
+    multi(txn, slot, tree)?
 }
 
 /// Opens the database `name`, creating it when it is missing. An existing database keeps the key
 /// order it was created with.
 pub fn WriteTxn.create_db(mut txn: WriteTxn, name: str, options: DbOptions = .{}) -> Db fails { Error } {
     let (slot, tree) = open_or_create(mut txn.read, name, order_bits(options.keys, MD_REVERSEKEY, MD_INTEGERKEY))?
-    single(slot, tree)?
+    single(txn.read, slot, tree)?
 }
 
 /// Opens the multi-database `name`, creating it when it is missing. An existing database keeps
@@ -344,5 +352,5 @@ pub fn WriteTxn.create_multi_db(mut txn: WriteTxn, name: str, options: MultiDbOp
         | order_bits(options.values, MD_REVERSEDUP, MD_INTEGERDUP)
         | (if options.width is .Fixed { MD_DUPFIXED } else { 0 })
     let (slot, tree) = open_or_create(mut txn.read, name, bits)?
-    multi(slot, tree)?
+    multi(txn.read, slot, tree)?
 }

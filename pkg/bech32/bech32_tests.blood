@@ -109,11 +109,30 @@ test "length limit is 1023 characters" {
     assert rejects(s, .TooLong { len: 1024, max: 1023 })
 }
 
+test "the length error counts base32 digits even for large inputs" {
+    assert refuses_encoding("a", Vec.filled<u8>(1024, 0), .TooLong { len: 1647, max: MAX_LEN })
+    assert rejects("${"a".repeat(MAX_LEN)}1", .TooLong { len: 1024, max: MAX_LEN })
+}
+
 test "encode validates the hrp" {
     assert refuses_encoding("", "x", .EmptyHrp)
     assert refuses_encoding("aB", "x", .MixedCase)
     assert refuses_encoding("a b", "x", .InvalidHrpChar { ch: 32 })
     assert refuses_encoding("é", "x", .InvalidHrpChar { ch: 233 })
+}
+
+test "only the byte decoder requires minimal zero padding" {
+    // One extra zero digit before the checksum; no complete byte changes.
+    let extra = "a1q3g6mn3"
+    assert decode(extra)?.data.is_empty()
+    assert (try decode_bytes(extra)) is .Err(.InvalidPadding)
+    let text = "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqn2l0z3"
+    assert decode_bytes(text)?.data == Vec.filled<u8>(32, 0)
+    let nonzero = "note1qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpwut6lr"
+    assert decode(nonzero)?.data == decode(text)?.data
+    assert (try decode_bytes(nonzero)) is .Err(.InvalidPadding)
+    assert decode_bytes("A1LQFN3A", .Bech32m)?.data.is_empty()
+    assert (try decode_bytes("A1LQFN3A")) is .Err(.InvalidChecksum)
 }
 
 test "bech32m encoding round trips" {

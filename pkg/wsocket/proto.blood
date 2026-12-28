@@ -116,6 +116,7 @@ priv fn flush_pong(mut p: Proto) needs { std.sys.Random } fails { Error } {
 priv fn put_close(mut p: Proto, frame: Option<CloseFrame>) needs { std.sys.Random } fails { Error } {
     let payload = std.bytes.Bytes.new()
     if frame is .Some(f) {
+        if !close_code_allowed(f.code) { fail .InvalidClose }
         if 2 + f.reason.len() > MAX_CONTROL { fail .ControlTooLarge { len: 2 + f.reason.len() } }
         payload.push_u16_be(f.code)
         payload.push_str(f.reason)
@@ -177,10 +178,12 @@ priv fn proto_decode(mut p: Proto) -> Option<Message> needs { std.sys.Random } f
         if len7 == 126 {
             if avail < 4 { return .None }
             len = (rx[at + 2].to_u64() << 8) | rx[at + 3].to_u64()
+            if len < 126 { fail .InvalidLength }
             head = 4
         } else if len7 == 127 {
             if avail < 10 { return .None }
             len = std.bytes.load_u64_be(rx, at + 2)
+            if len <= 0xffff || len > std.i64.MAX.to_u64() { fail .InvalidLength }
             head = 10
         }
         if p.role == .Server && !masked { fail .Unmasked }
@@ -228,7 +231,8 @@ priv fn proto_decode(mut p: Proto) -> Option<Message> needs { std.sys.Random } f
                 if receive_close(mut p, move payload)? is .Some(message) { return .Some(message) }
             }
             OP_PING => {
-                if p.state == .Open { p.pong = .Some(payload.clone()) }
+                // Only a received Close ends the obligation to answer (RFC 6455 §5.5.2).
+                p.pong = .Some(payload.clone())
                 return .Some(.Ping(payload))
             }
             OP_PONG => return .Some(.Pong(payload)),
@@ -288,7 +292,7 @@ priv fn incomplete_sequence(tail: [u8]) -> bool {
 }
 
 priv fn close_code_allowed(code: u16) -> bool {
-    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1013) || (code >= 3000 && code <= 4999)
+    (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1014) || (code >= 3000 && code <= 4999)
 }
 
 /// Advances the closing handshake and queues the reply to a peer that closes first.
@@ -304,6 +308,7 @@ priv fn receive_close(mut p: Proto, move payload: Vec<u8>) -> Option<Message> ne
         .Some(CloseFrame { code, reason })
     }
     if p.state == .ClosedByUs {
+        if frame is .Some(f) && !close_code_allowed(f.code) { fail .InvalidClose }
         p.state = .Acked
         return .Some(.Close(frame))
     }

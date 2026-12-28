@@ -7,6 +7,31 @@ priv fn numbered(keys: nostr.Keys, count: u64) -> Vec<nostr.Event> needs { std.s
     out
 }
 
+test "a cancelled queued writer does not strand the next handover" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path =>
+            opened(path) { store =>
+                std.sync.Mutex.with(store.queue) { mut q => q.busy = true }
+                scope {
+                    let waiter = fork {
+                        scope {
+                            std.tasks.scope_token().cancel()
+                            submit(store, .Clear) is .Failed(_)
+                        }
+                    }
+                    assert waiter.join_ok()
+                }
+                let idle = std.sync.Mutex.with(store.queue) { mut q =>
+                    hand_over(mut q)
+                    !q.busy
+                }
+                assert idle
+                clear_events(store)?
+            }?
+        }?
+    }
+}
+
 test "conformance: concurrent saves" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_concurrent_store()? } }?
@@ -141,7 +166,7 @@ priv fn one_too_big(store: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Ran
     assert saved(done[0])
     assert done[1] is .Failed(_)
     assert saved(done[2])
-    assert store.env.read { t => count_of(t, store.dbs, nostr.Filter {})? }? == 2
+    assert store.env.read { t => count_of(t, store.dbs, nostr.Filter {}, 0)? }? == 2
 }
 
 test "an operation that cannot be written fails alone in its group" {

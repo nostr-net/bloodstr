@@ -22,7 +22,7 @@ test "publishing to a relay that refuses the upgrade fails at once with the reas
                 run_for(client, seconds(1))?
                 let started = now()
                 provide { Live(client) } {
-                    let receipt = nostr.Relays.publish(note(keys, "nobody takes this")?)?
+                    let receipt = nostr.Relays.publish_to(note(keys, "nobody takes this")?, .None)?
                     assert "${receipt.refused[0].refusal}" == REFUSED
                 }
                 assert now() == started
@@ -176,12 +176,12 @@ test "what was sent when the connection ended may have been acted on" {
             run(relays: [A], reconnect: .None) { client =>
                 let _ = client.wait_connected(seconds(1))?
                 provide { Live(client) } {
-                    let receipt = nostr.Relays.publish(note(keys, "perhaps")?)?
+                    let receipt = nostr.Relays.publish_to(note(keys, "perhaps")?, .None)?
                     assert receipt.refused[0].refusal is .ConnectionLost { .. }
                 }
                 // Nothing left for a relay that has no connection.
                 provide { Live(client) } {
-                    let after = nostr.Relays.publish(note(keys, "never sent")?)?
+                    let after = nostr.Relays.publish_to(note(keys, "never sent")?, .None)?
                     assert after.refused[0].refusal is .Unreachable { .. }
                 }
             }?

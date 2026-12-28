@@ -70,7 +70,8 @@ priv fn publish_info(keys: std.sync.Mutex<nostr.Keys>, config: WalletServiceConf
     defer own.wipe()
     let info = nostr.nip47.InfoEvent { methods: config.methods.clone(), encryption: [.Nip44, .Nip04] }
     let signed = info.to_draft().sign(own) catch { e => fail Wallet.Error.Unavailable { reason: "$e" } }
-    let _ = nostr.Relays.publish(signed, .Some(config.relays)) catch { e => fail unavailable(e) }
+    let sent = publish_request(signed, config.relays) catch { e => fail unavailable(e) }
+    if !sent { fail .Unavailable { reason: "no relay took the wallet's info event" } }
 }
 
 /// Answers one request event. What cannot be read or has expired gets no answer.
@@ -150,6 +151,9 @@ priv fn refuse(keys: nostr.Keys, event: nostr.Event, method: nostr.nip47.Method,
     -> Option<nostr.Event> needs { std.sys.Clock, std.sys.Random } {
     let refusal: nostr.nip47.Refusal = match e {
         .Refused(refusal) => refusal.clone()
+        // A downstream wallet may already have acted. There is no NIP-47 refusal that means
+        // outcome unknown, so let the caller time out too.
+        .TimedOut | .BadResponse => return .None
         other => nostr.nip47.Refusal { code: .Internal, message: "$other" }
     }
     sign_response(keys, event, nostr.nip47.Response<nostr.nip47.Done> { result_type: method.clone(), error: .Some(move refusal) })

@@ -1,6 +1,16 @@
 /// The checks over the in-memory layers of `nostr`.
 namespace nostr.testing
 
+test "the replacement fixtures have valid IDs and signatures" {
+    for pair in [(SAME_TIME_PROFILE_LOW, SAME_TIME_PROFILE_HIGH), (SAME_TIME_ARTICLE_LOW, SAME_TIME_ARTICLE_HIGH)] {
+        let low = std.json.decode<nostr.Event>(pair.0)?
+        let high = std.json.decode<nostr.Event>(pair.1)?
+        low.verify()?
+        high.verify()?
+        assert low.created_at == high.created_at && low.address() == high.address() && low.id < high.id
+    }
+}
+
 test "Store.Memory: storage" {
     provide { std.sys.Host } { provide { nostr.Store.Memory } { check_storage()? } }
 }

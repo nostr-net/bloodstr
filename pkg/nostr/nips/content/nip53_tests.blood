@@ -73,7 +73,7 @@ test "a meeting from the example event" {
     assert meeting.current_participants == .Some(175)
     assert meeting.people.len() == 1
     assert meeting.people[0].role == .Some(.Speaker)
-    assert meeting.to_draft().kind.to_u16() == 30313
+    assert meeting.to_draft()?.kind.to_u16() == 30313
 }
 
 test "an activity is written in a fixed tag order" {
@@ -86,7 +86,7 @@ test "an activity is written in a fixed tag order" {
         title: .Some("T"),
         summary: .Some("S"),
         image: .Some(nostr.Url.parse("https://e.com/i.png")?),
-        hashtags: ["Animation"],
+        hashtags: ["animation"],
         streaming: .Some(nostr.Url.parse("https://e.com/s.m3u8")?),
         recording: .Some(nostr.Url.parse("https://e.com/r.mp4")?),
         service: .Some(nostr.Url.parse("https://meet.example.com/room")?),
@@ -100,11 +100,11 @@ test "an activity is written in a fixed tag order" {
         pinned: [nostr.EventId.from_hex(EVENT)?],
         people: [Person { pubkey, role: .Some(.Host) }, Person { pubkey, relay: .Some(relay), role: .Some(.Custom("Guest")) }],
     }
-    let draft = stream.to_draft()
+    let draft = stream.to_draft()?
     assert draft.kind == .LiveEvent
     assert draft.tags == nostr.Tags.from_rows([
         ["d", "demo"], ["room", "Hall"], ["a", ROOM, "", "root"], ["title", "T"], ["summary", "S"], ["image", "https://e.com/i.png"],
-        ["t", "Animation"], ["streaming", "https://e.com/s.m3u8"], ["recording", "https://e.com/r.mp4"],
+        ["t", "animation"], ["streaming", "https://e.com/s.m3u8"], ["recording", "https://e.com/r.mp4"],
         ["service", "https://meet.example.com/room"], ["endpoint", "https://api.example.com/room"], ["starts", "1"], ["ends", "2"],
         ["status", "planned"], ["current_participants", "3"], ["total_participants", "4"], ["relays", "wss://one.com", "wss://two.com"],
         ["pinned", EVENT], ["p", PUBKEY, "", "Host"], ["p", PUBKEY, "wss://one.com", "Guest"],
@@ -125,7 +125,7 @@ test "presence in a room, with a raised hand" {
     let presence = Presence.parse(event_of(nostr.Draft { kind: nostr.Kind.from_u16(10312), tags: tags.clone() }))?
     assert presence.hand == .Some(true)
     assert presence.space.marker == .Some("root")
-    let draft = presence.to_draft()
+    let draft = presence.to_draft()?
     assert draft.kind.to_u16() == 10312
     assert draft.tags == tags
 }
@@ -133,18 +133,44 @@ test "presence in a room, with a raised hand" {
 test "a chat message points at its activity" {
     let address = nostr.Address { kind: .LiveEvent, pubkey: nostr.PublicKey.from_hex(PUBKEY)?, identifier: "show" }
     let chat = Chat { activity: Link { address }, content: "hi" }
-    let draft = chat.to_draft()
+    let draft = chat.to_draft()?
     assert draft.kind == .LiveEventMessage
     assert draft.content == "hi"
     assert draft.tags == nostr.Tags.from_rows([["a", "30311:$PUBKEY:show"]])?
     let reply = Chat { activity: chat.activity.clone(), content: "yo", reply: .Some(nostr.EventId.from_hex(EVENT)?) }
-    assert Chat.parse(event_of(reply.to_draft()))? == reply
+    assert Chat.parse(event_of(reply.to_draft()?))? == reply
+}
+
+test "a space is written with a host only, and read without one" {
+    let tags = nostr.Tags.from_rows([["d", "room"], ["room", "Hall"], ["service", "https://meet.example.com/"], ["status", "open"], ["p", PUBKEY, "", "Speaker"]])?
+    let space = Activity.parse(event_of(nostr.Draft { kind: SPACE, tags }))?
+    assert space.people.len() == 1
+    assert (try space.to_draft()) is .Err(.InvalidTag { .. })
+}
+
+test "a meeting is written with its space and start only, and read without them" {
+    let tags = nostr.Tags.from_rows([["d", "meeting"], ["title", "Meeting"], ["status", "open"]])?
+    let meeting = Activity.parse(event_of(nostr.Draft { kind: MEETING, tags }))?
+    assert meeting.status == .Some(.Open)
+    assert (try meeting.to_draft()) is .Err(.InvalidTag { .. })
+}
+
+test "presence cannot point to an article" {
+    let tags = nostr.Tags.from_rows([["a", "30023:$PUBKEY:article"]])?
+    assert (try Chat.parse(event_of(nostr.Draft { kind: .LiveEventMessage, tags: tags.clone() }))) is .Err(.InvalidTag { .. })
+    assert (try Presence.parse(event_of(nostr.Draft { kind: PRESENCE, tags }))) is .Err(.InvalidTag { .. })
+}
+
+test "live hashtags are lowercase" {
+    assert Activity { identifier: "x", hashtags: ["LIVE"] }.to_draft()?.tags.hashtags() == ["live"]
 }
 
 test "any activity survives the round trip" {
     let words = ["", "a", "Main Hall", "Größe"]
     let types: [Activity.Type; 3] = [.Stream, .Space, .Meeting]
     let statuses: [Status; 3] = [.Live, .Closed, .Custom("soon")]
+    let service = nostr.Url.parse("https://meet.example.org/")?
+    let room = nostr.Address.parse(ROOM)?
     let relay = nostr.RelayUrl.parse("wss://one.com")?
     let pubkey = nostr.PublicKey.from_hex(PUBKEY)?
     verify.property(name: "nip53_round_trip", trials: 100) { mut t =>
@@ -153,7 +179,7 @@ test "any activity survives the round trip" {
         if t.pick(2) == 1 { activity.status = .Some(statuses[t.pick(3)].clone()) }
         if t.pick(2) == 1 { activity.starts = .Some(nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000))) }
         if t.pick(2) == 1 { activity.current_participants = .Some(t.uint_span(0, 1000)) }
-        for _ in 0..t.uint_span(0, 3) { activity.hashtags.push(words[t.pick(4)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { activity.hashtags.push(unicode.lowercase(words[t.pick(4)])) }
         for _ in 0..t.uint_span(0, 3) { activity.relays.push(relay.clone()) }
         for _ in 0..t.uint_span(0, 3) {
             let person = Person { pubkey }
@@ -162,9 +188,26 @@ test "any activity survives the round trip" {
             if t.pick(2) == 1 { person.proof = .Some(nostr.Signature { bytes: [7; 64] }) }
             activity.people.push(person)
         }
-        match try Activity.parse(event_of(activity.to_draft())) {
+        if activity.type == .Space {
+            activity.room = .Some("Hall")
+            activity.service = .Some(service.clone())
+            activity.status = .Some(.Open)
+            activity.people.push(Person { pubkey, role: .Some(.Host) })
+        } else if activity.type == .Meeting {
+            activity.space = .Some(Link { address: room.clone() })
+            activity.title = .Some("Meeting")
+            activity.status = .Some(.Planned)
+            activity.starts = .Some(nostr.Timestamp.from_secs(1))
+        }
+        let .Ok(draft) = move (try activity.to_draft()) else { return false }
+        match try Activity.parse(event_of(draft)) {
             .Ok(back) => back == activity
             .Err(_) => false
         }
     }
+}
+
+test "presence in a stream is read, as deployed clients write it" {
+    let tags = nostr.Tags.from_rows([["a", "30311:$PUBKEY:show"]])?
+    assert Presence.parse(event_of(nostr.Draft { kind: PRESENCE, tags }))?.space.address.kind == .LiveEvent
 }

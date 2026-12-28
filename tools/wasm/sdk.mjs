@@ -8,7 +8,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,7 +15,6 @@ import { fileURLToPath } from "node:url";
 import { instantiate } from "../../pkg/nostr/browser/glue.js";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
-const directory = mkdtempSync(join(tmpdir(), "nostr-sdk-wasm-"));
 
 function build(entry, output, extra = []) {
     execFileSync(process.env.BLOOD ?? "blood", ["build", entry, ...extra, "-o", output], {
@@ -28,39 +26,53 @@ function build(entry, output, extra = []) {
 /** Starts a peer and resolves to the URL it prints and a function that stops it. */
 function serve(binary, ...args) {
     const child = spawn(binary, args, { stdio: ["pipe", "pipe", "inherit"] });
-    const exited = new Promise((resolve) => child.once("exit", resolve));
+    const exited = new Promise((resolve) => child.once("close", resolve));
     const stop = async () => {
         child.kill();
         await exited;
     };
     return new Promise((resolve, reject) => {
-        createInterface({ input: child.stdout }).once("line", (url) => resolve({ url, stop }));
-        exited.then((code) => reject(new Error(`${args.join(" ")}: exited with ${code} before it was ready`)));
+        const timer = setTimeout(() => {
+            child.kill();
+            reject(new Error(`${args[0]} did not start`));
+        }, 30_000);
+        child.once("error", reject);
+        createInterface({ input: child.stdout }).once("line", (url) => {
+            clearTimeout(timer);
+            resolve({ url, stop });
+        });
+        exited.then((code) => {
+            clearTimeout(timer);
+            reject(new Error(`${args[0]}: exited with ${code} before it was ready`));
+        });
     });
 }
 
-const freePort = () =>
-    new Promise((resolve) => {
-        const server = createServer().listen(0, "127.0.0.1", () => {
-            const { port } = server.address();
-            server.close(() => resolve(port));
-        });
-    });
-
 /** Publishes an event the way another client would. */
-function publish(url, event) {
-    return new Promise((resolve, reject) => {
-        const socket = new WebSocket(url);
-        socket.onopen = () => socket.send(JSON.stringify(["EVENT", event]));
-        socket.onerror = () => reject(new Error(`cannot reach ${url}`));
-        socket.onmessage = ({ data }) => {
-            const [type, id, accepted, reason] = JSON.parse(data);
-            if (type !== "OK" || id !== event.id) return;
-            socket.close();
-            if (accepted) resolve();
-            else reject(new Error(reason));
-        };
-    });
+export async function publish(url, event) {
+    const socket = new WebSocket(url);
+    let timer;
+    try {
+        await new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`no OK from ${url}`)), 10_000);
+            socket.onopen = () => socket.send(JSON.stringify(["EVENT", event]));
+            socket.onerror = () => reject(new Error(`cannot reach ${url}`));
+            socket.onclose = () => reject(new Error(`${url} closed before OK`));
+            socket.onmessage = ({ data }) => {
+                try {
+                    const [type, id, accepted, reason] = JSON.parse(data);
+                    if (type !== "OK" || id !== event.id) return;
+                    if (accepted) resolve();
+                    else reject(new Error(reason));
+                } catch (error) {
+                    reject(error);
+                }
+            };
+        });
+    } finally {
+        clearTimeout(timer);
+        socket.close();
+    }
 }
 
 const encoder = new TextEncoder();
@@ -112,7 +124,7 @@ const EXPECTED = [
     "done",
 ];
 
-try {
+async function check(directory) {
     const wasm = join(directory, "app.wasm");
     build("tools/wasm/sdk", wasm, ["--target", "wasm32-unknown-unknown", "--emit", "cdylib"]);
     const binary = join(directory, "relay");
@@ -120,23 +132,30 @@ try {
     const module = await WebAssembly.compile(readFileSync(wasm));
 
     const wallet = await serve(binary, "wallet");
-    const port = String(await freePort());
-    let peer = await serve(binary, "relay", port);
-    const relay = {
-        url: peer.url,
-        restart: async () => {
-            await peer.stop();
-            peer = await serve(binary, "relay", port);
-        },
-    };
+    let peer;
     try {
+        peer = await serve(binary, "relay", "0");
+        const relay = {
+            url: peer.url,
+            restart: async () => {
+                const port = new URL(peer.url).port;
+                await peer.stop();
+                peer = await serve(binary, "relay", port);
+            },
+        };
         const started = performance.now();
         assert.deepEqual(await run(module, relay, wallet.url), EXPECTED);
         console.log(`nostr.client in wasm: ok, ${((performance.now() - started) / 1000).toFixed(1)} s`);
     } finally {
-        await peer.stop();
-        await wallet.stop();
+        await Promise.all([peer?.stop(), wallet.stop()]);
     }
-} finally {
-    rmSync(directory, { recursive: true, force: true });
+}
+
+if (import.meta.main) {
+    const directory = mkdtempSync(join(tmpdir(), "nostr-sdk-wasm-"));
+    try {
+        await check(directory);
+    } finally {
+        rmSync(directory, { recursive: true, force: true });
+    }
 }

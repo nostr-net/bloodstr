@@ -23,7 +23,6 @@ priv enum Reply {
     Ok { from: u64, event_id: nostr.EventId, refusal: Option<nostr.Relays.Refusal> }
     Count { from: u64, count: u64 }
     Negentropy { from: u64, message: str }
-    Notice { from: u64, message: str }
     /// The outcome of [[Client.try_connect]]; `.None` when connected.
     Connection { from: u64, failure: Option<str> }
     Status(StatusChange)
@@ -31,12 +30,11 @@ priv enum Reply {
 
 /// Requests that can be open at once, subscriptions included.
 priv const MAX_REQUESTS: u64 = 65_536
-/// Notices and status changes kept for a reader that does not take them.
-priv const MAX_NOTICES: u64 = 16
+/// Status changes kept for a reader that does not take them.
 priv const MAX_STATUSES: u64 = 1024
 
 /// The replies of one request that were not taken yet. What a relay can repeat is bounded here:
-/// events by `limit`, the end of the stored events once per relay, notices and statuses.
+/// events by `limit`, the end of the stored events once per relay, and statuses.
 priv struct Mail {
     id: u64
     /// Rung when a reply arrives in an empty mailbox. Shared with whoever waits.
@@ -47,7 +45,6 @@ priv struct Mail {
     events: u64 = 0
     /// Events dropped and not yet reported.
     missed: u64 = 0
-    notices: u64 = 0
     /// The relays that said they send no stored events (now).
     settled: Vec<u64> = []
 }
@@ -61,7 +58,8 @@ priv struct Post {
 priv fn new_post() -> std.sync.Mutex<Post> { std.sync.Mutex.new(Post { boxes: Vec.new_linear() }) }
 
 priv fn drop_mail(move mail: Mail) {
-    let Mail { id: _, bell, replies: _, limit: _, events: _, missed: _, notices: _, settled: _ } = move mail
+    let Mail { id: _, bell, replies: _, limit: _, events: _, missed: _, settled: _ } = move mail
+    bell.with { channel => channel.close() }
     release_bell(move bell)
 }
 
@@ -119,10 +117,6 @@ priv fn deposit(mut mail: Mail, move reply: Reply) {
             if mail.settled.contains(from) { return }
             mail.settled.push(from)
         }
-        .Notice { .. } => {
-            if mail.notices >= MAX_NOTICES { return }
-            mail.notices += 1
-        }
         // A status stream holds nothing but statuses: the oldest goes.
         .Status(_) => if mail.replies.len() >= MAX_STATUSES { let _ = mail.replies.pop_front() }
         _ => {}
@@ -145,11 +139,7 @@ priv fn post(client: Hub, ticket: Ticket, move reply: Reply) {
 priv fn take_from(mut mail: Mail) -> Option<Reply> {
     let next: Option<Reply> = mail.replies.pop_front()
     let .Some(reply) = move next else { return .None }
-    match reply {
-        .Event { .. } => mail.events -= 1
-        .Notice { .. } => mail.notices -= 1
-        _ => {}
-    }
+    if reply is .Event { .. } { mail.events -= 1 }
     .Some(move reply)
 }
 
@@ -175,9 +165,14 @@ priv fn await_reply(client: Hub, ticket: Ticket, deadline: Option<u64>) -> Optio
     if take_reply(client, ticket) is .Some(reply) { return .Some(reply) }
     if client.hosted {
         loop {
+            if client.stopping.is_set() { return .None }
             let more = pump(client, deadline)
-            if take_reply(client, ticket) is .Some(reply) { return .Some(reply) }
-            if !more { return .None }
+            let next: Option<Option<Reply>> = client.post.with { mut post =>
+                let .Some(i) = find_mail(post, ticket.id) else { return .None }
+                .Some(take_from(mut post.boxes[i]))
+            }
+            let .Some(reply) = move next else { return .None }
+            if !more || reply.is_some() { return reply }
         }
     }
     let found: Option<std.sync.Shared<std.sync.Channel<u64>>> = client.post.with { mut post =>

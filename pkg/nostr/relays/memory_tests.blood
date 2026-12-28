@@ -25,8 +25,8 @@ test "fetching several filters returns each event once, newest first" {
         defer keys.wipe()
         let old = signed_note(keys, "old", 1000)?
         let new = signed_note(keys, "new", 2000)?
-        assert Relays.publish(old)?.is_accepted()
-        assert Relays.publish(new)?.is_accepted()
+        Relays.publish(old)?
+        Relays.publish(new)?
         let found = Relays.fetch([Filter { authors: .Some([keys.public_key()]) }, Filter { ids: .Some([old.id]) }])?
         assert found.len() == 2
         assert found[0].id == new.id && found[1].id == old.id
@@ -67,13 +67,13 @@ test "a relay refuses what was deleted" {
         let keys = Keys.generate()?
         defer keys.wipe()
         let note = signed_note(keys, "regret", 1000)?
-        assert Relays.publish(note)?.is_accepted()
+        Relays.publish(note)?
         let tags = Tags.new()
         tags.push(note.id)
-        assert Relays.publish(Draft { kind: .Deletion, tags: move tags }.sign(keys)?)?.is_accepted()
-        let receipt = Relays.publish(note)?
-        assert !receipt.is_accepted()
-        assert receipt.refused.len() == 1
+        Relays.publish(Draft { kind: .Deletion, tags: move tags }.sign(keys)?)?
+        assert (try Relays.publish(note)) is .Err(.Failed { .. })
+        let receipt = Relays.publish_to(note, .None)?
+        assert receipt.accepted.is_empty() && receipt.refused.len() == 1
         assert receipt.refused[0].refusal is .Rejected { prefix: .Some(.Blocked), .. }
     }
 }
@@ -83,7 +83,7 @@ test "a subscription delivers what is stored, then what is published" {
         let keys = Keys.generate()?
         defer keys.wipe()
         let stored = signed_note(keys, "stored", 1000)?
-        assert Relays.publish(stored)?.is_accepted()
+        Relays.publish(stored)?
         let feed = Relays.subscribe([Filter { authors: .Some([keys.public_key()]) }])?
         defer feed.close()
         assert feed.next()? is .Some(.Event { event, .. }) && event.id == stored.id
@@ -92,13 +92,76 @@ test "a subscription delivers what is stored, then what is published" {
 
         let later = signed_note(keys, "later", 2000)?
         let passing = Draft { kind: .Custom(20001), content: "typing" }.sign(keys)?
-        assert Relays.publish(later)?.is_accepted()
-        assert Relays.publish(later)?.is_accepted()
-        assert Relays.publish(passing)?.is_accepted()
+        Relays.publish(later)?
+        Relays.publish(later)?
+        Relays.publish(passing)?
         assert feed.next()? is .Some(.Event { event, .. }) && event.id == later.id
         assert feed.next()? is .Some(.Event { event, .. }) && event.id == passing.id
         assert feed.next(.Some(std.sys.Clock.now()))? is .None
         assert Relays.count(Filter { ids: .Some([passing.id]) })? == 0
+    }
+}
+
+test "a vanish request can name the memory relay" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let note = signed_note(keys, "note", 1)?
+        Relays.publish(note)?
+        let tags = Tags.from_rows([["relay", Relays.MEMORY_URL]])?
+        let request = Draft { kind: .RequestToVanish, tags, created_at: .Some(Timestamp.from_secs(2)) }.sign(keys)?
+        Relays.publish(request)?
+        assert (try Relays.publish(note)) is .Err(.Failed { .. })
+    }
+}
+
+test "a subscription delivers a repeated ephemeral event once" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let feed = Relays.subscribe([Filter { limit: .Some(0) }])?
+        defer feed.close()
+        assert feed.next()? is .Some(.CaughtUp)
+        let event = Draft { kind: .Custom(20001), content: "typing" }.sign(keys)?
+        Relays.publish(event)?
+        Relays.publish(event)?
+        assert feed.next()? is .Some(.Event { event: received, .. }) && received.id == event.id
+        assert feed.next(.Some(std.sys.Clock.now()))? is .None
+    }
+}
+
+test "expired events leave room under the limit and leave the queue" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let lasting = signed_note(keys, "lasting", 1)?
+        let passing = Draft { kind: .TextNote, created_at: .Some(Timestamp.from_secs(2)), tags: Tags.from_rows([["expiration", "3"]])? }.sign(keys)?
+        Relays.publish(lasting)?
+        Relays.publish(passing)?
+        let feed = Relays.subscribe([Filter {}])?
+        defer feed.close()
+        std.time.sleep(std.time.seconds(4))
+        let one = Filter { limit: .Some(1) }
+        assert Relays.fetch([one.clone()])? == [lasting.clone()]
+        assert Relays.count(one)? == 1
+        assert feed.next()? is .Some(.Event { event, .. }) && event.id == lasting.id
+        assert feed.next()? is .Some(.CaughtUp)
+    }
+}
+
+test "a slow memory subscriber learns how many updates it missed" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let feed = Relays.subscribe([Filter {}])?
+        defer feed.close()
+        assert feed.next()? is .Some(.CaughtUp)
+        for i in 0u64..4098 {
+            let draft = Draft { kind: .Custom(20001), created_at: .Some(Timestamp.from_secs(i)) }
+            Relays.publish(draft.sign(keys)?)?
+        }
+        assert feed.next()? is .Some(.Lagged { missed: 2 })
+        assert feed.next()? is .Some(.Event { event: first, .. }) && first.created_at.secs == 0
     }
 }
 
@@ -131,5 +194,30 @@ test "waiting with a deadline delivers what another task publishes" {
             assert delivered is .Some(.Event { event, .. }) && event.id == note.id
             assert feed.next(.Some(std.sys.Clock.now() + 2_000_000))? is .None
         }
+    }
+}
+
+test "the memory relay takes no authentication event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let feed = Relays.subscribe([Filter {}])?
+        defer feed.close()
+        assert feed.next()? is .Some(.CaughtUp)
+        let auth = Draft { kind: .Authentication }.sign(keys)?
+        let published = try Relays.publish(auth)
+        assert published is .Err(_)
+        assert feed.next(.Some(std.sys.Clock.now() + 1_000_000))? is .None
+    }
+}
+
+test "a subscription without filters ends once it has caught up" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let feed = Relays.subscribe([])?
+        defer feed.close()
+        assert feed.next()? is .Some(.CaughtUp)
+        assert feed.next()? is .None
+        let after = try feed.next()
+        assert after is .Err(Relays.Error.Closed)
     }
 }

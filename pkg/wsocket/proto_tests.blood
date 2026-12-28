@@ -105,6 +105,16 @@ test "a ping is answered with the newest payload only" {
     assert sent(c) == [0x8a, 0x81, 0, 0, 0, 0, 'b']
 }
 
+test "frame lengths must use the shortest encoding and fit in 63 bits" {
+    let short = client_with([0x81, 126, 0, 1, 'x'])
+    expect_error(mut short, .InvalidLength)
+    let medium = client_with([0x82, 127, 0, 0, 0, 0, 0, 0, 255, 255])
+    expect_error(mut medium, .InvalidLength)
+    let high = proto_new(.Client, Config { max_frame_bytes: std.u64.MAX, max_message_bytes: std.u64.MAX },
+        [0x82, 127, 128, 0, 0, 0, 0, 0, 0, 0])
+    expect_error(mut high, .InvalidLength)
+}
+
 test "16 and 64 bit lengths round trip" {
     for size in [125u64, 126, 256, 65_535, 65_536] {
         let data: Vec<u8> = Vec.filled(size, 7)
@@ -125,8 +135,8 @@ test "tungstenite size limit on fragmented text" {
 test "tungstenite size limit on binary and frame limit from the header alone" {
     let c = proto_new(.Client, Config { max_message_bytes: 2 }, [0x82, 0x03, 1, 2, 3])
     expect_error(mut c, .TooLarge { len: 3, max: 2 })
-    let huge = client_with([0x82, 127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
-    expect_error(mut huge, .TooLarge { len: std.u64.MAX, max: 16_777_216 })
+    let huge = client_with([0x82, 127, 0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    expect_error(mut huge, .TooLarge { len: std.i64.MAX.to_u64(), max: 16_777_216 })
 }
 
 test "malformed frames are protocol errors" {
@@ -179,6 +189,17 @@ test "a Close without a status is answered in kind" {
     assert sent(s) == [0x88, 0x00]
 }
 
+test "reserved close codes are neither sent nor accepted in an acknowledgement" {
+    let c = client_with([0x88, 2, 3, 0xed])
+    provide { std.sys.Random.Fixed } {
+        assert (try proto_send(mut c, .Close(.Some(CloseFrame { code: 1006, reason: "" })))) is .Err(.InvalidClose)
+        proto_send(mut c, .Close(.None))?
+    }
+    expect_error(mut c, .InvalidClose)
+    let gateway = client_with([0x88, 2, 3, 0xf6])
+    expect_message(mut gateway, .Close(.Some(CloseFrame { code: 1014, reason: "" })))
+}
+
 test "disallowed close codes are answered with 1002" {
     for code in [999u16, 1004, 1005, 1006, 1015, 1016, 2999, 5000] {
         let c = client_with([0x88, 0x02, (code >> 8).to_u8(), code.to_u8()])
@@ -197,6 +218,15 @@ test "malformed Close payloads" {
     expect_error(mut text, .InvalidUtf8)
 }
 
+test "a Ping before the peer Close still gets a Pong" {
+    let s = server_with([0x89, 0x81, 0, 0, 0, 0, 'p'])
+    client_frame(mut s, .Close(.None))
+    expect_message(mut s, .Ping(['p']))
+    s.tx.clear()
+    provide { std.sys.Random.Fixed } { flush_pong(mut s)? }
+    assert sent(s) == [0x8a, 1, 'p']
+}
+
 test "after our Close, data still arrives until the peer answers" {
     let c = client_with([0x81, 0x01, 'x', 0x89, 0x00, 0x88, 0x02, 0x03, 0xe8])
     client_frame(mut c, .Close(.None))
@@ -207,7 +237,6 @@ test "after our Close, data still arrives until the peer answers" {
     }
     expect_message(mut c, .Text("x"))
     expect_message(mut c, .Ping([]))
-    assert c.pong is .None
     expect_message(mut c, .Close(.Some(CloseFrame { code: 1000, reason: "" })))
     assert c.state == .Acked
     assert proto_eof(c) == .Closed

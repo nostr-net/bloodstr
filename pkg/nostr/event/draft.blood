@@ -55,12 +55,13 @@ impl std.Json for Rumor {
     fn from_json(bytes: [u8], mut at: u64) -> Rumor fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Rumor fails { std.json.Bad } {
         let start = at
-        let f = read_event_fields(bytes, mut at)?
-        let pubkey = f.pubkey ?? fail json_missing("pubkey")
-        let created_at = f.created_at ?? fail json_missing("created_at")
-        let kind = f.kind ?? fail json_missing("kind")
-        let tags = move f.tags ?? fail json_missing("tags")
-        let content = move f.content ?? fail json_missing("content")
+        // A `sig` is skipped like any other key: some libraries write `""` for none.
+        let f = read_event_fields(bytes, mut at, false)?
+        let pubkey = f.pubkey ?? fail json_missing("pubkey", at)
+        let created_at = f.created_at ?? fail json_missing("created_at", at)
+        let kind = f.kind ?? fail json_missing("kind", at)
+        let tags = move f.tags ?? fail json_missing("tags", at)
+        let content = move f.content ?? fail json_missing("content", at)
         let id = EventId.compute(pubkey, created_at, kind, tags, content)
         if f.id is .Some(given) { if given != id { fail json_expected(start, "an event with the ID of its fields") } }
         Rumor { id, pubkey, created_at, kind, tags, content }

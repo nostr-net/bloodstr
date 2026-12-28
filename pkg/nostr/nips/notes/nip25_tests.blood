@@ -39,3 +39,10 @@ test "every reaction reads back" {
         back is .Ok(read) && read == reaction
     }
 }
+
+test "a reaction leaves out an address nobody can have" {
+    let pubkey = nostr.PublicKey.from_hex(nostr.internal.ALICE)?
+    let target = nostr.nip19.Event { id: nostr.EventId.from_hex(nostr.internal.ONES)? }
+    let reaction = Reaction { target, address: .Some(nostr.Address { kind: .TextNote, pubkey }) }
+    assert reaction.to_draft().tags == nostr.Tags.from_rows([["e", nostr.internal.ONES.clone()]])?
+}

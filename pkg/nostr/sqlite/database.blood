@@ -31,7 +31,7 @@ priv struct Connection {
 
 /// Opens the file at `path`, or a database in memory, and applies the `scripts` its schema lacks:
 /// script `i` takes `user_version` from `i` to `i + 1`.
-priv fn open_database(path: Option<str>, scripts: [str], foreign_keys: bool) -> Connection
+priv fn open_database(path: Option<str>, scripts: [str], foreign_keys: bool, extra: str) -> Connection
     needs { std.sys.Fs, std.sys.Random } fails { Failure }
 {
     // Keys of the engine's hash tables come from remote data.
@@ -40,7 +40,7 @@ priv fn open_database(path: Option<str>, scripts: [str], foreign_keys: bool) -> 
         .Some(file) => bsqlite.Database.open_rw_with_key(file, key) catch { e => fail engine(e) }
         .None => bsqlite.Database.open_memory_rw_with_key(key) catch { e => fail engine(e) }
     }
-    if (try prepare_schema(mut db, scripts, foreign_keys)) is .Err(e) {
+    if (try prepare_schema(mut db, scripts, foreign_keys, extra)) is .Err(e) {
         bsqlite.Database.close(move db)
         fail e.clone()
     }
@@ -52,12 +52,13 @@ priv fn close(move connection: Connection) needs { std.sys.Fs } {
     bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
 }
 
-priv fn prepare_schema(mut db: bsqlite.Database, scripts: [str], foreign_keys: bool) needs { std.sys.Fs } fails { Failure } {
+priv fn prepare_schema(mut db: bsqlite.Database, scripts: [str], foreign_keys: bool, extra: str) needs { std.sys.Fs } fails { Failure } {
     db.set_busy_timeout(std.time.millis(5000))
     if (try db.exec("PRAGMA journal_mode = WAL")) is .Err(_) { run(mut db, "PRAGMA journal_mode = DELETE")? }
     if foreign_keys { run(mut db, "PRAGMA foreign_keys = ON")? }
     transaction(mut db) { mut tx =>
         upgrade(mut tx, scripts)?
+        run(mut tx, extra)?
         true
     }?
 }

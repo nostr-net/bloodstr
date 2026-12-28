@@ -14,8 +14,7 @@ pub linear struct Download {
 }
 
 /// Requests a blob. Redirects are followed, at most 10, if their path keeps the hash.
-/// `Authorization` and the payment go to the server's own HTTPS origin only, and never again once
-/// a redirect has left it.
+/// Only redirects within the original HTTPS origin keep `Authorization` and payment.
 pub fn open(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{}) -> Download
     needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
     let path = "/${sha256.to_hex()}"
@@ -24,31 +23,38 @@ pub fn open(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{})
     add_payment(mut req, options.payment)?
     let _ = authorize(mut req, .Get, "Blossom get authorization", [sha256], [], options)?
 
-    let origin = server.parts.origin()
-    let trusted = true
+    let (status, headers, body) = send_blob(mut req, sha256, server, options.payment)?
+    if status != 200 && status != 206 {
+        http.Client.close_body_quiet(move body)
+        fail refusal(status, headers)
+    }
+    let part = status == 206 && options.range.is_some()
+    Download {
+        body: move body,
+        hasher: std.crypto.Sha256.new(),
+        sha256: if part { .None } else { .Some(sha256) },
+        ended: false,
+    }
+}
+
+/// Follows blob redirects for GET and HEAD, checking each destination before sending.
+priv fn send_blob(mut req: http.ClientRequest, sha256: nostr.Sha256Hash, server: nostr.Url, payment: Option<PaymentProof>)
+    -> (u16, http.ClientHeaders, http.BodyHandle) needs { http.Client } fails { Error } {
+    let trusted = req.headers.contains("Authorization") || payment.is_some()
     let followed: u64 = 0
     loop {
-        let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
-        if status == 200 || status == 206 {
-            let part = status == 206 && options.range.is_some()
-            return Download {
-                body: move body,
-                hasher: std.crypto.Sha256.new(),
-                sha256: if part { .None } else { .Some(sha256) },
-                ended: false,
-            }
-        }
+        let (status, headers, body) = send(req)?
+        if !http.is_redirect(status) { return (status, move headers, move body) }
         http.Client.close_body_quiet(move body)
-        if status < 300 || status >= 400 { fail refusal(status, headers) }
         if followed == MAX_REDIRECTS { fail .TooManyRedirects }
         followed += 1
         let next = redirect_target(req.url, headers)?
         if find_hash(next.path) != .Some(sha256) { fail .RedirectWithoutHash { url: next.href() } }
-        if !(trusted && next.scheme == "https" && next.origin() == origin) {
+        if trusted && (next.scheme != "https" || next.origin() != server.parts.origin()) {
             trusted = false
             req.headers.remove("Authorization")
-            if options.payment is .Some(payment) {
-                let name = "X-${payment.method}"
+            if payment is .Some(proof) {
+                let name = "X-${proof.method}"
                 req.headers.remove(name)
             }
         }

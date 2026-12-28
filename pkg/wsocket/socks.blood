@@ -64,7 +64,7 @@ priv fn socks_connect(fd: std.os.Fd, mut slot: std.sync.IoSlot, host: str, port:
 
     reply.clear()
     read_exact(fd, mut slot, mut reply, 4, deadline)?
-    if reply.view_of()[0] != 5 { fail .ProxyReply }
+    if reply.view_of()[0] != 5 || reply.view_of()[2] != 0 { fail .ProxyReply }
     let code = reply.view_of()[1]
     if code != 0 { fail .ProxyRefused { code } }
     // The bound address and port that follow are not used.

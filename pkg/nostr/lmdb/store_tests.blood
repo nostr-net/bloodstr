@@ -47,6 +47,154 @@ test "conformance: requests to vanish" {
     }
 }
 
+test "a deletion cannot cancel a request to vanish in either arrival order" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let vanish = signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 10)?
+        let deletion = deletion_of(keys, [vanish.id], [])?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(deletion)? == .Stored
+                assert nostr.Store.save(vanish)? == .Stored
+                assert nostr.Store.save(signed(keys, .TextNote, "earlier", [], 5)?)? == .Rejected(.Vanished)
+                nostr.Store.clear()?
+                let remote = signed(keys, .RequestToVanish, "", [["relay", RELAY]], 10)?
+                assert nostr.Store.save(remote)? == .Stored
+                assert nostr.Store.save(deletion_of(keys, [remote.id], [])?)? == .Stored
+                assert nostr.Store.status(remote.id)? == .Stored
+            }
+        }?
+    }
+}
+
+test "a request to vanish reaches up to its own time and no further" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let sender = nostr.Keys.generate()?
+        defer sender.wipe()
+        let to_keys: Vec<Vec<str>> = [["p", keys.public_key().to_hex()]]
+        let after = signed(keys, .TextNote, "after", [], 20)?
+        let later_wrap = signed(sender, .GiftWrap, "later", to_keys, 11)?
+        let unseen_wrap = signed(sender, .GiftWrap, "unseen", to_keys, 10)?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(after)? == .Stored
+                assert nostr.Store.save(later_wrap)? == .Stored
+                assert nostr.Store.save(signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 10)?)? == .Stored
+                assert nostr.Store.event(after.id)?.is_some()
+                assert nostr.Store.event(later_wrap.id)?.is_some()
+                assert nostr.Store.save(unseen_wrap)? == .Rejected(.Vanished)
+                assert nostr.Store.save(signed(keys, .TextNote, "at", [], 10)?)? == .Rejected(.Vanished)
+                assert nostr.Store.save(signed(keys, .TextNote, "new", [], 11)?)? == .Stored
+                // An older request neither lowers the bound nor is let back in.
+                assert nostr.Store.save(signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 3)?)?
+                    == .Rejected(.Vanished)
+                assert nostr.Store.save(signed(keys, .TextNote, "nine", [], 9)?)? == .Rejected(.Vanished)
+            }
+        }?
+    }
+}
+
+test "the ids of a filter leave expired events out before the limit counts" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        with_dir { path =>
+            provide { std.sys.Clock.Test, nostr.lmdb.Open(path) } {
+                let live = signed(keys, .TextNote, "live", [], 10)?
+                let soon = "${nostr.Timestamp.now().secs + 1}"
+                let fading = signed(keys, .TextNote, "fading", [["expiration", soon]], 20)?
+                assert nostr.Store.save(live)? == .Stored
+                assert nostr.Store.save(fading)? == .Stored
+                std.time.sleep(std.time.seconds(3))
+                let ids = nostr.Store.ids(nostr.Filter { limit: .Some(1) })?
+                assert ids.len() == 1 && ids[0].0 == live.id
+            }
+        }?
+    }
+}
+
+test "reads leave expired events out, before limits count" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        with_dir { path =>
+            provide { std.sys.Clock.Test, nostr.lmdb.Open(path) } {
+                // The word in the content alone expires nothing.
+                let live = signed(keys, .TextNote, "expiration", [], 10)?
+                let soon = "${nostr.Timestamp.now().secs + 1}"
+                let fading = signed(keys, .TextNote, "fading", [["expiration", soon]], 20)?
+                assert nostr.Store.save(live)? == .Stored
+                assert nostr.Store.save(fading)? == .Stored
+                assert nostr.Store.count(nostr.Filter {})? == 2
+                std.time.sleep(std.time.seconds(3))
+                assert nostr.Store.event(fading.id)?.is_none()
+                assert nostr.Store.query(nostr.Filter { limit: .Some(1) })? == [live.clone()]
+                assert nostr.Store.count(nostr.Filter {})? == 1
+                assert nostr.Store.count(nostr.Filter { since: .Some(nostr.Timestamp.from_secs(1)), limit: .Some(1) })? == 1
+                assert nostr.Store.count(nostr.Filter { since: .Some(nostr.Timestamp.from_secs(15)) })? == 0
+                assert nostr.Store.count(nostr.Filter { authors: .Some([keys.public_key()]) })? == 1
+            }
+        }?
+    }
+}
+
+test "a vanish request removes gift wraps that spell its author in capitals" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let sender = nostr.Keys.generate()?
+        defer sender.wipe()
+        let capitals = std.text.ascii_upper_str(keys.public_key().to_hex())
+        let wrap = signed(sender, .GiftWrap, "", [["p", capitals]], 1)?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(wrap)? == .Stored
+                assert nostr.Store.save(signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 10)?)? == .Stored
+                assert nostr.Store.event(wrap.id)?.is_none()
+            }
+        }?
+    }
+}
+
+test "a recorded pending deletion counts when deletions are switched off later" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let target = note(keys, "target")?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(deletion_of(keys, [target.id], [])?)? == .Stored
+            }
+            provide { nostr.lmdb.OpenWith(path, apply_deletions: false) } {
+                assert nostr.Store.save(target)? == .Rejected(.Deleted)
+            }
+        }?
+    }
+}
+
+test "gift wraps removed by a vanish request cannot be replayed" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let sender = nostr.Keys.generate()?
+        defer sender.wipe()
+        let wrap = signed(sender, .GiftWrap, "", [["p", keys.public_key().to_hex()]], 1)?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(wrap)? == .Stored
+                assert nostr.Store.save(signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 10)?)? == .Stored
+                assert nostr.Store.event(wrap.id)?.is_none()
+                assert !nostr.Store.save(wrap)?.is_stored()
+                nostr.Store.clear()?
+                assert nostr.Store.save(wrap)? == .Stored
+            }
+        }?
+    }
+}
+
 priv fn opened(path: str, body: State -> () from { body } fails E)
     needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nostr.Store.Error, E }
 {
@@ -233,6 +381,28 @@ test "id deletion requires the exact tag and kind" {
     }
 }
 
+test "the inclusive since boundary includes the largest event id" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let event = signed(keys, .TextNote, "last", [], 0)?
+        event.id = nostr.EventId { bytes: [255; 32] }
+        with_dir { path =>
+            opened(path) { store =>
+                writing(store) { mut w =>
+                    let key = std.bytes.Bytes.new()
+                    store_event(mut w, store.dbs, event, mut key)?
+                }?
+                reading(store) { t =>
+                    let exact = nostr.Filter { since: .Some(event.created_at), until: .Some(event.created_at) }
+                    assert count_of(t, store.dbs, exact, 0)? == 1
+                    assert events_of(t, store.dbs, exact, 0)? == [event.clone()]
+                }?
+            }?
+        }?
+    }
+}
+
 test "identifiers that share an index key stay apart" {
     provide { std.sys.Host } {
         let keys = nostr.Keys.generate()?
@@ -341,7 +511,7 @@ test "a refused deletion leaves no record" {
 }
 
 priv fn version_of(store: State) -> u64 needs { std.sys.Fs } fails { lmdb.Error } {
-    store.env.read { t => stored_version(t, store.dbs)? }?
+    store.env.read { t => stored_version(t, store.dbs.metadata)? }?
 }
 
 test "a new file has the current version" {
@@ -387,7 +557,25 @@ test "migration from version 2 keeps and backfills deletion records" {
 }
 
 priv fn of_kind(store: State, kind: nostr.Kind) -> u64 needs { std.sys.Fs } fails { lmdb.Error } {
-    store.env.read { t => events_of(t, store.dbs, nostr.Filter { kinds: .Some([kind]) })?.len() }?
+    store.env.read { t => events_of(t, store.dbs, nostr.Filter { kinds: .Some([kind]) }, 0)?.len() }?
+}
+
+test "an event stored under the wrong id is corrupt" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let event = note(keys, "one")?
+        let other = note(keys, "two")?
+        with_dir { path =>
+            opened(path) { store =>
+                writing(store) { mut w => w.put(store.dbs.events, other.id.bytes, encoded(event))? }?
+            }?
+            provide { nostr.lmdb.Open(path) } {
+                let read: Result<Option<nostr.Event>, nostr.Store.Error> = try nostr.Store.event(other.id)
+                assert read is .Err(e) && e.kind == .Corrupt
+            }
+        }?
+    }
 }
 
 test "migration from version 1 builds the kind index" {
@@ -413,6 +601,23 @@ test "migration from version 1 builds the kind index" {
                 assert of_kind(store, .Deletion)? == 1
                 reading(store) { t => assert t.len(store.dbs.kc)? == 4 }?
             }?
+        }?
+    }
+}
+
+test "refusing a newer schema does not create missing indexes" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                writing(store) { mut w =>
+                    put_version(mut w, store.dbs, 999)?
+                    w.remove_db(store.dbs.kc)?
+                }?
+            }?
+            let before = std.sys.Fs.read("$path/data.mdb")?
+            let again: Result<(), nostr.Store.Error> = try opened(path) { _ => () }
+            assert again is .Err(e) && e.kind == .NewerSchema
+            assert std.sys.Fs.read("$path/data.mdb")? == before
         }?
     }
 }

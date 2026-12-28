@@ -29,9 +29,13 @@ priv fn gift_wrap_access(rules: Rules, session: Session, filters: [nostr.Filter]
     if rules.gift_wraps is .Anyone { return .Allowed }
     for filter in filters {
         if !selects_gift_wraps(filter) { continue }
-        let .Some(public_key) = session.public_key else { return .NeedsAuth }
+        if session.context.public_key is .None { return .NeedsAuth }
         let .Some(values) = filter.tags.get_view(nostr.TagLetter.P) else { return .Forbidden }
-        if values.len() != 1 || values[0] != public_key.to_hex() { return .Forbidden }
+        if values.is_empty() { return .Forbidden }
+        for value in values {
+            let .Ok(key) = try nostr.PublicKey.from_hex(value) else { return .Forbidden }
+            if !session.context.is_authenticated(key) { return .Forbidden }
+        }
     }
     .Allowed
 }
@@ -40,12 +44,12 @@ priv fn gift_wrap_access(rules: Rules, session: Session, filters: [nostr.Filter]
 /// the text to refuse with.
 priv fn authorize(rules: Rules, mut session: Session, mut filters: Vec<nostr.Filter>, mut out: Vec<Output>) -> Option<str>
     needs { Policy, std.sys.Random } fails { Error } {
-    if covers_reads(rules.auth) && session.public_key is .None {
+    if covers_reads(rules.auth) && session.context.public_key is .None {
         send_challenge(mut session, mut out)?
         return .Some("auth-required: you must auth")
     }
     for filter in mut filters {
-        match Policy.read(mut filter, policy_context(session)) {
+        match Policy.read(mut filter, session.context) {
             .Accept => (),
             .Refuse { prefix, message } => return .Some(policy_reply(mut session, prefix, message, mut out)?),
         }
@@ -63,6 +67,17 @@ priv fn authorize(rules: Rules, mut session: Session, mut filters: Vec<nostr.Fil
     }
 }
 
+/// NIP-01 asks for a non-empty ID of at most 64 characters. Clients in use send longer ones, so
+/// how long is [[Limits.max_subscription_id_bytes]].
+priv fn invalid_id(id: nostr.SubscriptionId, limits: Limits) -> Option<str> {
+    let text: view str = id.as_str()
+    if text.is_empty() { return .Some("invalid: empty subscription ID") }
+    if text.len() > limits.max_subscription_id_bytes {
+        return .Some("blocked: subscription ID exceeds max length ${limits.max_subscription_id_bytes}")
+    }
+    .None
+}
+
 priv fn handle_req(
     rules: Rules,
     mut session: Session,
@@ -70,25 +85,23 @@ priv fn handle_req(
     move filters: Vec<nostr.Filter>,
     size: u64,
     mut out: Vec<Output>,
-) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Store.Error } {
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
     let limits = rules.limits
-    if id.as_str().len() > limits.max_subscription_id_bytes {
-        return send_closed(mut out, id, "blocked: subscription ID exceeds max length ${limits.max_subscription_id_bytes}")
-    }
+    // The old subscription ends even when the replacement is refused or completes immediately.
+    unsubscribe(mut session, id)
+    if invalid_id(id, limits) is .Some(why) { return send_closed(mut out, id, why) }
     if !session.queries.allow(std.sys.Clock.now()) { return send_closed(mut out, id, "rate-limited: too many queries") }
-    if session.subscriptions.len() >= limits.max_subscriptions && subscription_index(session, id) is .None {
+    if session.subscriptions.len() >= limits.max_subscriptions {
         return send_closed(mut out, id, "rate-limited: too many REQs")
     }
     // Before the policy and the store see them.
     if filters.len() > limits.max_filters { return send_closed(mut out, id, "blocked: too many filters") }
-    if !subscription_fits(session, id, size, limits.max_subscription_bytes) {
+    if size > limits.max_subscription_bytes - session.subscription_bytes {
         return send_closed(mut out, id,
             "rate-limited: active subscriptions exceed max size ${limits.max_subscription_bytes} bytes")
     }
     if authorize(rules, mut session, mut filters, mut out)? is .Some(refusal) { return send_closed(mut out, id, refusal) }
 
-    // How many IDs were asked for, when every filter names some.
-    let wanted: Option<u64> = .Some(0)
     let max = limits.max_results
     for filter in mut filters {
         let named = named_ids(filter)
@@ -100,29 +113,44 @@ priv fn handle_req(
             }
         }
         filter.limit = .Some(limit)
-        wanted = match (wanted, named) {
-            (.Some(total), .Some(n)) => .Some(total + n)
-            _ => .None
-        }
     }
 
-    let events = query(filters.view_of())?
+    let events = query(filters.view_of()) catch { e => return send_closed(mut out, id, database_error(e)) }
     let found = events.len()
     if logs(.Debug) { log(.Debug, "Found $found events for subscription '$id'") }
     let prefix = frame_prefix(id)
-    let now = nostr.Timestamp.now()
     for event in events {
-        if !event.is_expired(now) { out.push(.Send(event_frame(prefix, std.json.encode(event)))) }
+        if event.kind != .Authentication {
+            out.push(.Send(event_frame(prefix, std.json.encode(event))))
+        }
     }
     send(mut out, .Eose { subscription_id: id.clone(), hints: .None })
     // Every requested ID is served: nothing is left to wait for.
-    if wanted == .Some(found) { return send_closed(mut out, id, "") }
+    if all_ids_found(filters.view_of(), found) { return send_closed(mut out, id, "") }
     let matchers = [filter.matcher() for filter in filters]
     subscribe(mut session, Subscription { id: id.clone(), prefix, matchers, from: session.horizon, size })
 }
 
 priv fn named_ids(filter: nostr.Filter) -> Option<u64> {
     match filter.ids { .Some(ids) => .Some(ids.len()), .None => .None }
+}
+
+/// Count the union, like the stored answer. A zero limit explicitly asks to stay live.
+priv fn all_ids_found(filters: [nostr.Filter], found: u64) -> bool {
+    for filter in filters {
+        if filter.limit == .Some(0) || filter.ids is .None { return false }
+    }
+    if filters.len() == 1 { return named_ids(filters[0]) == .Some(found) }
+    let wanted = std.BTreeSet.new<nostr.EventId>()
+    for filter in filters {
+        if filter.ids is .Some(ids) {
+            for id in ids {
+                let _ = wanted.insert(id)
+                if wanted.len() > found { return false }
+            }
+        }
+    }
+    wanted.len() == found
 }
 
 /// The stored events matching any of the filters, each once, newest first.
@@ -135,16 +163,27 @@ priv fn query(filters: [nostr.Filter]) -> Vec<nostr.Event> needs { nostr.Store }
     events
 }
 
+/// How many events match any of the filters.
+priv fn count_of(filters: [nostr.Filter]) -> u64 needs { nostr.Store } fails { nostr.Store.Error } {
+    if filters.len() == 1 { return nostr.Store.count(filters[0])? }
+    let ids: std.BTreeSet<nostr.EventId> = std.BTreeSet.new()
+    for filter in filters {
+        for (id, _) in nostr.Store.ids(filter)? { let _ = ids.insert(id) }
+    }
+    ids.len()
+}
+
 priv fn handle_count(
     rules: Rules,
     mut session: Session,
     id: nostr.SubscriptionId,
-    move filter: nostr.Filter,
+    move filters: Vec<nostr.Filter>,
     mut out: Vec<Output>,
-) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random } fails { Error, nostr.Store.Error } {
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
+    if invalid_id(id, rules.limits) is .Some(why) { return send_closed(mut out, id, why) }
     if !session.queries.allow(std.sys.Clock.now()) { return send_closed(mut out, id, "rate-limited: too many queries") }
-    let filters: Vec<nostr.Filter> = [filter]
+    if filters.len() > rules.limits.max_filters { return send_closed(mut out, id, "blocked: too many filters") }
     if authorize(rules, mut session, mut filters, mut out)? is .Some(refusal) { return send_closed(mut out, id, refusal) }
-    let count = nostr.Store.count(filters[0])?
+    let count = count_of(filters) catch { e => return send_closed(mut out, id, database_error(e)) }
     send(mut out, .Count { subscription_id: id.clone(), count })
 }

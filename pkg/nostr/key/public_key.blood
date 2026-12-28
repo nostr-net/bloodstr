@@ -7,7 +7,7 @@ pub struct PublicKey { pub bytes: [u8; 32] }
 /// Parses hex, NIP-19 `npub` or `nprofile`, or a NIP-21 `nostr:` URI.
 pub fn PublicKey.parse(text: str) -> PublicKey fails { Error } {
     if is_bech32_of(text, "npub", "NPUB") || is_bech32_of(text, "nprofile", "NPROFILE") { return PublicKey.from_bech32(text)? }
-    if text.starts_with("nostr:") { return PublicKey.from_nostr_uri(text)? }
+    if has_nostr_scheme(text) { return PublicKey.from_nostr_uri(text)? }
     PublicKey.from_hex(text)?
 }
 

@@ -28,7 +28,7 @@ priv fn event(kind: nostr.Kind, tags: nostr.Tags, content: str) -> nostr.Event {
 test "a repost of a text note embeds it and names it and its author" {
     let note = event(.TextNote, nostr.Tags.new(), "hello")
     let relay = nostr.RelayUrl.parse(nostr.internal.RELAY)?
-    let draft = repost(note, .Some(relay))
+    let draft = repost(note, .Some(relay))?
     assert draft.kind == nostr.Kind.Repost
     assert draft.content == std.json.encode(note)
     assert draft.tags == nostr.Tags.from_rows([["e", note.id.to_hex(), nostr.internal.RELAY.clone()], ["p", nostr.internal.ALICE.clone()]])?
@@ -36,28 +36,38 @@ test "a repost of a text note embeds it and names it and its author" {
 
 test "a generic repost of a replaceable event has its address and kind" {
     let mutes = event(.MuteList, nostr.Tags.new(), "")
-    let draft = repost(mutes)
+    let draft = repost(mutes)?
     assert draft.kind == nostr.Kind.GenericRepost
     assert draft.tags == nostr.Tags.from_rows([["a", "10000:${nostr.internal.ALICE}:"], ["e", mutes.id.to_hex()], ["p", nostr.internal.ALICE.clone()], ["k", "10000"]])?
 }
 
 test "a generic repost of an addressable event names its identifier" {
     let set = event(.FollowSet, nostr.internal.row(["d", "lorem"]), "")
-    let draft = repost(set)
+    let draft = repost(set)?
     assert draft.tags == nostr.Tags.from_rows([["a", "30000:${nostr.internal.ALICE}:lorem"], ["e", set.id.to_hex()], ["p", nostr.internal.ALICE.clone()], ["k", "30000"]])?
 }
 
 test "a repost of a protected event does not embed it" {
     let protected = event(.TextNote, nostr.internal.row(["-"]), "protected")
-    let draft = repost(protected)
+    let draft = repost(protected, .Some(nostr.RelayUrl.parse(nostr.internal.RELAY)?))?
     assert draft.content.is_empty()
     assert Repost.parse(nostr.internal.event_of(draft))?.embedded.is_none()
 }
 
-test "a repost whose content is no event is refused" {
-    let broken = event(.Repost, nostr.internal.row(["e", nostr.internal.ZERO]), "hello")
-    let read: Option<Repost> = try Repost.parse(broken)
-    assert read.is_none()
+test "a repost does not take another event for the one it names" {
+    let original = event(.TextNote, nostr.Tags.new(), "hello")
+    let tags = nostr.internal.row(["e", nostr.internal.ONES, nostr.internal.RELAY])
+    let read = Repost.parse(event(.Repost, tags, std.json.encode(original)))?
+    assert read.embedded.is_none()
+    assert read.event.id == nostr.EventId.from_hex(nostr.internal.ONES)?
+}
+
+test "a marked e tag and content that is only an ID are still a repost" {
+    let tags = nostr.internal.row(["e", nostr.internal.ONES, "", "root"])
+    let read = Repost.parse(event(.Repost, tags, "{\"id\":\"${nostr.internal.ONES}\"}"))?
+    assert read.event.id == nostr.EventId.from_hex(nostr.internal.ONES)?
+    assert read.event.author.is_none()
+    assert read.embedded.is_none()
 }
 
 test "every repost reads back" {
@@ -68,12 +78,22 @@ test "every repost reads back" {
         if t.bool() { tags.push_row(["-"]) }
         let original = event(kind, tags, t.utf8(16))
         let relay = nostr.internal.draw_relay(mut t)
-        let back: Option<Repost> = try Repost.parse(nostr.internal.event_of(repost(original, relay)))
-        let .Some(read) = move back else { return false }
+        let draft = try repost(original, relay)
+        if kind == .TextNote && relay.is_none() { return draft.is_err() }
+        let .Ok(written) = move draft else { return false }
+        let back = try Repost.parse(nostr.internal.event_of(written))
+        let .Ok(read) = move back else { return false }
         let relays: Vec<nostr.RelayUrl> = []
         if relay is .Some(hint) { relays.push(hint.clone()) }
         let target = nostr.nip19.Event { id: original.id, author: .Some(original.pubkey), kind: .Some(kind), relays }
         let embedded = if original.is_protected() { read.embedded.is_none() } else { read.embedded is .Some(inner) && inner == original }
         read.event == target && embedded && read.address.is_some() == (kind == .LongFormTextNote)
     }
+}
+
+test "a q tag is not written for an address nobody can have" {
+    let address = nostr.Address { kind: .TextNote, pubkey: nostr.PublicKey.from_hex(nostr.internal.ALICE)? }
+    let tags = nostr.Tags.new()
+    tags.push(Quote.Address(nostr.nip19.Address { address }))
+    assert tags.is_empty()
 }

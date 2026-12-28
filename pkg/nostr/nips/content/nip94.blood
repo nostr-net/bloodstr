@@ -44,10 +44,63 @@ pub struct Preview {
     pub hash: Option<nostr.Sha256Hash> = .None
 }
 
-pub fn File.to_draft(f: File) -> nostr.Draft {
+/// RFC 2045 section 5.1: type and subtype are tokens; parameter values can be case sensitive.
+priv fn media_type(text: str) -> str fails { nostr.Error } {
+    let slash = token_end(text, 0)?
+    if slash == text.len() || text.byte(slash) != '/' { fail nostr.Error.InvalidTag { name: "m" } }
+    let end = token_end(text, slash + 1)?
+    let at = end
+    while at < text.len() {
+        at = skip_space(text, at)
+        if at == text.len() { break }
+        if text.byte(at) != ';' { fail nostr.Error.InvalidTag { name: "m" } }
+        at = token_end(text, skip_space(text, at + 1))?
+        if at == text.len() || text.byte(at) != '=' { fail nostr.Error.InvalidTag { name: "m" } }
+        at += 1
+        if at < text.len() && text.byte(at) == '"' {
+            at += 1
+            while at < text.len() && text.byte(at) != '"' {
+                if text.byte(at) == '\\' { at += 1 }
+                if at == text.len() || text.byte(at) == '\r' || text.byte(at) == '\n' { fail nostr.Error.InvalidTag { name: "m" } }
+                at += 1
+            }
+            if at == text.len() { fail nostr.Error.InvalidTag { name: "m" } }
+            at += 1
+        } else {
+            at = token_end(text, at)?
+        }
+    }
+    let normalized = ""
+    for i in 0..end { normalized.push_byte(std.text.ascii_lower(text.byte(i)) & 127) }
+    normalized.push(text[end..])
+    normalized
+}
+
+priv fn skip_space(text: str, start: u64) -> u64 {
+    let at = start
+    while at < text.len() && (text.byte(at) == ' ' || text.byte(at) == '\t') { at += 1 }
+    at
+}
+
+priv fn token_end(text: str, start: u64) -> u64 fails { nostr.Error } {
+    let at = start
+    while at < text.len() {
+        let c = text.byte(at)
+        if c <= ' ' || c >= 127 { break }
+        match c {
+            '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' => break
+            _ => at += 1
+        }
+    }
+    if at == start { fail nostr.Error.InvalidTag { name: "m" } }
+    at
+}
+
+pub fn File.to_draft(f: File) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
     tags.push_row(["url", f.url.as_str()])
-    tags.push_row(["m", f.mime_type])
+    let mime = media_type(f.mime_type)?
+    tags.push_row(["m", mime])
     tags.push_row(["x", f.hash.to_hex()])
     if f.original_hash is .Some(hash) { tags.push_row(["ox", hash.to_hex()]) }
     if f.size is .Some(size) {
@@ -99,7 +152,7 @@ pub fn File.from_tags(tags: nostr.Tags) -> File fails { nostr.Error } {
     let hash = nostr.Sha256Hash.from_hex(digest) catch { _ => fail nostr.Error.InvalidTag { name: "x" } }
     let file = File {
         url,
-        mime_type: mime_type.to_owned(),
+        mime_type: media_type(mime_type) catch { nostr.Error.InvalidTag { .. } => mime_type.to_owned(), _ => ? },
         hash,
         magnet: text(tags, "magnet"),
         torrent_infohash: text(tags, "i"),

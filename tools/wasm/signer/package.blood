@@ -3,7 +3,7 @@ Package {
     name: "wasm_check.signer"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
     ffi: Ffi {
-        symbols: ["app_*"]
+        symbols: ["app_run"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
     deps: [

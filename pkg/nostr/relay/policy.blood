@@ -14,6 +14,7 @@ namespace nostr.relay
 /// connection.
 pub shareable service Policy default Policy.Open {
     /// Asked about an event that passed every check of the relay, before it is stored.
+    /// Signed NIP-62 requests to this relay go straight to the store.
     fn write(event: nostr.Event, context: Policy.Context) -> Policy.Write
     /// Asked about each filter of a `REQ`, `COUNT` or `NEG-OPEN`, which it may narrow or widen.
     fn read(mut filter: nostr.Filter, context: Policy.Context) -> Policy.Read
@@ -29,8 +30,15 @@ pub layer Policy.Open: Policy {
 pub struct Policy.Context {
     /// The address of the connection.
     pub peer: std.sys.SocketAddr
-    /// The key the client authenticated with (NIP-42).
+    /// The most recently authenticated key (NIP-42).
     pub public_key: Option<nostr.PublicKey>
+    /// Other keys still authenticated on this connection.
+    pub other_keys: Vec<nostr.PublicKey> = []
+}
+
+/// Whether the client authenticated as `key` during this connection.
+pub fn Policy.Context.is_authenticated(context: Policy.Context, key: nostr.PublicKey) -> bool {
+    context.public_key == .Some(key) || context.other_keys.contains(key)
 }
 
 /// The answer about an event.

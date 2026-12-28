@@ -55,6 +55,12 @@ test "candidates are at the root of each server, without immediate repeats" {
     assert urls == ["https://x.example/$URI_HASH.a%20b?k=1", "https://y.example/$URI_HASH.a%20b"]
 }
 
+test "server hints use the root with or without an explicit HTTP scheme" {
+    let uri = Uri { sha256: blob_hash(), servers: ["x.example/path", "ftp://y.example"] }
+    let urls = ["$url" for url in uri.candidates([])]
+    assert urls == ["https://x.example/${uri.sha256}.bin", "http://x.example/${uri.sha256}.bin"]
+}
+
 test "a URL names the last hash in it" {
     let first = "ec4425ff5e9446080d2f70440188e3ca5d6da8713db7bdeef73d0ed54d9093f0"
     let url = "https://cdn.example/$first/media/$URI_HASH.pdf"

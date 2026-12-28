@@ -40,4 +40,5 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: node tools/wasm/check.mjs
       - run: bun tools/wasm/signer.mjs
+      - run: bun test ./tools/wasm/sdk.test.mjs ./pkg/nostr/browser/glue.test.mjs
       - run: bun tools/wasm/sdk.mjs

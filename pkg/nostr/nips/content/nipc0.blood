@@ -23,11 +23,22 @@ pub struct Snippet {
     pub dependencies: Vec<str> = []
 }
 
-pub fn Snippet.to_draft(s: Snippet) -> nostr.Draft {
+priv fn check_repository(repository: Option<str>) fails { nostr.Error } {
+    let .Some(value) = repository else { return }
+    if (try nostr.Url.parse(value)).is_ok() { return }
+    if value.starts_with("30617:") && (try nostr.Address.parse(value)).is_ok() { return }
+    fail nostr.Error.InvalidTag { name: "repo" }
+}
+
+pub fn Snippet.to_draft(s: Snippet) -> nostr.Draft fails { nostr.Error } {
+    check_repository(s.repository)?
     let tags = nostr.Tags.new()
     if s.language is .Some(language) { tags.push_row(["l", unicode.lowercase(language)]) }
     push_text(mut tags, "name", s.name)
-    push_text(mut tags, "extension", s.extension)
+    if s.extension is .Some(extension) {
+        let value: view str = if extension.starts_with(".") { extension[1..] } else { extension }
+        tags.push_row(["extension", value])
+    }
     push_text(mut tags, "description", s.description)
     push_text(mut tags, "runtime", s.runtime)
     for license in s.licenses { tags.push_row(["license", license]) }

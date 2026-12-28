@@ -3,8 +3,9 @@ namespace nostr
 /// Longest accepted relay URL in bytes.
 priv const MAX_RELAY_URL_LEN: u64 = 1024
 
-/// The `ws://` or `wss://` address of a relay. It is shown with a trailing slash only if it
-/// was written with one, and compares equal either way when the path is empty.
+/// The `ws://` or `wss://` address of a relay. A single slash after the authority is
+/// optional and does not affect equality. A WebSocket URL has no fragment, so one that is
+/// written, as relay lists in the field do, is dropped.
 pub struct RelayUrl {
     priv url: Url
     priv has_trailing_slash: bool
@@ -13,26 +14,32 @@ pub struct RelayUrl {
 /// Parses a relay URL of at most 1024 bytes.
 pub fn RelayUrl.parse(text: str) -> RelayUrl fails { Error } {
     if text.len() > MAX_RELAY_URL_LEN { fail Error.UrlTooLong { len: text.len(), max: MAX_RELAY_URL_LEN } }
-    // Two URLs written without a separator between them.
-    if (try text.find("://")) is .Ok(first) {
-        if (try text.find_from("://", first + 3)) is .Ok(second) { fail Error.InvalidUrl { at: second } }
+    let endpoint: view str = text[..text.find("#") ?? text.len()]
+    // A second scheme in the authority suggests two concatenated URLs.
+    if (try endpoint.find("://")) is .Ok(first) {
+        if (try endpoint.find_from("://", first + 3)) is .Ok(second) {
+            if std.bytes.find_byte2(endpoint, first + 3, second, '/', '?') == second { fail Error.InvalidUrl { at: second } }
+        }
     }
-    let url = Url.parse(text)?
+    let url = Url.parse(endpoint)?
     if url.parts.scheme != "ws" && url.parts.scheme != "wss" { fail Error.UnsupportedScheme { scheme: url.parts.scheme.clone() } }
-    RelayUrl { url, has_trailing_slash: text.ends_with("/") }
+    // Credentials are no part of a WebSocket URL, and `wss://relay.example@other.host` misleads.
+    if !url.parts.userinfo.is_empty() { fail Error.InvalidUrl { at: text.find("@") ?? 0 } }
+    let relay = RelayUrl { url, has_trailing_slash: endpoint.ends_with("/") }
+    let len = relay.as_str().len()
+    if len > MAX_RELAY_URL_LEN { fail Error.UrlTooLong { len, max: MAX_RELAY_URL_LEN } }
+    relay
 }
 
-/// The serialization, with a trailing slash only if the parsed text had one.
+/// The serialization, preserving the choice of slash for the root endpoint.
 pub fn RelayUrl.as_str(u: RelayUrl) -> view str {
     if u.has_trailing_slash { u.url.parts.text } else { u.as_str_without_trailing_slash() }
 }
 
-/// The serialization without trailing slashes.
+/// Omits a lone root slash without changing the path or query of any other endpoint.
 pub fn RelayUrl.as_str_without_trailing_slash(u: RelayUrl) -> view str {
     let text: view str = u.url.parts.text
-    let end = text.len()
-    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
-    text[..end]
+    if u.url.parts.path == "/" && u.url.parts.query.is_none() { text[..text.len() - 1] } else { text }
 }
 
 /// The whole URL: host, path, port.
@@ -41,19 +48,33 @@ pub fn RelayUrl.as_url(u: RelayUrl) -> view Url { u.url }
 /// Whether the connection uses TLS.
 pub fn RelayUrl.is_secure(u: RelayUrl) -> bool { u.url.parts.scheme == "wss" }
 
+/// A final DNS root label does not change the domain.
+priv fn relay_host(u: RelayUrl) -> view str {
+    let host: view str = u.url.parts.host
+    if host.ends_with(".") { host[..host.len() - 1] } else { host }
+}
+
+priv fn mapped_ipv4(ip: std.sys.Ipv6Addr) -> Option<std.sys.Ipv4Addr> {
+    if ip.hi != 0 || (ip.lo >> 32) != 0xffff { return .None }
+    .Some(std.sys.Ipv4Addr.from_bits((ip.lo & 0xffff_ffff).to_u32()))
+}
+
 /// Whether the host is `localhost` or a loopback address.
 pub fn RelayUrl.is_localhost(u: RelayUrl) -> bool {
-    let host: view str = u.url.parts.host
-    if ipv6_of(host) is .Some(ip) { return ip == std.sys.Ipv6Addr.LOCALHOST }
+    let host: view str = relay_host(u)
+    if ipv6_of(host) is .Some(ip) {
+        if mapped_ipv4(ip) is .Some(v4) { return v4.octets()[0] == 127 }
+        return ip == std.sys.Ipv6Addr.LOCALHOST
+    }
     match try std.sys.Ipv4Addr.parse(host) { .Ok(ip) => ip.octets()[0] == 127, .Err(_) => host == "localhost" }
 }
 
 /// Whether the host is `localhost`, `*.localhost` or a private, link-local, shared or
 /// loopback address.
 pub fn RelayUrl.is_local_addr(u: RelayUrl) -> bool {
-    let host: view str = u.url.parts.host
+    let host: view str = relay_host(u)
     if ipv6_of(host) is .Some(ip) {
-        if ip.hi == 0 && (ip.lo >> 32) == 0xffff { return is_local_ipv4(std.sys.Ipv4Addr.from_bits((ip.lo & 0xffff_ffff).to_u32())) }
+        if mapped_ipv4(ip) is .Some(v4) { return is_local_ipv4(v4) }
         let first = ip.hi >> 48
         return (ip.hi == 0 && ip.lo <= 1) || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
     }
@@ -64,7 +85,7 @@ pub fn RelayUrl.is_local_addr(u: RelayUrl) -> bool {
 }
 
 /// Whether the host is an onion service.
-pub fn RelayUrl.is_onion(u: RelayUrl) -> bool { u.url.parts.host.ends_with(".onion") }
+pub fn RelayUrl.is_onion(u: RelayUrl) -> bool { relay_host(u).ends_with(".onion") }
 
 /// The address of a bracketed host.
 priv fn ipv6_of(host: str) -> Option<std.sys.Ipv6Addr> {

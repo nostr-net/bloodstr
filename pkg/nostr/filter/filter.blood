@@ -23,15 +23,19 @@ pub struct Filter {
 /// Values of the same letter are alternatives.
 pub fn Filter.tag_queries(values: [(TagLetter, view str)]) -> std.BTreeMap<TagLetter, Vec<str>> {
     let f = Filter {}
-    for (name, value) in values { f.insert_tag(name, value.to_owned()) }
+    for (name, value) in values { insert_value(mut f, name, value.to_owned()) }
     let Filter { tags, .. } = f
     tags
 }
 
 /// Accepts one more value for the tag `name`.
 pub fn Filter.insert_tag(mut f: Filter, name: TagLetter, value: str) {
+    insert_value(mut f, name, value.clone())
+}
+
+priv fn insert_value(mut f: Filter, name: TagLetter, move value: str) {
     let values = f.tags.remove(name) ?? []
-    values.push(value.clone())
+    values.push(move value)
     f.tags.insert(name, move values)
 }
 
@@ -71,9 +75,21 @@ priv fn distinct<T: Ord + std.Eq + std.Copy>(values: Vec<T>) -> Vec<T> {
     once
 }
 
-priv fn read_slot<T: std.Json>(mut pull: std.json.Pull, name: str, mut slot: Option<T>, mut seen: u32, bit: u32) fails { std.json.Bad } {
-    if (seen & (1 << bit)) != 0 { fail json_duplicate(pull.offset(), name) }
-    seen |= 1 << bit
+priv fn is_reference_hex(value: [u8]) -> bool {
+    if value.len() != 64 { return false }
+    for b in value { if !std.text.is_ascii_digit(b) && (b < 'a' || b > 'f') { return false } }
+    true
+}
+
+/// Reads a list condition. `null` is refused: taken as absent, it would widen the query.
+priv fn read_list<T: std.Json>(mut pull: std.json.Pull, name: str, mut slot: Option<T>) fails { std.json.Bad } {
+    if slot.is_some() { fail json_duplicate(pull.offset(), name) }
+    slot = .Some(pull.decode<T>()?)
+}
+
+/// Reads any other condition. Some clients write `null` for the ones they do not set.
+priv fn read_slot<T: std.Json>(mut pull: std.json.Pull, name: str, mut slot: Option<T>) fails { std.json.Bad } {
+    if slot.is_some() { fail json_duplicate(pull.offset(), name) }
     slot = pull.decode<Option<T>>()?
 }
 
@@ -104,34 +120,44 @@ impl std.Json for Filter {
     fn from_json(bytes: [u8], mut at: u64) -> Filter fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     /// Unknown keys are ignored, except `#` and a character that is no letter.
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Filter fails { std.json.Bad } {
-        let f = Filter {}
-        let seen: u32 = 0
         let pull = json_pull(bytes[at..])
-        pull.enter_object()?
-        while pull.next_field_key()? is .Some(raw) {
-            let key = std.json.key_str(raw)?
-            match key {
-                "ids" => read_slot(mut pull, key, mut f.ids, mut seen, 0)?
-                "authors" => read_slot(mut pull, key, mut f.authors, mut seen, 1)?
-                "kinds" => read_slot(mut pull, key, mut f.kinds, mut seen, 2)?
-                "search" => read_slot(mut pull, key, mut f.search, mut seen, 3)?
-                "since" => read_slot(mut pull, key, mut f.since, mut seen, 4)?
-                "until" => read_slot(mut pull, key, mut f.until, mut seen, 5)?
-                "limit" => read_slot(mut pull, key, mut f.limit, mut seen, 6)?
-                _ => {
-                    if key.starts_with("#") && key.char_count() == 2 {
-                        let here = at + pull.offset()
-                        let name = TagLetter.of(key[1..]) ?? fail json_expected(here, "a `#<letter>` key")
-                        let values: Vec<str> = pull.decode()?
-                        f.tags.insert(name, move values)
-                    } else {
-                        let _ = pull.read_raw()?
-                    }
-                }
-            }
-        }
+        let f = read_filter(mut pull) catch { e => fail json_error_at(at, move e) }
         at += pull.offset()
         f
     }
     fn absent() -> Filter fails { std.json.Bad } { fail json_missing("a filter") }
+}
+
+priv fn read_filter(mut pull: std.json.Pull) -> Filter fails { std.json.Bad } {
+    let f = Filter {}
+    pull.enter_object()?
+    while pull.next_field_key()? is .Some(raw) {
+        let key = std.json.key_str(raw)?
+        match key {
+            "ids" => read_list(mut pull, key, mut f.ids)?
+            "authors" => read_list(mut pull, key, mut f.authors)?
+            "kinds" => read_list(mut pull, key, mut f.kinds)?
+            "search" => read_slot(mut pull, key, mut f.search)?
+            "since" => read_slot(mut pull, key, mut f.since)?
+            "until" => read_slot(mut pull, key, mut f.until)?
+            "limit" => read_slot(mut pull, key, mut f.limit)?
+            _ => {
+                if !key.starts_with("#") || key.char_count() != 2 {
+                    pull.skip_value()?
+                    continue
+                }
+                let here = pull.offset()
+                let name = TagLetter.of(key[1..]) ?? fail json_expected(here, "a `#<letter>` key")
+                if f.tags.contains(name) { fail json_duplicate(here, key) }
+                let values: Vec<str> = pull.decode()?
+                if name == TagLetter.E || name == TagLetter.P {
+                    for value in values {
+                        if !is_reference_hex(value) { fail json_expected(here, "64 lowercase hex digits") }
+                    }
+                }
+                f.tags.insert(name, move values)
+            }
+        }
+    }
+    f
 }

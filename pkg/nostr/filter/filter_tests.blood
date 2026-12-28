@@ -89,6 +89,31 @@ test "a repeated field is refused" {
     assert (try std.json.decode<Filter>(r#"{"limit":1,"limit":2}"#)) is .Err(_)
 }
 
+test "a repeated tag condition cannot replace an earlier one" {
+    assert (try filter_of(r##"{"#t":[],"\u0023t":["x"]}"##)) is .Err(_)
+}
+
+test "a null list is refused, any other null condition is absent" {
+    for name in ["ids", "authors", "kinds", "#t"] {
+        assert (try filter_of("{\"$name\":null}")) is .Err(_)
+    }
+    for name in ["since", "until", "search", "limit"] {
+        assert filter_of("{\"$name\":null}")? == Filter {}
+    }
+}
+
+test "event and public key filter values are exact lowercase hex" {
+    for name in ["ids", "authors", "#p", "#e"] {
+        for value in ["a", "z".repeat(64), "1".repeat(65)] {
+            assert (try filter_of("{\"$name\":[\"$EID\",\"$value\"]}")) is .Err(_)
+        }
+        assert filter_of("{\"$name\":[]}")? != Filter {}
+    }
+    // Tag values are compared as text, so an uppercase one would silently match nothing.
+    assert (try filter_of("{\"#p\":[\"${"A".repeat(64)}\"]}")) is .Err(_)
+    assert filter_of(r##"{"#P":["x"]}"##)? == only(TagLetter.UPPER_P, "x")
+}
+
 test "match an event" {
     let event_id = EventId.from_hex(EID)?
     let pubkey = PublicKey.from_hex(PK)?

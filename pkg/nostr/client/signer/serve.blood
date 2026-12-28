@@ -15,7 +15,8 @@ pub layer Approval.All: Approval {
 
 pub struct SignerServiceConfig {
     pub relays: Vec<nostr.RelayUrl>
-    /// A client has to send it with `connect` before anything else is answered. `.None`: whoever
+    /// Admits one client: the first whose `connect` with it is approved. That client may connect with
+    /// it again until it logs out; every other is refused. Until then only `ping` is answered. `.None`: whoever
     /// knows the signer's key is heard, and [[Approval]] alone decides.
     pub secret: Option<nostr.nip46.Secret> = .None
 }
@@ -23,8 +24,15 @@ pub struct SignerServiceConfig {
 /// The connection one serving loop answers.
 priv struct SignerSession {
     relays: Vec<nostr.RelayUrl>
-    /// Clients that have shown the secret.
-    connected: std.BTreeSet<nostr.PublicKey>
+    /// Whom the bunker secret has admitted. NIP-46 wants it ignored from anyone else afterwards.
+    pairing: BunkerState = .Unused
+}
+
+@derive(Copy)
+priv enum BunkerState {
+    Unused
+    Connected(nostr.PublicKey)
+    Ended
 }
 
 /// Requests are answered only if dated after the server's start: a client whose clock runs behind is
@@ -62,7 +70,7 @@ pub fn serve_signer<R: ?Discard>(move keys: nostr.Keys, move config: SignerServi
         let serving = fork {
             let mine = own.with { k => k.duplicate() }
             defer mine.wipe()
-            let session = SignerSession { relays: relays.clone(), connected: std.BTreeSet.new() }
+            let session = SignerSession { relays: relays.clone() }
             let inbox = open_inbox(id, filter, relays, .None, since)
             defer close_inbox(move inbox)
             while next_request(mut inbox, stopped) is .Some(event) { answer_signing(mut session, mine, secret, stopped, event) }
@@ -98,7 +106,7 @@ pub fn serve_invitation<R: ?Discard>(move keys: nostr.Keys, invitation: nostr.ni
         let serving = fork {
             let mine = own.with { k => k.duplicate() }
             defer mine.wipe()
-            let session = SignerSession { relays: relays.clone(), connected: std.BTreeSet.new() }
+            let session = SignerSession { relays: relays.clone() }
             let inbox = open_inbox(id, filter, relays, .Some(client), since)
             defer close_inbox(move inbox)
             while next_request(mut inbox, stopped) is .Some(event) {
@@ -143,7 +151,7 @@ priv fn accept_invitation(keys: nostr.Keys, invitation: nostr.nip46.ConnectUri)
     needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
     let reply = invitation.secret.echo(fresh_id()?)
     let event = reply.to_event(keys, invitation.client) catch { e => fail nostr.Signer.Error.Unavailable { reason: "$e" } }
-    let receipt = nostr.Relays.publish(event, .Some(invitation.relays)) catch { e => fail relay_failed(e) }
+    let receipt = nostr.Relays.publish_to(event, .Some(invitation.relays)) catch { e => fail relay_failed(e) }
     if !may_have_arrived(receipt) { fail .Unavailable { reason: "no relay took the response" } }
 }
 
@@ -162,7 +170,7 @@ priv fn answer_signing(
     let response: nostr.nip46.Response = match move try call.request() {
         .Ok(request) => match (refusal(mut session, me, secret, stopped, event.pubkey, call, request)) {
             .Some(why) => .Failed(why)
-            .None => perform_signing(mut session, event.pubkey, move request)
+            .None => perform_signing(mut session, move request)
         }
         .Err(e) => .Failed("$e")
     }
@@ -171,7 +179,7 @@ priv fn answer_signing(
     if sealed is .Some(answer) { send_answer(answer, session.relays) }
 }
 
-/// Why the request is not carried out, if it is not. Records the clients that show the secret.
+/// Why the request is not carried out, if it is not. Records a successful pairing.
 priv fn refusal(
     mut session: SignerSession,
     signer: nostr.PublicKey,
@@ -184,13 +192,20 @@ priv fn refusal(
     let guarded = secret.with { s => s.is_some() }
     if request is .Connect { signer: named, .. } {
         if named != signer { return .Some("wrong remote signer public key") }
+        // The paired client may repeat it: the answer was lost, or the application started anew.
+        let free = match session.pairing {
+            .Unused => true
+            .Connected(key) => key == client
+            .Ended => false
+        }
+        if !free { return .Some("already paired") }
         let shown = secret.with { s => match s { .Some(expected) => expected.opens(call), .None => true } }
         if !shown { return .Some("wrong secret") }
-    } else if guarded && !(request is .Ping) && !session.connected.contains(client) {
-        return .Some("not connected")
+    } else if guarded && !(request is .Ping) {
+        if !(session.pairing is .Connected(key) && key == client) { return .Some("not connected") }
     }
     if !approved(client, request, stopped) { return .Some("rejected") }
-    if guarded && request is .Connect { .. } { let _ = session.connected.insert(client) }
+    if guarded && request is .Connect { .. } { session.pairing = .Connected(client) }
     .None
 }
 
@@ -209,12 +224,12 @@ priv fn approved(client: nostr.PublicKey, request: nostr.nip46.Request, stopped:
     }
 }
 
-priv fn perform_signing(mut session: SignerSession, client: nostr.PublicKey, move request: nostr.nip46.Request) -> nostr.nip46.Response
+priv fn perform_signing(mut session: SignerSession, move request: nostr.nip46.Request) -> nostr.nip46.Response
     needs { nostr.Signer } {
     match move request {
         .Connect { .. } => .Ack
         .Logout => {
-            let _ = session.connected.remove(client)
+            if session.pairing is .Connected(_) { session.pairing = .Ended }
             .Ack
         }
         .Ping => .Pong

@@ -28,6 +28,8 @@ priv linear struct Connection {
     session: Option<Session>
     /// What the poller watches the socket for.
     watched: Watched
+    /// Send the advertised NIP-42 challenge before reading even already buffered messages.
+    greet: bool
     /// Whether events that arrive while a worker has the session can matter.
     listening: bool = false
     done: Done
@@ -72,7 +74,7 @@ priv fn websocket_config(limits: Limits) -> wsocket.Config {
 /// Releases a connection without the bookkeeping of [[drop_connection]], for a task that ends.
 priv fn discard_connection(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
-        conn, raw: _, peer: _, serial: _, session: _, watched: _, listening: _, done, backlog, lagged: _, skipped: _,
+        conn, raw: _, peer: _, serial: _, session: _, watched: _, greet: _, listening: _, done, backlog, lagged: _, skipped: _,
         blocked: _, scheduled: _, unsent: _,
     } = move c
     conn.abort()
@@ -88,7 +90,7 @@ priv fn release_events(move events: Vec<std.sync.Shared<Published>>) {
 priv fn drop_connection(hub: Hub, mut task: Task, i: u64, move c: Connection, move end: End)
     needs { std.sys.Net, std.sys.Poll, std.Log } {
     let Connection {
-        conn, raw, peer, serial: _, session: _, watched, listening: _, done, backlog, lagged: _, skipped: _, blocked: _,
+        conn, raw, peer, serial: _, session: _, watched, greet: _, listening: _, done, backlog, lagged: _, skipped: _, blocked: _,
         scheduled: _, unsent: _,
     } = move c
     if watched != .Nothing { unwatch(mut task.poller, raw) }
@@ -126,6 +128,7 @@ priv fn open_connection(hub: Hub, mut task: Task, move conn: wsocket.Conn, raw: 
     task.serial += 1
     let c = Connection {
         conn, raw, peer, serial: task.serial, session: .Some(new_session(hub.rules.rates, peer)),
+        greet: hub.rules.challenge_on_connect,
         watched: if watching.is_ok() { .Input } else { .Nothing }, done, backlog: Vec.new_linear(),
     }
     let _ = hub.clients.fetch_add(1, .SeqCst)
@@ -161,7 +164,7 @@ priv fn queue_frame(mut c: Connection, move frame: str) -> Option<End> needs { s
 /// Watches the socket for what the connection waits for: room to write, else input. While a worker
 /// has the session the watch for input is left in place until input shows up, which spares a
 /// request-and-answer client two system calls a message.
-priv fn set_interest(mut task: Task, mut c: Connection, i: u64) needs { std.sys.Poll } {
+priv fn set_interest(mut task: Task, mut c: Connection, i: u64) needs { std.sys.Poll } fails { std.sys.IoError } {
     let wanted: Watched = if c.blocked {
         .Output
     } else if c.session is .None {
@@ -171,17 +174,13 @@ priv fn set_interest(mut task: Task, mut c: Connection, i: u64) needs { std.sys.
     }
     if wanted == c.watched { return }
     if wanted == .Nothing {
-        unwatch(mut task.poller, c.raw)
+        std.sys.Poll.deregister(mut task.poller, c.raw)?
     } else {
         let interest = if wanted == .Output { writable() } else { readable() }
-        // The socket is gone when the closing handshake just ended; the next read says so.
-        let watched = if c.watched == .Nothing {
-            try watch(mut task.poller, c.raw, connection_token(i), interest)
+        if c.watched == .Nothing {
+            watch(mut task.poller, c.raw, connection_token(i), interest)?
         } else {
-            try rewatch(mut task.poller, c.raw, connection_token(i), interest)
-        }
-        match watched {
-            .Ok(_) | .Err(_) => (),
+            rewatch(mut task.poller, c.raw, connection_token(i), interest)?
         }
     }
     c.watched = wanted
@@ -195,12 +194,15 @@ priv fn flush(mut task: Task, mut c: Connection, i: u64) -> Option<End> needs { 
         .Err(cause) => return .Some(.Failed(.WebSocket { cause })),
     }
     c.blocked = !done
-    set_interest(mut task, mut c, i)
+    // The closing handshake took the socket with it: a poller would refuse it now.
+    if !c.conn.is_open() { return .Some(.Closed) }
+    if (try set_interest(mut task, mut c, i)) is .Err(cause) { return .Some(.Failed(.Events { cause })) }
     .None
 }
 
 /// Queues the event for every subscription it matches.
-priv fn deliver(mut c: Connection, published: Published) -> Option<End> needs { std.sys.Random } {
+priv fn deliver(mut c: Connection, published: Published) -> Option<End> needs { std.sys.Random, std.sys.Clock } {
+    if published.expiration is .Some(at) && at <= nostr.Timestamp.now() { return .None }
     let frames: Vec<str> = []
     if c.session is .Some(session) {
         for subscription in session.subscriptions {
@@ -254,7 +256,7 @@ priv fn close_lagged(mut c: Connection) -> Option<End> needs { std.sys.Random, s
 
 /// Sends one new event on its way to a connection.
 priv fn offer(hub: Hub, mut task: Task, mut c: Connection, i: u64, published: std.sync.Shared<Published>) -> Option<End>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if c.lagged {
         c.skipped += 1
         return .None
@@ -286,7 +288,7 @@ priv fn schedule(mut task: Task, mut c: Connection, i: u64) {
 
 /// Sends the events that waited, as far as the socket takes them.
 priv fn send_backlog(mut task: Task, mut c: Connection, i: u64) -> Option<End>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if c.blocked || c.backlog.is_empty() { return .None }
     let waiting = std.mem.replace(mut c.backlog, Vec.new_linear())
     waiting.reverse()
@@ -309,12 +311,24 @@ priv fn send_backlog(mut task: Task, mut c: Connection, i: u64) -> Option<End>
 /// the backlog, then handle messages.
 priv fn serve(hub: Hub, mut task: Task, mut c: Connection, i: u64) -> Option<End>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    if c.greet {
+        c.greet = false
+        if std.mem.replace(mut c.session, .None) is .Some(taken) {
+            let session = taken
+            let challenge = challenge_for(mut session) catch { e => return .Some(.Failed(e)) }
+            c.session = .Some(session)
+            let message: nostr.RelayMessage = .Auth { challenge }
+            if queue_frame(mut c, std.json.encode(message)) is .Some(end) { return .Some(end) }
+        }
+    }
     if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
     if c.blocked { return .None }
     if c.session is .None {
         // More arrived than will be read now.
         if c.watched == .Input {
-            unwatch(mut task.poller, c.raw)
+            if (try std.sys.Poll.deregister(mut task.poller, c.raw)) is .Err(cause) {
+                return .Some(.Failed(.Events { cause }))
+            }
             c.watched = .Nothing
         }
         return .None
@@ -373,13 +387,18 @@ priv fn handle_frame(hub: Hub, task: Task, mut c: Connection, i: u64, move messa
     match move message {
         .Text(json) => {
             if logs(.Trace) { log(.Trace, "Received $json") }
-            match move try std.json.decode<nostr.ClientMessage>(json) {
-                .Ok(parsed) => {
+            match move try decode_message(json, hub.rules.limits) {
+                .Ok((parsed, size)) => {
                     if needs_worker(parsed) {
                         c.listening = !session.subscriptions.is_empty() || parsed is .Req { .. }
+                        // Taken as the `REQ` arrives. What was numbered before is stored, and may
+                        // still be on its way here: it must not arrive again. What is numbered from
+                        // now on is delivered even while a worker reads the store, so that nothing
+                        // is lost, at the price of an event now and then arriving twice.
+                        if parsed is .Req { .. } { session.horizon = hub.published.load(.SeqCst) }
                         submit(hub.jobs, .Message {
                             hub: task.home.share(), task: task.index, connection: i, serial: c.serial, session,
-                            message: move parsed, size: json.len(),
+                            message: move parsed, size,
                         })
                         return .None
                     }
@@ -469,7 +488,7 @@ priv fn turn(hub: Hub, mut task: Task, i: u64)
 
 /// Offers a new event to every connection of the task.
 priv fn fan_out(hub: Hub, mut task: Task, published: std.sync.Shared<Published>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.Log } {
     for i in 0..task.connections.len() {
         let .Some(c) = take(mut task, i) else { continue }
         match move offer(hub, mut task, mut c, i, published) {

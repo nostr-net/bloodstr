@@ -4,7 +4,12 @@ Package {
     name: "nostr.browser"
     version: "0.1.0"
     caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
-    ffi: Ffi { symbols: ["nostr_ws_*", "nostr_window_*"] }
+    ffi: Ffi {
+        symbols: [
+            "nostr_ws_open", "nostr_ws_send", "nostr_ws_close", "nostr_ws_next", "nostr_ws_take",
+            "nostr_window_call", "nostr_window_take",
+        ]
+    }
     deps: [
         Dep { name: "nostr", caps: [.Clock, .Random] }
         Dep { name: "wsocket", caps: [.Clock, .Fs, .Net, .Random] }

@@ -71,7 +71,7 @@ test "a missing, empty or malformed poll type means a single choice" {
 
 test "a poll is written as type, options, relays and closing time" {
     let poll = Poll { question: "q?", choices: [Poll.Choice { id: "a", label: "A" }], ends_at: .Some(nostr.Timestamp.from_secs(9)) }
-    let draft = poll.to_draft()
+    let draft = poll.to_draft()?
     assert draft.kind == .Poll
     assert draft.content == "q?"
     assert draft.tags == nostr.Tags.from_rows([["polltype", "singlechoice"], ["option", "a", "A"], ["endsAt", "9"]])?
@@ -80,11 +80,42 @@ test "a poll is written as type, options, relays and closing time" {
 test "a vote names the poll and the chosen options" {
     let id = "9d1b6b9562e66f2ecf35eb0a3c2decc736c47fddb13d6fb8f87185a153ea3634"
     let vote = Response { poll: nostr.EventId.from_hex(id)?, choices: ["a", "b"] }
-    let draft = vote.to_draft()
+    let draft = vote.to_draft()?
     assert draft.kind == .PollResponse
     assert draft.tags == nostr.Tags.from_rows([["e", id], ["response", "a"], ["response", "b"]])?
     assert Response.parse(event_of(draft))? == vote
     assert (try Response.parse(event_of(nostr.Draft { kind: .PollResponse }))) is .Err(.MissingTag { .. })
+}
+
+test "polls are written with alphanumeric option IDs and read with any" {
+    for id in ["a b", "a!", "93803e97-f428"] {
+        let tags = nostr.internal.row(["option", id, "choice"])
+        let poll = Poll.parse(event_of(nostr.Draft { kind: .Poll, tags }))?
+        assert poll.choices.len() == 1
+        assert (try poll.to_draft()) is .Err(.InvalidTag { .. })
+    }
+    let tags = nostr.internal.row(["option", "", "choice"])
+    assert Poll.parse(event_of(nostr.Draft { kind: .Poll, tags }))?.choices.is_empty()
+}
+
+test "a vote is written with a response only, and read without one as choosing nothing" {
+    let poll = nostr.EventId.from_hex(nostr.internal.ONES)?
+    assert (try Response { poll, choices: [] }.to_draft()) is .Err(.MissingTag { .. })
+    let tags = nostr.internal.row(["e", nostr.internal.ONES])
+    assert Response.parse(event_of(nostr.Draft { kind: .PollResponse, tags }))?.choices.is_empty()
+}
+
+test "a vote names UUID options as deployed polls have them" {
+    let poll = nostr.EventId.from_hex(nostr.internal.ONES)?
+    let vote = Response { poll, choices: ["93803e97-f428-4137-a269-8522f52c798d"] }
+    assert Response.parse(event_of(vote.to_draft()?))? == vote
+}
+
+test "a repeated response counts once in first-choice order" {
+    let tags = nostr.Tags.from_rows([["e", nostr.internal.ONES.clone()], ["response", "b"], ["response", "a"], ["response", "b"]])?
+    assert Response.parse(event_of(nostr.Draft { kind: .PollResponse, tags }))?.choices == ["b", "a"]
+    let vote = Response { poll: nostr.EventId.from_hex(nostr.internal.ONES)?, choices: ["b", "a", "b"] }
+    assert vote.to_draft()?.tags == nostr.Tags.from_rows([["e", nostr.internal.ONES.clone()], ["response", "b"], ["response", "a"]])?
 }
 
 test "any poll survives the round trip" {
@@ -93,12 +124,18 @@ test "any poll survives the round trip" {
     verify.property(name: "nip88_round_trip", trials: 100) { mut t =>
         let poll = Poll { question: words[t.pick(4)].clone() }
         if t.pick(2) == 1 { poll.type = .MultipleChoice }
-        for _ in 0..t.uint_span(0, 4) { poll.choices.push(Poll.Choice { id: words[t.pick(4)].clone(), label: words[t.pick(4)].clone() }) }
+        for i in 0..t.uint_span(0, 4) { poll.choices.push(Poll.Choice { id: "a$i", label: words[t.pick(4)].clone() }) }
         for _ in 0..t.uint_span(0, 3) { poll.relays.push(relays[t.pick(2)].clone()) }
         if t.pick(2) == 1 { poll.ends_at = .Some(nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000))) }
-        match try Poll.parse(event_of(poll.to_draft())) {
+        let .Ok(draft) = move (try poll.to_draft()) else { return false }
+        match try Poll.parse(event_of(draft)) {
             .Ok(back) => back == poll
             .Err(_) => false
         }
     }
+}
+
+test "a poll with a repeated option ID is not written" {
+    let poll = Poll { question: "?", choices: [Poll.Choice { id: "a", label: "Yes" }, Poll.Choice { id: "a", label: "No" }] }
+    assert (try poll.to_draft()) is .Err(.InvalidTag { .. })
 }

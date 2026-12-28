@@ -37,13 +37,16 @@ pub struct Difference {
     pub need: Vec<Id> = []
 }
 
-priv fn check_limit(frame_limit: Option<u64>) fails { Error } {
+priv fn check_session(storage: Storage, frame_limit: Option<u64>) fails { Error } {
     if frame_limit is .Some(limit) && limit < MIN_FRAME_LIMIT { fail .FrameLimitTooSmall { limit } }
+    if !storage.is_empty() && storage.items[storage.len() - 1].timestamp == std.u64.MAX {
+        fail .ReservedTimestamp
+    }
 }
 
 /// `frame_limit` bounds the bytes of each message; without one a message grows with the difference.
 pub fn Initiator.new(move storage: Storage, frame_limit: Option<u64> = .None) -> Initiator fails { Error } {
-    check_limit(frame_limit)?
+    check_session(storage, frame_limit)?
     Initiator { storage, frame_limit }
 }
 
@@ -57,17 +60,21 @@ pub fn Initiator.initiate(i: Initiator) -> Vec<u8> {
 
 /// Reads an answer of the responder, appends what it reveals to `difference`, and returns the next
 /// message to send, or none when the difference is complete. An id can be reported in more than one
-/// round when a frame limit cuts an answer short.
+/// round when a frame limit cuts an answer short. An error leaves `difference` unchanged.
 pub fn Initiator.reconcile(i: Initiator, reply: [u8], mut difference: Difference) -> Option<Vec<u8>> fails { Error } {
     let version = read_version(reply)?
     if version != VERSION { fail .UnsupportedVersion { byte: version } }
+    let have = difference.have.len()
+    let need = difference.need.len()
+    errdefer difference.have.truncate(have)
+    errdefer difference.need.truncate(need)
     let out = answer(i.storage, i.frame_limit, reply, .Initiator, mut difference)?
     if out.len() == 1 { .None } else { .Some(out) }
 }
 
 /// `frame_limit` bounds the bytes of each answer; without one an answer grows with the difference.
 pub fn Responder.new(move storage: Storage, frame_limit: Option<u64> = .None) -> Responder fails { Error } {
-    check_limit(frame_limit)?
+    check_session(storage, frame_limit)?
     Responder { storage, frame_limit }
 }
 
@@ -101,7 +108,6 @@ priv enum Role {
 priv fn answer(storage: Storage, frame_limit: Option<u64>, message: [u8], role: Role, mut difference: Difference) -> Vec<u8> fails { Error } {
     let out: Vec<u8> = [VERSION]
     let at: u64 = 1
-    let previous_in: u64 = 0
     let previous_out: u64 = 0
     let lower: u64 = 0
     let previous_bound = Bound.before(0)
@@ -117,8 +123,8 @@ priv fn answer(storage: Storage, frame_limit: Option<u64>, message: [u8], role: 
 
     while at < message.len() {
         range.clear()
-        let bound = read_bound(message, mut at, mut previous_in)?
-        let mode = read_var_int(message, mut at)
+        let bound = read_bound(message, mut at, previous_bound.item)?
+        let mode = read_var_int(message, mut at)?
         if mode > MODE_ID_LIST { fail .UnknownMode { mode } }
         let upper = lower_bound(storage, lower, bound.item)
 
@@ -136,7 +142,7 @@ priv fn answer(storage: Storage, frame_limit: Option<u64>, message: [u8], role: 
                 split_range(storage, mut previous_out, lower, upper, bound, mut range)
             }
         } else {
-            let count = read_var_int(message, mut at)
+            let count = read_var_int(message, mut at)?
             // The count comes from the peer: check that the message holds that many ids.
             if count > (message.len() - at) / ID_LEN { fail .Truncated }
             let listed = read_bytes(message, mut at, count * ID_LEN)?
@@ -294,16 +300,18 @@ priv fn push_var_int(mut out: Vec<u8>, n: u64) {
     out.push(n.to_u8() & 0x7f)
 }
 
-/// Reads a base-128 number, stopping at the end of the input; bits above 64 are dropped.
-priv fn read_var_int(message: [u8], mut at: u64) -> u64 {
+/// Reads a base-128 number. It has to end and to fit in 64 bits; leading zero digits, which no
+/// encoder writes, change no value and are read past.
+priv fn read_var_int(message: [u8], mut at: u64) -> u64 fails { Error } {
     let n: u64 = 0
     while at < message.len() {
         let byte = message[at]
         at += 1
+        if n > std.u64.MAX >> 7 { fail .InvalidVarint }
         n = (n << 7) | (byte & 0x7f).to_u64()
-        if (byte & 0x80) == 0 { break }
+        if (byte & 0x80) == 0 { return n }
     }
-    n
+    fail .Truncated
 }
 
 priv fn read_bytes(message: [u8], mut at: u64, len: u64) -> [u8] from { message } fails { Error } {
@@ -314,15 +322,19 @@ priv fn read_bytes(message: [u8], mut at: u64, len: u64) -> [u8] from { message 
 }
 
 /// Timestamps travel as one plus the difference from the previous one; 0 stands for infinity.
-priv fn read_bound(message: [u8], mut at: u64, mut previous: u64) -> Bound fails { Error } {
-    let encoded = read_var_int(message, mut at)
-    let delta = if encoded == 0 { std.u64.MAX } else { encoded - 1 }
-    previous = delta.saturating_add(previous)
-    let len = read_var_int(message, mut at)
+priv fn read_bound(message: [u8], mut at: u64, previous: Item) -> Bound fails { Error } {
+    let encoded = read_var_int(message, mut at)?
+    let timestamp = std.u64.MAX
+    if encoded != 0 {
+        if encoded - 1 >= std.u64.MAX - previous.timestamp { fail .InvalidBound }
+        timestamp = previous.timestamp + (encoded - 1)
+    }
+    let len = read_var_int(message, mut at)?
     let prefix = read_bytes(message, mut at, len)?
     if len > ID_LEN { fail .IdTooLong { len } }
-    let bound = Bound.before(previous)
+    let bound = Bound.before(timestamp)
     for i in 0..len { bound.item.id.bytes[i] = prefix[i] }
+    if bound.item < previous { fail .InvalidBound }
     bound.id_len = len
     bound
 }

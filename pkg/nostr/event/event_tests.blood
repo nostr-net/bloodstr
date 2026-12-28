@@ -32,19 +32,14 @@ test "a signed draft verifies, and a changed one does not" {
     }
 }
 
-test "expiration is compared with the given time" {
-    provide { std.sys.Host } {
-        let keys = Keys.generate()?
-        defer Keys.wipe(move keys)
-        let tags = Tags.new()
-        tags.push_row(["expiration", "1600000000"])
-        let event = Draft { kind: .TextNote, content: "my content", tags: move tags }.sign(keys)?
-        assert event.is_expired(Timestamp.now())
-        assert event.is_expired(Timestamp.from_secs(1600000001))
-        assert !event.is_expired(Timestamp.from_secs(1600000000))
-        let plain = Draft { kind: .TextNote, content: "my content" }.sign(keys)?
-        assert !plain.is_expired(Timestamp.now())
-    }
+test "an event expires at the second named by its expiration tag" {
+    let event = std.json.decode<Event>(ALLOCATIONS_NEITHER_CONTENT_NOR_TAGS)?
+    let at = Timestamp.from_secs(1600000000)
+    assert !event.is_expired(at)
+    event.tags.push_row(["expiration", "1600000000"])
+    assert !event.is_expired(at.sub_secs(1))
+    assert event.is_expired(at)
+    assert event.is_expired(at.add_secs(1))
 }
 
 test "published events verify" {

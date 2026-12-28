@@ -42,6 +42,17 @@ test "a bunker URI names the signer, its relays and a secret" {
     assert shown(uri.to_uri()) == "bunker://$B?relay=wss://relay.nsec.app&secret=abcd"
 }
 
+test "connection tokens preserve relay paths and queries ending in slash" {
+    for relay in ["wss://r.example/a/", "wss://r.example/?next=/"] {
+        assert rewritten("bunker://$B?relay=$relay")? == "bunker://$B?relay=$relay"
+        let uri = ConnectUri.parse("nostrconnect://$C?relay=$relay&secret=x")?
+        defer uri.wipe()
+        let back = ConnectUri.parse(shown(uri.to_uri()))?
+        defer back.wipe()
+        assert back.relays == uri.relays
+    }
+}
+
 test "a bunker URI needs no secret" {
     let uri = BunkerUri.parse("bunker://$B?relay=wss://relay.nsec.app")?
     defer uri.wipe()
@@ -102,7 +113,30 @@ test "incomplete and foreign URIs are refused" {
     assert refusal("bunker://$B?secret=s") == .Some(.MissingRelay)
     assert refusal("bunker://nothex?relay=wss://a.example") == .Some(.InvalidUri)
     assert refusal("bunkers://$B?relay=wss://a.example") == .Some(.InvalidUri)
-    assert refusal("bunker://$B?relay=https://a.example") is .Some(.Invalid { .. })
+    assert refusal("bunker://$B?relay=https://a.example") == .Some(.MissingRelay)
+    assert rewritten("bunker://$B?relay=https://a.example&relay=wss://b.example")? == "bunker://$B?relay=wss://b.example"
+}
+
+test "a connection secret cannot be empty or repeated" {
+    assert refusal("nostrconnect://$C?relay=wss://r.example&secret=") == .Some(.MissingSecret)
+    assert refusal("nostrconnect://$C?relay=wss://r.example&secret=a&secret=b").is_some()
+    assert refusal("bunker://$B?relay=wss://r.example&secret=a&secret=b").is_some()
+    assert rewritten("bunker://$B?relay=wss://r.example&secret=")? == "bunker://$B?relay=wss://r.example"
+    let empty = Secret.new("")
+    defer empty.wipe()
+    assert !empty.confirms(empty.echo("1"))
+}
+
+test "a URI pasted with a line end is read" {
+    let uri = BunkerUri.parse(" bunker://$B?relay=wss://r.example&secret=abcd\n")?
+    defer uri.wipe()
+    assert shown(uri.to_uri()) == "bunker://$B?relay=wss://r.example&secret=abcd"
+}
+
+test "the key is the entire connection authority" {
+    for name in ["$B@$C", "$C:443", "$C/extra"] {
+        assert refusal("bunker://$name?relay=wss://r.example") == .Some(.InvalidUri)
+    }
 }
 
 test "the scheme of a URI is read in any case" {
@@ -129,10 +163,11 @@ test "no secret or private text is shown" {
 
 test "a request is written with positional parameters" {
     let connect = Request.Connect { signer: key(B)?, permissions: [], metadata: .None }
-    assert connect.to_call("1").params == [B]
+    let call = provide { std.sys.Clock.Fixed } { connect.to_call("1") }
+    assert call.params == [B]
     let secret = Secret.new("s")
     defer secret.wipe()
-    let carrying = connect.to_call("1")
+    let carrying = move call
     secret.add_to(mut carrying)
     assert carrying.params == [B, "s"]
     let described = Request.Connect {
@@ -140,18 +175,20 @@ test "a request is written with positional parameters" {
         permissions: [],
         metadata: .Some(Metadata { name: .Some("Satori"), url: .Some(nostr.Url.parse("https://satori.example")?) }),
     }
-    assert described.to_call("1").params == [B, "", "", r#"{"name":"Satori","url":"https://satori.example/"}"#]
+    let description = provide { std.sys.Clock.Fixed } { described.to_call("1") }
+    assert description.params == [B, "", "", r#"{"name":"Satori","url":"https://satori.example/"}"#]
     let limited = Request.Connect { signer: key(B)?, permissions: [Permission { method: .SignEvent, kind: .Some(.TextNote) }, Permission { method: .Ping }], metadata: .None }
-    assert limited.to_call("1").params == [B, "", "sign_event:1,ping"]
+    let permissions = provide { std.sys.Clock.Fixed } { limited.to_call("1") }
+    assert permissions.params == [B, "", "sign_event:1,ping"]
 }
 
 test "the JSON of a sign_event request" {
     let draft = nostr.Draft { kind: .TextNote, content: "Testing NIP46 signer [bunker]", created_at: .Some(nostr.Timestamp.from_secs(1710854115)) }
-    let call = Request.SignEvent { draft: draft.clone(), author: .None }.to_call("3047714669")
+    let call = provide { std.sys.Clock.Fixed } { Request.SignEvent { draft: draft.clone(), author: .None }.to_call("3047714669") }
     assert std.json.encode(call) == r#"{"id":"3047714669","method":"sign_event","params":["{\"kind\":1,\"content\":\"Testing NIP46 signer [bunker]\",\"tags\":[],\"created_at\":1710854115}"]}"#
     assert call.request()? == Request.SignEvent { draft: draft.clone(), author: .None }
     let user = nostr.PublicKey.from_hex("79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3")?
-    let named = Request.SignEvent { draft: draft.clone(), author: .Some(user) }.to_call("3047714669")
+    let named = provide { std.sys.Clock.Fixed } { Request.SignEvent { draft: draft.clone(), author: .Some(user) }.to_call("3047714669") }
     assert std.json.encode(named) == r#"{"id":"3047714669","method":"sign_event","params":["{\"kind\":1,\"content\":\"Testing NIP46 signer [bunker]\",\"tags\":[],\"created_at\":1710854115,\"pubkey\":\"79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3\"}"]}"#
     assert named.request()? == Request.SignEvent { draft: draft.clone(), author: .Some(user) }
     // Clients that send the ID and author along are understood.
@@ -169,6 +206,14 @@ test "requests are read from their JSON" {
         permissions: [],
         metadata: .Some(Metadata { name: .Some("Satori"), url: .Some(nostr.Url.parse("https://satori.example")?) }),
     }
+}
+
+test "a request that leaves out what has a default is understood" {
+    let call = provide { std.sys.Clock.Fixed } { Request.SignEvent { draft: nostr.Draft { kind: .TextNote }, author: .None }.to_call("1") }
+    assert call.request()? is .SignEvent { draft, .. } && draft.created_at == .Some(nostr.Timestamp.from_secs(0))
+    assert Call { id: "1", method: "sign_event", params: [r#"{"kind":1}"#] }.request()? == .SignEvent { draft: nostr.Draft { kind: .TextNote }, author: .None }
+    assert Call { id: "1", method: "ping", params: [""] }.request()? == .Ping
+    assert Call { id: "1", method: "connect", params: [B, "", "", "", "more"] }.request()? is .Connect { .. }
 }
 
 test "a request no signer can serve is refused" {
@@ -209,6 +254,11 @@ test "an error, a challenge and a wrong result" {
     assert (try response(r#"{"id":"1","result":"ack"}"#, .Ping)) is .Err(_)
     assert (try response(r#"{"id":"1"}"#, .GetPublicKey)) is .Err(_)
     assert (try std.json.decode<Reply>(r#"{"id":"a","result":1}"#)).is_err()
+}
+
+test "an authentication URL is not shown" {
+    let auth = Response.AuthUrl(nostr.Url.parse("https://auth.example/?token=private")?)
+    assert !"$auth".contains("private")
 }
 
 test "a response is written with both fields" {

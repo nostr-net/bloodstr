@@ -55,6 +55,7 @@ pub enum Retention {
 /// Receivers refuse it unless that user is the rumor's author.
 pub fn seal(rumor: nostr.Rumor, receiver: nostr.PublicKey) -> nostr.Event needs { std.sys.Clock, std.sys.Random, nostr.Signer } fails { Error } {
     let json = std.json.encode(rumor)
+    defer std.text.zeroize(mut json)
     let content = nostr.Signer.encrypt(receiver, json, .Nip44) catch { e => fail Error.Signer { cause: e } }
     let draft = nostr.Draft { kind: .Seal, content, created_at: .Some(past_timestamp()?) }
     nostr.Signer.sign(move draft) catch { e => fail Error.Signer { cause: e } }
@@ -101,19 +102,22 @@ pub fn unwrap(gift_wrap: nostr.Event) -> Gift needs { nostr.Signer } fails { Err
     if !gift_wrap.kind.is_gift_wrap() { fail .NotGiftWrap { found: gift_wrap.kind } }
     // Authenticate the outer event before using its metadata or decrypting its content.
     gift_wrap.verify() catch { e => fail Error.Invalid { cause: e } }
-    let seal = decrypt_as<nostr.Event>(gift_wrap.pubkey, gift_wrap.content)?
+    let sealed = decrypt(gift_wrap)?
+    defer std.text.zeroize(mut sealed)
+    let seal = std.json.decode<nostr.Event>(sealed) catch { bad => fail Error.Malformed { cause: bad } }
     if seal.kind != .Seal { fail .NotSeal { found: seal.kind } }
     if !seal.tags.is_empty() { fail .SealHasTags }
     seal.verify() catch { e => fail Error.Invalid { cause: e } }
-    // Decoding checks the rumor's ID against its fields.
-    let rumor = decrypt_as<nostr.Rumor>(seal.pubkey, seal.content)?
+    let json = decrypt(seal)?
+    defer std.text.zeroize(mut json)
+    // Decoding checks the ID and drops a signature, which some software leaves in.
+    let rumor = std.json.decode<nostr.Rumor>(json) catch { bad => fail Error.Malformed { cause: bad } }
     if rumor.pubkey != seal.pubkey { fail .SenderMismatch }
     Gift { sender: seal.pubkey, rumor }
 }
 
-priv fn decrypt_as<T: std.Json>(sender: nostr.PublicKey, payload: str) -> T needs { nostr.Signer } fails { Error } {
-    let json = nostr.Signer.decrypt(sender, payload, .Nip44) catch { e => fail Error.Signer { cause: e } }
-    std.json.decode<T>(json) catch { bad => fail Error.Malformed { cause: bad } }
+priv fn decrypt(event: nostr.Event) -> str needs { nostr.Signer } fails { Error } {
+    nostr.Signer.decrypt(event.pubkey, event.content, .Nip44) catch { e => fail Error.Signer { cause: e } }
 }
 
 /// A random time in the two days before now.

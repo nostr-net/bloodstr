@@ -14,7 +14,7 @@ test "a report of an event puts the reason on its e tag" {
         reason: .Nudity,
         event: .Some(nostr.EventId.from_hex(NOTE)?),
     }
-    let draft = report.to_draft()
+    let draft = report.to_draft()?
     assert draft.kind == nostr.Kind.Reporting
     assert draft.tags == nostr.Tags.from_rows([["e", NOTE.clone(), "nudity"], ["p", ACCOUNT.clone()]])?
     assert Report.parse(nostr.internal.event_of(draft))? == report
@@ -22,7 +22,7 @@ test "a report of an event puts the reason on its e tag" {
 
 test "a report of an account puts the reason on its p tag" {
     let report = Report { pubkey: nostr.PublicKey.from_hex(ACCOUNT)?, reason: .Impersonation }
-    let draft = report.to_draft()
+    let draft = report.to_draft()?
     assert draft.tags == nostr.Tags.from_rows([["p", ACCOUNT.clone(), "impersonation"]])?
     assert Report.parse(nostr.internal.event_of(draft))? == report
 }
@@ -31,6 +31,10 @@ test "a report may give its reason on the account alone" {
     let read = report_of([["e", NOTE.clone()], ["p", ACCOUNT.clone(), "spam"]])?
     assert read.reason == .Spam
     assert read.event == .Some(nostr.EventId.from_hex(NOTE)?)
+}
+
+test "a reason after an empty relay field is read" {
+    assert report_of([["p", ACCOUNT.clone()], ["e", NOTE.clone(), "", "illegal"]])?.reason == .Illegal
 }
 
 test "a report needs an account" {
@@ -47,6 +51,15 @@ test "a reason outside the list is refused" {
     assert (try report_of([["e", NOTE.clone(), ""], ["p", ACCOUNT.clone()]])) is .Err(.InvalidTag { .. })
 }
 
+test "a blob report can place its reason on x and names the blob only with its event" {
+    let blob: Vec<str> = ["x", nostr.internal.ONES.clone(), "malware"]
+    let report = report_of([blob.clone(), ["e", NOTE.clone()], ["p", ACCOUNT.clone()]])?
+    assert report.reason == .Malware
+    assert report.to_draft()?.tags.value("x") == .Some(nostr.internal.ONES)
+    assert Report.parse(nostr.internal.event_of(report.to_draft()?))? == report
+    assert report_of([blob, ["p", ACCOUNT.clone(), "malware"]])?.blob.is_none()
+}
+
 test "every report reads back" {
     verify.property(name: "nip56_round_trip") { mut t =>
         let reason: Reason = match t.pick(7) {
@@ -54,7 +67,8 @@ test "every report reads back" {
         }
         let event: Option<nostr.EventId> = if t.bool() { .Some(nostr.internal.draw_id(mut t)) } else { .None }
         let report = Report { pubkey: nostr.internal.draw_pubkey(mut t), reason, event, content: t.utf8(16) }
-        let back = try Report.parse(nostr.internal.event_of(report.to_draft()))
+        let .Ok(draft) = move (try report.to_draft()) else { return false }
+        let back = try Report.parse(nostr.internal.event_of(draft))
         back is .Ok(read) && read == report
     }
 }

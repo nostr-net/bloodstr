@@ -7,12 +7,14 @@ pub shareable service Store {
     /// Applies the storage rules to an event whose id and signature were already verified.
     fn save(event: Event) -> Store.Outcome fails { Store.Error }
     fn status(id: EventId) -> Store.Status fails { Store.Error }
+    /// `event`, `query`, `count` and `ids` leave out what is expired at the time of the call
+    /// (NIP-40), before a limit counts.
     fn event(id: EventId) -> Option<Event> fails { Store.Error }
     /// The matching events without duplicates, newest first, then by ID.
     fn query(filter: Filter) -> Vec<Event> fails { Store.Error }
     /// How many events `query` returns.
     fn count(filter: Filter) -> u64 fails { Store.Error }
-    /// What NIP-77 reconciles: the matching events that are not expired, in `query` order.
+    /// What NIP-77 reconciles: the ID and time of what `query` returns.
     fn ids(filter: Filter) -> Vec<(EventId, Timestamp)> fails { Store.Error }
     /// Deletes the matching events and returns how many. What deletion and vanish requests forbade
     /// stays forbidden.
@@ -39,7 +41,7 @@ pub enum Store.Rejection {
     Expired
     /// A NIP-09 request covers the event.
     Deleted
-    /// Its author requested to vanish (NIP-62).
+    /// A request to vanish covers its author or a gift wrap's recipient (NIP-62).
     Vanished
     /// A newer version of the replaceable or addressable event is stored, or one of the same time
     /// with a lower ID.
@@ -57,7 +59,7 @@ impl Show for Store.Rejection {
             .Ephemeral => "ephemeral events are not stored"
             .Expired => "the event has expired"
             .Deleted => "the event was deleted"
-            .Vanished => "the author requested to vanish"
+            .Vanished => "a request to vanish covers the event"
             .Superseded => "a newer version is stored"
             .ForeignDeletion => "the deletion request names another author's event"
             .Full => "the store is full and the event is older than everything kept"

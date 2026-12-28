@@ -14,7 +14,7 @@ priv fn next_event(id: u64, deadline: u64) -> Option<nostr.Event> needs { nostr.
 /// Whether a relay may have acted on a published request: one accepted it, or gave no answer to it
 /// although it may have it. `false` only when every relay refused it or never got it.
 priv fn may_have_arrived(receipt: nostr.Relays.Receipt) -> bool {
-    if receipt.is_accepted() { return true }
+    if !receipt.accepted.is_empty() { return true }
     for failure in receipt.refused {
         match failure.refusal {
             .Rejected { .. } | .Unreachable { .. } => {}
@@ -154,8 +154,15 @@ priv fn admit(mut inbox: Inbox, event: nostr.Event) -> bool needs { std.sys.Cloc
 /// A held request whose time has come.
 priv fn take_due(mut inbox: Inbox) -> Option<nostr.Event> needs { std.sys.Clock } {
     let now = seen_time(mut inbox)
-    for i in 0..inbox.held.len() {
-        if inbox.held[i].created_at.secs <= now { return (try inbox.held.swap_remove(i)).ok() }
+    let i: u64 = 0
+    while i < inbox.held.len() {
+        let at = inbox.held[i].created_at.secs
+        if at > now {
+            i += 1
+            continue
+        }
+        let .Ok(event) = move try inbox.held.swap_remove(i) else { break }
+        if at.saturating_add(REQUEST_WINDOW_SECS) >= now { return .Some(move event) }
     }
     .None
 }

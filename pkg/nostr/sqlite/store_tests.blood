@@ -166,6 +166,25 @@ test "a file keeps its events and deletion records" {
     }
 }
 
+test "an early deletion survives removal of the request and reopening" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let late = note(keys, "late", 1000)?
+        let request = signed(keys, .Deletion, "", [["e", late.id.to_hex()]], 2000)?
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert put(request)? is .Stored
+            assert nostr.Store.delete(nostr.Filter {})? == 1
+        }
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert put(late)? == .Rejected(.Deleted)
+            assert nostr.Store.status(late.id)? == .Deleted
+            nostr.Store.clear()?
+            assert put(late)? is .Stored
+        }
+    }
+}
+
 priv fn raw(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(path)?
     defer bsqlite.Database.close(move db)
@@ -242,10 +261,125 @@ test "a missing `d` tag is the empty identifier, and replaceable kinds take no o
     provide { std.sys.Host } { provide { nostr.sqlite.Memory } { addresses()? } }
 }
 
+test "a since beyond SQLite time never includes the last second" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.sqlite.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let last = std.i64.MAX.to_u64()
+        assert put(note(keys, "last", last)?)? is .Stored
+        assert total(nostr.Filter { since: .Some(nostr.Timestamp.from_secs(last)) })? == 1
+        let beyond = nostr.Filter { since: .Some(nostr.Timestamp.from_secs(last + 1)) }
+        assert found(beyond)?.is_empty()
+        assert total(beyond)? == 0
+        assert nostr.Store.delete(beyond)? == 0
+        assert total(nostr.Filter {})? == 1
+    }
+}
+
+test "an unreadable event fails queries and rolls back deletion" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let bad = note(keys, "bad", 1)?
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert put(bad)? is .Stored
+            assert put(note(keys, "good", 2)?)? is .Stored
+        }
+        raw("/events.db", "UPDATE events SET tags = 'broken' WHERE created_at = 1")?
+        provide { nostr.sqlite.Open("/events.db") } {
+            let filter = nostr.Filter { authors: .Some([keys.public_key()]) }
+            assert (try found(filter)) is .Err(e) && e.kind == .Corrupt
+            assert (try found(nostr.Filter { ids: .Some([bad.id]) })) is .Err(e) && e.kind == .Corrupt
+            assert (try nostr.Store.delete(filter)) is .Err(e) && e.kind == .Corrupt
+            assert total(nostr.Filter {})? == 2
+        }
+    }
+}
+
 test "conformance: repeated values" {
     provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_repeated_values()? } }
 }
 
+test "a vanish cutoff survives reopening and protects gift wraps" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let sender = nostr.Keys.generate()?
+        defer sender.wipe()
+        let wrap = signed(sender, .GiftWrap, "", [["p", keys.public_key().to_hex()]], 1)?
+        let newer = note(keys, "later", 3)?
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert put(wrap)? is .Stored && put(newer)? is .Stored
+            assert put(signed(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]], 2)?)? is .Stored
+        }
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert put(wrap)? == .Rejected(.Vanished)
+            assert nostr.Store.event(newer.id)? is .Some(_)
+            assert put(note(keys, "same", 2)?)? == .Rejected(.Vanished)
+            assert put(note(keys, "after", 4)?)? is .Stored
+        }
+    }
+}
+
+test "a deletion cannot remove a request to vanish" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.sqlite.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let vanish = signed(keys, .RequestToVanish, "", [["relay", "wss://other.example"]], 1)?
+        assert put(vanish)? is .Stored
+        assert put(signed(keys, .Deletion, "", [["e", vanish.id.to_hex()]], 2)?)? is .Stored
+        assert nostr.Store.event(vanish.id)? is .Some(_)
+    }
+}
+
+test "expired events do not use up the reconciliation limit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.sqlite.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let lasting = note(keys, "lasting", 1)?
+        let passing = signed(keys, .TextNote, "passing", [["expiration", "3"]], 2)?
+        assert put(lasting)? is .Stored && put(passing)? is .Stored
+        std.time.sleep(std.time.seconds(4))
+        let one = nostr.Filter { limit: .Some(1) }
+        assert nostr.Store.ids(one)? == [(lasting.id, lasting.created_at)]
+    }
+}
+
+test "a wide ID filter on a small store costs one scan" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.sqlite.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let held = note(keys, "held", 1)?
+        assert put(held)? is .Stored
+        let ids: Vec<nostr.EventId> = [held.id]
+        for i in 0u64..1024 {
+            let bytes: [u8; 32] = [0; 32]
+            bytes[0] = (i / 256).to_u8()
+            bytes[1] = i.to_u8()
+            ids.push(nostr.EventId { bytes })
+        }
+        let filter = nostr.Filter { ids: .Some(ids) }
+        let start = std.perf.heap_bytes()
+        let matches = found(filter)?
+        let allocated = std.perf.heap_bytes() - start
+        assert matches == [held]
+        assert allocated < 4 * 1024 * 1024
+    }
+}
+
 test "conformance: a wide filter" {
     provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_wide_filter()? } }
+}
+
+test "a deletion that arrived early counts after deletions are turned off" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let late = note(keys, "late", 1000)?
+        let request = signed(keys, .Deletion, "", [["e", late.id.to_hex()]], 2000)?
+        provide { nostr.sqlite.Open("/events.db") } { assert put(request)? is .Stored }
+        provide { nostr.sqlite.OpenWith("/events.db", apply_deletions: false) } {
+            assert put(late)? == .Rejected(.Deleted)
+        }
+    }
 }

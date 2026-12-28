@@ -49,7 +49,7 @@ priv fn PaymentRequest.is_valid(r: PaymentRequest) -> bool {
     match r.method {
         "cashu" => r.request.starts_with("creqA")
         "lightning" => r.request.starts_with("ln") && std.text.is_ascii(r.request)
-        _ => !r.method.is_empty() && !r.request.is_empty()
+        _ => false
     }
 }
 
@@ -58,8 +58,8 @@ priv fn payment_requests(headers: http.ClientHeaders) -> Option<Vec<PaymentReque
     let requests: Vec<PaymentRequest> = []
     for header in headers.entries() {
         let name = std.text.ascii_lower_str(header.name)
-        if !name.starts_with("x-") || name == "x-reason" { continue }
-        let .Some(value) = header_text(header.value) else { continue }
+        if name != "x-cashu" && name != "x-lightning" { continue }
+        let value = header_text(header.value)?
         let method: view str = name[2..]
         let request = PaymentRequest { method: method.to_owned(), request: move value }
         if !request.is_valid() { return .None }

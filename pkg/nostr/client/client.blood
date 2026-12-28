@@ -44,9 +44,7 @@ priv struct Link {
     commands: std.sync.Channel<Command>
     /// Wakes the relay's task.
     waker: std.sync.Mutex<Vec<std.sync.InboxSignal>>
-    /// What the dialer was asked for: the connection's epoch and the time it has.
-    dialing: std.sync.Mutex<(u64, Option<u64>)>
-    /// What the signer was asked for: the connection's epoch and the challenge.
+    /// The helper number and the challenge only that signer may take.
     signing: std.sync.Mutex<(u64, str)>
     /// The flags that tell a dialer or signer to give up, by number, until it takes its own.
     stops: std.sync.Mutex<Vec<Stop>>
@@ -87,7 +85,6 @@ priv fn new_link(key: u64, url: nostr.RelayUrl, proxy: Proxy) -> std.sync.Shared
         proxy,
         commands: std.sync.Channel.unbounded(),
         waker: std.sync.Mutex.new(Vec.new_linear()),
-        dialing: std.sync.Mutex.new((0, .None)),
         signing: std.sync.Mutex.new((0, "")),
         stops: std.sync.Mutex.new(Vec.new_linear()),
         endpoint: std.sync.Mutex.new(Vec.new_linear()),
@@ -99,10 +96,9 @@ priv fn release_link(move link: std.sync.Shared<Link>) needs { std.sys.Net, std.
 }
 
 priv fn drop_link(move link: Link) needs { std.sys.Net, std.sys.Poll } {
-    let Link { key: _, url: _, proxy: _, commands, waker, dialing, signing, stops, endpoint } = move link
+    let Link { key: _, url: _, proxy: _, commands, waker, signing, stops, endpoint } = move link
     commands.release()
     waker.into_inner().drain_with { move s => s.release() }
-    let _ = dialing.into_inner()
     let _ = signing.into_inner()
     stops.into_inner().drain_with { move stop => drop_stop(move stop) }
     endpoint.into_inner().drain_with { move e => drop_endpoint(move e) }
@@ -181,7 +177,7 @@ priv fn configured_urls(relays: [str]) -> Vec<nostr.RelayUrl> fails { Error } {
     urls
 }
 
-/// Adds and connects `config.relays`, runs `body` with the client, then closes every connection
+/// Starts connecting `config.relays`, runs `body` with the client, then closes every connection
 /// and joins every task.
 ///
 /// ```blood
@@ -265,6 +261,12 @@ priv fn shut_down(client: Client, move supervisor: std.tasks.Task<(), std.tasks.
     client.hub.with { h => remove_all(h) }
     refresher.join_ok()
     supervisor.join_ok()
+    // Status streams may outlive the body. Let them drain the final changes, then end.
+    client.hub.with { h =>
+        h.post.with { mut post =>
+            for mail in post.boxes { mail.bell.with { channel => channel.close() } }
+        }
+    }
 }
 
 /// Removes every relay, which ends their tasks, and the supervisor's queue.
@@ -463,15 +465,16 @@ priv fn disconnect_relay(c: Hub, url: nostr.RelayUrl) fails { Error } {
 }
 
 priv fn connect_once(c: Hub, url: nostr.RelayUrl, timeout: std.time.Duration) needs { Services } fails { Error } {
-    let .Some(info) = find_entry(c, url) else { fail Error.UnknownRelay { url: url.clone() } }
     let ticket = open_box(c)?
     defer release_box(c, ticket)
     let deadline = std.sys.Clock.now().saturating_add(nanoseconds(timeout))
-    let _ = change(c, url) { mut entry =>
-        entry.status = requested(entry.status)
-        .None
+    let queued: Result<u64, Error> = c.table.with { mut table =>
+        let .Some(i) = index_of(table.view_of(), url) else { return .Err(Error.UnknownRelay { url: url.clone() }) }
+        if !tell_shared(table[i].link, .TryConnect { ticket, deadline }) { return .Err(Error.Busy) }
+        table[i].status = requested(table[i].status)
+        .Ok(table[i].key)
     }
-    if !send_to(c, info.key, .TryConnect { ticket, deadline }) { fail Error.Busy }
+    let key = queued?
     loop {
         match move await_reply(c, ticket, .Some(deadline)) {
             .Some(.Connection { failure, .. }) => {
@@ -482,7 +485,10 @@ priv fn connect_once(c: Hub, url: nostr.RelayUrl, timeout: std.time.Duration) ne
                 }
             }
             .Some(_) => {}
-            .None => fail Error.TimedOut
+            .None => {
+                let _ = send_to(c, key, .Withdraw { ticket })
+                fail Error.TimedOut
+            }
         }
     }
 }

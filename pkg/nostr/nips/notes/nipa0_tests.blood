@@ -13,12 +13,14 @@ test "a voice message is the URL of its audio" {
 
 test "a voice reply is threaded as a comment is" {
     let id = nostr.EventId.from_hex(nostr.internal.ZERO)?
-    let reply = Reply { url: nostr.Url.parse(AUDIO)?, root: .Event(nostr.nip19.Event { id, kind: .Some(.VoiceMessage) }) }
-    let draft = reply.to_draft()
+    let author = nostr.PublicKey.from_hex(nostr.internal.ALICE)?
+    let reply = Reply { url: nostr.Url.parse(AUDIO)?, root: .Event(nostr.nip19.Event { id, author: .Some(author), kind: .Some(.VoiceMessage) }) }
+    let draft = reply.to_draft()?
     assert draft.kind == nostr.Kind.VoiceMessageReply
     assert draft.content == AUDIO
     assert draft.tags == nostr.Tags.from_rows([
-        ["E", nostr.internal.ZERO.clone()], ["K", "1222"], ["e", nostr.internal.ZERO.clone()], ["k", "1222"],
+        ["E", nostr.internal.ZERO.clone(), "", author.to_hex()], ["P", author.to_hex()], ["K", "1222"],
+        ["e", nostr.internal.ZERO.clone(), "", author.to_hex()], ["p", author.to_hex()], ["k", "1222"],
     ])?
     assert Reply.parse(nostr.internal.event_of(draft))? == reply
 }
@@ -27,14 +29,17 @@ test "every voice reply reads back" {
     verify.property(name: "nipa0_round_trip") { mut t =>
         let drawn = try nostr.internal.draw_url(mut t)
         let .Ok(url) = move drawn else { return false }
-        let root: nostr.nip22.Target = .Event(nostr.nip19.Event { id: nostr.internal.draw_id(mut t), relays: nostr.internal.draw_relays(mut t) })
+        let root: nostr.nip22.Target = .Event(nostr.nip19.Event {
+            id: nostr.internal.draw_id(mut t), author: .Some(nostr.internal.draw_pubkey(mut t)), kind: .Some(.VoiceMessage), relays: nostr.internal.draw_relays(mut t),
+        })
         let parent: Option<nostr.nip22.Target> = if t.bool() {
             .Some(.Address(nostr.nip19.Address { address: nostr.internal.draw_address(mut t) }))
         } else {
             .None
         }
         let reply = Reply { url, root, parent }
-        let back = try Reply.parse(nostr.internal.event_of(reply.to_draft()))
+        let .Ok(draft) = move (try reply.to_draft()) else { return false }
+        let back = try Reply.parse(nostr.internal.event_of(draft))
         back is .Ok(read) && read == reply
     }
 }

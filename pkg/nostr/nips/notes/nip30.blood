@@ -17,7 +17,12 @@ pub fn Emoji.parse(tag: nostr.Tag) -> Emoji fails { nostr.Error } {
     if tag.name() != "emoji" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
     let shortcode = tag.field(1)?
     if !is_shortcode(shortcode) { fail nostr.Error.InvalidTag { name: "emoji" } }
-    Emoji { shortcode: shortcode.to_owned(), url: nostr.Url.parse(tag.field(2)?)?, set: tag.optional_address(3)? }
+    // A set that is none does not keep the emoji from being shown.
+    let set: Option<nostr.Address> = match try tag.optional_address(3) {
+        .Ok(found) => found.filter({ address => address.kind == .EmojiSet })
+        .Err(_) => .None
+    }
+    Emoji { shortcode: shortcode.to_owned(), url: nostr.Url.parse(tag.field(2)?)?, set }
 }
 
 priv fn is_shortcode(text: str) -> bool {
@@ -33,7 +38,7 @@ impl nostr.ToTag for Emoji {
         w.push("emoji")
         w.push(x.shortcode)
         w.push(x.url.as_str())
-        if x.set is .Some(set) { w.push("$set") }
+        if x.set is .Some(set) && set.kind == .EmojiSet { w.push("$set") }
     }
 }
 

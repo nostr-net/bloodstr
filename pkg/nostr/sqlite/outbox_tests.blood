@@ -32,6 +32,54 @@ priv fn read_relays(public_key: nostr.PublicKey) -> Vec<nostr.RelayUrl> needs { 
     nostr.Outbox.relays(public_key, nostr.Outbox.Selection { read: 10 })?
 }
 
+test "of two lists of one second the lower id stays after reopening" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let one = relay_list(keys, "wss://one.example.com", 7)?
+        let two = relay_list(keys, "wss://two.example.com", 7)?
+        let one_wins = one.id < two.id
+        let winner = if one_wins { "wss://one.example.com" } else { "wss://two.example.com" }
+        provide { nostr.sqlite.Outbox("/outbox.db") } { nostr.Outbox.learn(if one_wins { one.clone() } else { two.clone() }, .None)? }
+        provide { nostr.sqlite.Outbox("/outbox.db") } {
+            nostr.Outbox.learn(if one_wins { two.clone() } else { one.clone() }, .None)?
+            assert read_relays(keys.public_key())? == [nostr.RelayUrl.parse(winner)?]
+        }
+    }
+}
+
+test "outbox relay URLs preserve path and query slashes" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        provide { nostr.sqlite.Outbox("/outbox.db") } {
+            let urls = ["wss://relay.example.com/path/", "wss://relay.example.com/path?q=/"]
+            for i in 0..urls.len() {
+                let list = relay_list(keys, urls[i], i + 1)?
+                nostr.Outbox.learn(list, .None)?
+                assert read_relays(keys.public_key())? == [nostr.RelayUrl.parse(urls[i])?]
+            }
+        }
+    }
+}
+
+test "tied relays are ranked by when the key learned them" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let first = "wss://first.example.com"
+        let second = "wss://second.example.com"
+        provide { nostr.sqlite.Outbox("/outbox.db") } {
+            nostr.Outbox.learn(relay_list(other, second, 1)?, .None)?
+            let tags = nostr.Tags.from_rows([["r", first.clone()], ["r", second.clone()]])?
+            nostr.Outbox.learn(nostr.Draft { kind: .RelayList, tags }.sign(keys)?, .None)?
+            assert read_relays(keys.public_key())? == [nostr.RelayUrl.parse(first)?, nostr.RelayUrl.parse(second)?]
+        }
+    }
+}
+
 test "a file keeps the lists and refuses an older one after reopening" {
     provide { std.sys.Host } {
         let keys = nostr.Keys.generate()?

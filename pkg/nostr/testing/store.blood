@@ -244,6 +244,18 @@ pub fn check_deletion() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.
     std.test.assert_msg(nostr.Store.event(own.id)? is .Some(_), "a refused deletion request deletes nothing")
     let trespass = address_deletion(intruder, one, 3000)?
     std.test.assert_msg(save(trespass)? == .Rejected(.ForeignDeletion), "naming another author's address is refused")
+
+    let late = note(author, "late", 1000)?
+    let stranger = note(intruder, "late too", 1000)?
+    let early = deletion(author, [late.id, stranger.id, late.id], 2000)?
+    std.test.assert_msg(save(early)? is .Stored, "a deletion may arrive first")
+    std.test.assert_msg(nostr.Store.status(late.id)? == .Unknown, "an unconfirmed deletion is not a verdict")
+    std.test.assert_msg(save(stranger)? is .Stored, "an early deletion cannot exclude another author's event")
+    std.test.assert_msg(save(late)? == .Rejected(.Deleted), "an early deletion keeps its author's event out")
+    std.test.assert_msg(nostr.Store.status(late.id)? == .Deleted, "the matching author confirms the deletion")
+    let later_request = deletion(author, [late.id], 3000)?
+    std.test.assert_msg(save(deletion(author, [later_request.id], 4000)?)? is .Stored && save(later_request)? is .Stored,
+        "an early deletion cannot suppress a deletion request")
 }
 
 priv fn deletion(keys: nostr.Keys, ids: [nostr.EventId], at: u64) -> nostr.Event
@@ -312,11 +324,31 @@ pub fn check_expiration() needs { nostr.Store, std.sys.Clock, std.sys.Random, st
     defer author.wipe()
     let expiry = nostr.Timestamp.now().add_secs(1)
     let lasting = note(author, "lasting", 1000)?
-    let passing = sign(author, nostr.Draft { kind: .TextNote, content: "passing", tags: nostr.Tags.from_rows([["expiration", "${expiry.secs}"]])? })?
+    let passing = sign(author, nostr.Draft { kind: .TextNote, content: "passing", tags: nostr.Tags.from_rows([["t", "gone"], ["expiration", "${expiry.secs}"]])? })?
     std.test.assert_msg(save(lasting)? is .Stored && save(passing)? is .Stored, "an event that has not expired is stored")
     std.time.sleep(std.time.seconds(2))
     let items = nostr.Store.ids(by_author(author))?
     std.test.assert_msg(items.len() == 1 && items[0] == (lasting.id, lasting.created_at), "`ids` leaves out expired events")
+    std.test.assert_msg(nostr.Store.event(passing.id)? is .None, "`event` does not return an expired event")
+    let tagged = nostr.Filter {}
+    tagged.insert_tag(nostr.TagLetter.T, "gone")
+    let filters = [
+        nostr.Filter {},
+        by_author(author),
+        of_kind(author, .TextNote),
+        nostr.Filter { kinds: .Some([.TextNote]) },
+        nostr.Filter { ids: .Some([passing.id, lasting.id]) },
+    ]
+    for filter in filters {
+        std.test.assert_msg(are(query(filter)?.view_of(), [lasting.id]), "`query` leaves out expired events")
+        std.test.assert_eq("`count` leaves out expired events", count(filter)?, 1)
+    }
+    std.test.assert_eq("an expired event matches no tag filter", count(tagged)?, 0)
+    // The expired event is the newer one, so it would come first.
+    let newest = by_author(author)
+    newest.limit = .Some(1)
+    std.test.assert_msg(are(query(newest)?.view_of(), [lasting.id]), "expired events do not use up a limit")
+    std.test.assert_eq("expired events do not use up the limit of a count", count(newest)?, 1)
 }
 
 /// A filter costs what its distinct values cost: anyone can repeat one in a `REQ`. Takes real
@@ -423,12 +455,25 @@ pub fn check_vanish(relay_url: nostr.RelayUrl) needs { nostr.Store, std.sys.Cloc
         let leaving = keys()?
         defer leaving.wipe()
         before_vanishing(leaving)?
+        let shouted = shouted_wrap_to(leaving, 1000)?
+        std.test.assert_msg(save(shouted)? is .Stored, "a gift wrap may spell its recipient in capitals")
         let request = vanish_request(leaving, target)?
         std.test.assert_msg(save(request)? is .Stored, "a request to vanish is stored")
         std.test.assert_msg(are(query(by_author(leaving))?.view_of(), [request.id]),
             "a request to vanish removes every other event of its author")
         std.test.assert_eq("a request to vanish removes the gift wraps sent to its author", count(wraps_to(leaving))?, 0)
-        std.test.assert_msg(save(note(leaving, "a mistake", 5000)?)? == .Rejected(.Vanished), "a vanished author stays out")
+        std.test.assert_msg(nostr.Store.event(shouted.id)? is .None, "the recipient is removed in any spelling")
+        std.test.assert_msg(save(shouted)? == .Rejected(.Vanished), "and stays out in any spelling")
+        let until = request.created_at.secs
+        std.test.assert_msg(save(note(leaving, "Hi 1", 1000)?)? == .Rejected(.Vanished),
+            "what a request to vanish covers cannot come back")
+        std.test.assert_msg(save(note(leaving, "a mistake", until)?)? == .Rejected(.Vanished),
+            "a request to vanish covers its own second")
+        std.test.assert_msg(save(wrap_to(leaving, 1000)?)? == .Rejected(.Vanished),
+            "a gift wrap of that time cannot reach a vanished key")
+        std.test.assert_msg(save(note(leaving, "back again", until + 1)?)? is .Stored,
+            "what the author writes afterwards is stored")
+        std.test.assert_msg(save(wrap_to(leaving, until + 1)?)? is .Stored, "later gift wraps are stored")
     }
 }
 
@@ -453,6 +498,26 @@ priv fn before_vanishing(leaving: nostr.Keys) needs { nostr.Store, std.sys.Clock
     }
     std.test.assert_eq("the author has four events", count(by_author(leaving))?, 4)
     std.test.assert_eq("one gift wrap names the author", count(wraps_to(leaving))?, 1)
+}
+
+priv fn wrap_to(keys: nostr.Keys, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let sender = nostr.Keys.generate()?
+    defer sender.wipe()
+    let recipient = nostr.Tags.new()
+    recipient.push(keys.public_key())
+    sign(sender, nostr.Draft { kind: .GiftWrap, content: ":)", tags: move recipient, created_at: .Some(nostr.Timestamp.from_secs(at)) })?
+}
+
+/// A gift wrap whose `p` tag is in capitals.
+priv fn shouted_wrap_to(keys: nostr.Keys, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let sender = nostr.Keys.generate()?
+    defer sender.wipe()
+    let tags = nostr.Tags.from_rows([["p", keys.public_key().to_hex().upper()]])?
+    sign(sender, nostr.Draft { kind: .GiftWrap, content: ":)", tags: move tags, created_at: .Some(nostr.Timestamp.from_secs(at)) })?
 }
 
 priv fn wraps_to(keys: nostr.Keys) -> nostr.Filter {

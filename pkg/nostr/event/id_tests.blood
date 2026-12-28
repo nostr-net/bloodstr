@@ -1,0 +1,8 @@
+namespace nostr
+
+// SHA-256 of JSON.stringify([0, "00".repeat(32), 1, 1, [], content]).
+test "event IDs use JSON escapes for control characters" {
+    let content = "a\u{0}\u{1}\u{b}\u{1f}\n\t\r\u{8}\u{c}\"\\雪"
+    let id = EventId.compute(PublicKey { bytes: [0; 32] }, Timestamp.from_secs(1), .TextNote, Tags.new(), content)
+    assert id.to_hex() == "80d4d2c080d47379476fa0fdb6f7a6cb8bf7a1ec072876d5b95399c10375e772"
+}

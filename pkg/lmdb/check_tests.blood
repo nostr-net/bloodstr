@@ -122,14 +122,14 @@ priv fn check_snapshot(mut t: ReadTxn, named: [OrderedDb]) fails { Error } {
     for pg in t.st.freed { mark(mut w, pg) }
     for pg in t.st.loose { mark(mut w, pg) }
     for pg in t.st.pool { mark(mut w, pg) }
-    walk_tree(t, t.st.main, .Builtin(.Lexical), .Builtin(.Lexical), mut w)?
+    walk_tree(t, t.st.main, .Builtin(key_order(t.st.main.flags)), .Builtin(value_order(t.st.main.flags)), mut w)?
     let names: Vec<str> = w.names.clone()
     for name in names {
         let .Some(tree) = find_record(t, name)? else { fail .DatabaseNotFound }
         let .Some((slot, record)) = find_db(t, name)? else { fail .DatabaseNotFound }
-        let order: OrderedDb = if (record.flags & MD_DUPSORT) != 0 { multi(slot, record)?.ordered() } else { single(slot, record)?.ordered() }
+        let order: OrderedDb = if (record.flags & MD_DUPSORT) != 0 { multi(t, slot, record)?.ordered() } else { single(t, slot, record)?.ordered() }
         for d in named {
-            if d.slot == order.slot { order = d }
+            if d.handle.slot == order.handle.slot { order = d }
         }
         walk_tree(t, tree, order.cmp, order.dcmp, mut w)?
     }

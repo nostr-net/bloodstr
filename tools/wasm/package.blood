@@ -4,7 +4,7 @@ Package {
     entry: "wasm_check.main"
     caps: [.Clock, .Random, .Stdio]
     ffi: Ffi {
-        symbols: ["wasm_*"]
+        symbols: ["wasm_report"]
         // `std.sys.Clock` and `std.sys.Random` import `__wasi_clock_time_get` and `getentropy`.
         common: Link { ld_flags: ["--allow-undefined"] }
     }

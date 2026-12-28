@@ -221,7 +221,11 @@ priv fn parse_certificate_request(body: [u8]) fails { Error } {
     let at: u64 = 0
     let types: [u8] = take_vec8(body, mut at)?
     let schemes: [u8] = take_vec16(body, mut at)?
-    let _ = take_vec16(body, mut at)?
+    let authorities = take_vec16(body, mut at)?
     expect_end(body, at)?
     if types.len == 0 || schemes.len == 0 || schemes.len % 2 != 0 { fail Error.Protocol(.Decode) }
+    let i: u64 = 0
+    while i < authorities.len {
+        if take_vec16(authorities, mut i)?.len == 0 { fail Error.Protocol(.Decode) }
+    }
 }

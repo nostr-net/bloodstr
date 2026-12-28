@@ -132,6 +132,51 @@ test "bounded cursors walk their range both ways" {
     }
 }
 
+test "a bounded key step preserves the exact duplicate on a miss" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1 }) { env =>
+                env.write { mut w =>
+                    let db = w.create_multi_db("d")?
+                    for k in ["a", "b", "c"] {
+                        for v in ["1", "2", "3"] { w.put(db, k, v)? }
+                    }
+                    let c = w.as_read().cursor(db, from: .Some(b"b"), to: .Some(b"c"))
+                    defer c.close()
+                    assert c.find_value(w.as_read(), "b", "2")?.is_some()
+                    assert c.next_key(w.as_read())?.is_none()
+                    assert c.current(w.as_read())? is .Some(e) && e.value.eq(b"2")
+                    assert c.prev_key(w.as_read())?.is_none()
+                    assert c.current(w.as_read())? is .Some(e) && e.value.eq(b"2")
+                    c.delete_key(mut w)?
+                    assert c.current(w.as_read())?.is_none()
+                    assert (try c.value_count(w.as_read())) is .Err(.Unpositioned)
+                }?
+            }?
+        }?
+    }
+}
+
+test "a missed seek does not acquire a position after a write" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options {}) { env =>
+                env.write { mut w =>
+                    let db = w.as_read().main_db()
+                    w.put(db, "a", "v")?
+                    let c = w.as_read().cursor(db)
+                    defer c.close()
+                    assert c.seek(w.as_read(), "z")?.is_none()
+                    w.put(db, "b", "v")?
+                    assert c.current(w.as_read())?.is_none()
+                    assert c.next(w.as_read())?.is_none()
+                    assert c.prev(w.as_read())? is .Some(e) && e.key.eq(b"b")
+                }?
+            }?
+        }?
+    }
+}
+
 test "cursors walk and delete the values of a multi-database" {
     provide { std.sys.Host } {
         with_dir { path =>
@@ -238,6 +283,72 @@ priv fn deep_keys(env: Env) needs { std.sys.Fs } fails { Error } {
     }?
 }
 
+priv fn other_snapshot(env: Env, mut c: Cursor) needs { std.sys.Fs } fails { Error } {
+    let second = env.begin_read()?
+    defer second.close()
+    assert (try c.current(second)) is .Err(.Unpositioned)
+}
+
+test "a cursor whose database was removed keeps no position" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1 }) { env =>
+                put_one(env, "a", "k", "old")?
+                env.write { mut w =>
+                    let db = w.as_read().open_db("a")?
+                    let c = w.as_read().cursor(db)
+                    defer c.close()
+                    assert c.first(w.as_read())?.is_some()
+                    w.remove_db(db)?
+                    assert (try c.first(w.as_read())) is .Err(.StaleDatabase)
+                    assert c.current(w.as_read())?.is_none()
+                }?
+            }?
+        }?
+    }
+}
+
+test "a commit not yet announced is not counted" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1 }) { env =>
+                put_one(env, "a", "k", "v")?
+                let txn = env.info()?.last_txn
+                // What a commit leaves while its sync is under way: the new meta page is in the
+                // file and the lock file still names the one before.
+                let data: Vec<u8> = std.sys.Fs.read("$path/data.mdb")?
+                let at: u64 = (txn & 1) * 4096
+                let page: Vec<u8> = data.view_of()[at..at + 4096].to_vec()
+                let other: u64 = (txn + 1) & 1
+                patch(mut page, 0, other, 8)
+                patch(mut page, 144, txn + 1, 8)
+                let fd = io_open("$path/data.mdb", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move fd)
+                io_write_at(fd, other * 4096, page.view_of())?
+                assert env.info()?.last_txn == txn
+            }?
+        }?
+    }
+}
+
+test "a cursor cannot read an old page through another transaction" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1 }) { env =>
+                put_one(env, "a", "k", "old")?
+                env.read { first =>
+                    let c = first.cursor(first.open_db("a")?)
+                    defer c.close()
+                    assert c.first(first)?.is_some()
+                    put_one(env, "a", "k", "new")?
+                    other_snapshot(env, mut c)?
+                    assert c.current(first)? is .Some(e) && e.value.eq(b"old")
+                }?
+            }?
+        }?
+    }
+}
+
 test "a tree of long keys grows four levels and empties" {
     provide { std.sys.Host } {
         with_dir { path =>
@@ -318,9 +429,54 @@ priv fn delete_and_drop(mut w: WriteTxn, db: Db, key: str) fails { Error } { let
 
 priv fn open_multi_and_drop(t: ReadTxn, name: str) fails { Error } { let _ = t.open_multi_db(name)? }
 
+test "database handles cannot write a different database in the same slot" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1 }) { env =>
+                put_one(env, "a", "k", "v")?
+                let a = env.read { t => t.open_db("a")? }?
+                with_env(path, Options { max_dbs: 1 }) { other =>
+                    env.write { mut w => w.remove_db(a)? }?
+                    put_one(other, "b", "k", "b")?
+                    other.write { mut w =>
+                        assert (try w.put(a, "k", "wrong")) is .Err(.StaleDatabase)
+                    }?
+                    assert read_one(other, "b", "k")? == "b"
+                }?
+                env.write { mut w =>
+                    let many = w.create_multi_db("a")?
+                    w.put(many, "k", "a")?
+                    assert (try w.put(a, "k", "wrong")) is .Err(.StaleDatabase)
+                }?
+            }?
+        }?
+    }
+}
+
 test "handles outlive their transaction and missing names take no place" {
     provide { std.sys.Host } {
         with_dir { path => with_env(path, Options { max_dbs: 1 }) { env => handle_reuse(env)? }? }?
+    }
+}
+
+test "clearing main frees the current roots of changed named databases" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 2 }) { env =>
+                put_one(env, "a", "old", "value")?
+                env.write { mut w =>
+                    let a = w.as_read().open_db("a")?
+                    w.put(a, "new", Vec.filled(9000, 1u8))?
+                    let b = w.create_multi_db("b")?
+                    for i in 0u64..300 { w.put(b, "k", be(i))? }
+                    w.clear(w.as_read().main_db())?
+                }?
+                check_committed(env)?
+                put_one(env, "a", "fresh", "data")?
+                assert read_one(env, "a", "old")? == "-"
+                check_committed(env)?
+            }?
+        }?
     }
 }
 
@@ -460,6 +616,20 @@ priv fn second_reader(env: Env) -> bool needs { std.sys.Fs } fails { Error } {
     third is .Err(.ReaderLimit { .. })
 }
 
+test "a fresh lock table forgets every reader of a dead process" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            let options = Options { max_readers: 2 }
+            with_env(path, options) { env => expect_readers_full(env)? }?
+            let file = "$path/lock.mdb"
+            let data = read_file(file)?
+            patch(mut data, slot_at(1) + 8, std.sys.Process.pid().to_u64(), 4)
+            std.sys.Fs.write(file, data)?
+            with_env(path, options) { env => expect_readers_full(env)? }?
+        }?
+    }
+}
+
 test "the reader table has a fixed number of slots and reuses them" {
     provide { std.sys.Host } {
         with_dir { path =>
@@ -504,6 +674,21 @@ priv fn settings_cases(env: Env) needs { std.sys.Fs } fails { Error } {
 
 priv fn entries(env: Env) -> u64 needs { std.sys.Fs } fails { Error } {
     env.read { t => t.len(t.open_db("m")?)? }?
+}
+
+test "a smaller writer preserves the map growth another handle published" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { map_size: 1048576, max_dbs: 1 }) { env =>
+                put_one(env, "a", "k", "v")?
+                with_env(path, Options { map_size: 65536, max_dbs: 1 }) { small =>
+                    put_one(small, "a", "k", "w")?
+                    small.reload_map_size()?
+                    assert small.info()?.map_size == 1048576
+                }?
+            }?
+        }?
+    }
 }
 
 test "a full map is raised, synced and read through a second handle" {

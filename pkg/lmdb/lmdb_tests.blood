@@ -102,6 +102,30 @@ priv fn argument_errors(mut w: WriteTxn) fails { Error } {
     assert w.as_read().len(db)? == 2
 }
 
+test "duplicate values and integer keys obey their database widths" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 3 }) { env =>
+                env.write { mut w =>
+                    let fixed = w.create_multi_db("f", width: .Fixed)?
+                    let ints = w.create_multi_db("i", keys: .Integer, values: .Integer)?
+                    let varying = w.create_multi_db("v")?
+                    assert (try w.put(varying, "k", "")) is .Err(.EmptyValue)
+                    assert (try w.put(fixed, "a", "")) is .Err(.EmptyValue)
+                    w.put(fixed, "a", "12")?
+                    assert (try w.put(fixed, "b", "1")) is .Err(.ValueWidth { len: 1, width: 2 })
+                    assert (try w.put(ints, "1234", "x")) is .Err(.IntegerKeyLength { len: 1 })
+                    w.put(ints, "1234", "abcd")?
+                    assert (try w.put(ints, be(2), "abcd")).is_err()
+                    assert (try w.put(ints, "5678", be(2))) is .Err(.ValueWidth { len: 8, width: 4 })
+                    w.put(ints, "5678", "efgh")?
+                    assert w.as_read().len(ints)? == 2
+                }?
+            }?
+        }?
+    }
+}
+
 priv fn limit_cases(env: Env) needs { std.sys.Fs } fails { Error } {
     let w = env.begin_write()?
     fill_until_full(mut w) catch {

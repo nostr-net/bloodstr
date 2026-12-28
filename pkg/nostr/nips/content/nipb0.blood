@@ -16,9 +16,24 @@ pub struct Bookmark {
     pub hashtags: Vec<str> = []
 }
 
+/// Drop the HTTPS scheme and any user information, keeping the path and query verbatim.
+priv fn identifier(url: str) -> view str {
+    let colon = url.find(":") ?? return url
+    if !std.text.eq_ignore_ascii_case(url[..colon], "https") || !url[colon..].starts_with("://") { return url }
+    let start = colon + 3
+    for i in start..url.len() {
+        match url.byte(i) {
+            '@' => start = i + 1
+            '/' | '?' | '#' => break
+            _ => {}
+        }
+    }
+    url[start..]
+}
+
 pub fn Bookmark.to_draft(b: Bookmark) -> nostr.Draft {
     let tags = nostr.Tags.new()
-    tags.push_row(["d", b.url])
+    tags.push_row(["d", identifier(b.url)])
     if b.published_at is .Some(at) {
         let time = "${at.secs}"
         tags.push_row(["published_at", time])

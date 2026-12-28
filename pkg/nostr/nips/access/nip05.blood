@@ -32,6 +32,8 @@ pub struct Identifier {
     priv url: nostr.Url
 }
 
+/// NIP-05 tells servers to use lowercase names and keys; files in use have other ones, so both
+/// cases are read.
 pub fn Identifier.parse(text: str) -> Identifier fails { Error } {
     let name: view str = "_"
     let domain: view str = text
@@ -60,6 +62,8 @@ priv fn is_local_part(name: str) -> bool {
 
 /// Dot-separated labels of letters, digits and inner `-`.
 priv fn is_host_name(domain: str) -> bool {
+    // RFC 1035: the length bytes and root label take two bytes more than the dotted name.
+    if domain.len() > 253 { return false }
     let start: u64 = 0
     for i in 0..=domain.len() {
         if i < domain.len() && domain.byte(i) != '.' {
@@ -67,7 +71,7 @@ priv fn is_host_name(domain: str) -> bool {
             if !std.text.is_ascii_alnum(b) && b != '-' { return false }
             continue
         }
-        if i == start || domain.byte(start) == '-' || domain.byte(i - 1) == '-' { return false }
+        if i == start || i - start > 63 || domain.byte(start) == '-' || domain.byte(i - 1) == '-' { return false }
         start = i + 1
     }
     true

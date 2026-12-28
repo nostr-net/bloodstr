@@ -40,8 +40,10 @@ pub enum Error {
     TooLong { len: u64, max: u64 }
     /// The data part, `len` characters, is shorter than a checksum.
     MissingChecksum { len: u64 }
-    /// Neither a Bech32 nor a Bech32m checksum matches.
+    /// The checksum does not match the requested encoding.
     InvalidChecksum
+    /// A byte encoding has excess or nonzero trailing bits.
+    InvalidPadding
 }
 
 impl std.Show for Error {
@@ -64,6 +66,7 @@ impl std.Show for Error {
             .TooLong { len, max } => out.push("string of ${len} characters, over ${max}")
             .MissingChecksum { len } => out.push("data part of ${len} characters, shorter than a checksum")
             .InvalidChecksum => out.push("invalid checksum")
+            .InvalidPadding => out.push("invalid base32 padding")
         }
     }
 }
@@ -140,8 +143,8 @@ priv fn push_digit(mut out: str, value: u8) {
 /// The lowercase string that carries `data` under the human-readable part `hrp`.
 pub fn encode(hrp: str, data: [u8], checksum: Checksum = .Bech32) -> str fails { Error } {
     check_hrp(hrp)?
-    // Bound `data` first so the length arithmetic cannot overflow.
-    let digits = if data.len() > MAX_LEN { data.len() } else { (data.len() * 8 + 4) / 5 }
+    // Five bytes make eight digits. Round only the partial group up.
+    let digits = data.len() / 5 * 8 + (data.len() % 5 * 8 + 4) / 5
     let total = hrp.len() + 1 + digits + CHECKSUM_LEN
     if total > MAX_LEN { fail .TooLong { len: total, max: MAX_LEN } }
     let out = std.text.with_capacity(total)
@@ -211,10 +214,20 @@ priv fn find_separator(s: str) -> u64 fails { Error } {
 /// Reads a Bech32 or Bech32m string. Trailing bits that do not fill a byte are dropped without a
 /// padding check, so more than one string can carry the same data.
 pub fn decode(s: str) -> Decoded fails { Error } {
+    read(s, .None)?
+}
+
+/// Reads a string as encoded by `encode`, requiring the specified checksum and zero padding
+/// of fewer than five bits.
+pub fn decode_bytes(s: str, checksum: Checksum = .Bech32) -> Decoded fails { Error } {
+    read(s, .Some(checksum))?
+}
+
+priv fn read(s: str, expected: Option<Checksum>) -> Decoded fails { Error } {
+    if s.len() > MAX_LEN { fail .TooLong { len: s.len(), max: MAX_LEN } }
     let separator = find_separator(s)?
     let prefix = s[..separator].clone()
     check_hrp(prefix)?
-    if s.len() > MAX_LEN { fail .TooLong { len: s.len(), max: MAX_LEN } }
     let start = separator + 1
     if s.len() - start < CHECKSUM_LEN { fail .MissingChecksum { len: s.len() - start } }
     let chk = hrp_state(prefix)
@@ -229,7 +242,15 @@ pub fn decode(s: str) -> Decoded fails { Error } {
         fail .InvalidChecksum
     }
     let end = s.len() - CHECKSUM_LEN
-    let data = Vec.with_capacity<u8>((end - start) * 5 / 8)
+    let bit_len = (end - start) * 5
+    if expected is .Some(want) {
+        if checksum != want { fail .InvalidChecksum }
+        let padding = bit_len % 8
+        if padding > 4 || (padding != 0 && digit(s.byte(end - 1)) & ((1u8 << padding.to_u8()) - 1) != 0) {
+            fail .InvalidPadding
+        }
+    }
+    let data = Vec.with_capacity<u8>(bit_len / 8)
     let acc: u32 = 0
     let bits: u32 = 0
     for i in start..end {
@@ -246,7 +267,6 @@ pub fn decode(s: str) -> Decoded fails { Error } {
     } else {
         false
     }
-    // A prefix in uppercase is the only one that needs another string.
     let hrp = if uppercase { std.text.ascii_lower_str(prefix) } else { prefix }
     Decoded { hrp, data, checksum, uppercase }
 }

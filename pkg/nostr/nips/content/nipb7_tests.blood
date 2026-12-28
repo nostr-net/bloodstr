@@ -14,10 +14,19 @@ priv fn event_of(draft: nostr.Draft) -> nostr.Event {
 
 test "a server list is written as normalized server tags" {
     let list: Vec<nostr.Url> = [nostr.Url.parse("https://a.example.com")?, nostr.Url.parse("https://b.example.com/x")?]
-    let draft = server_list(list)
+    let draft = server_list(list)?
     assert draft.kind == .BlossomServerList
     assert draft.tags == nostr.Tags.from_rows([["server", "https://a.example.com/"], ["server", "https://b.example.com/x"]])?
     assert servers(event_of(draft))? == list
+}
+
+test "a Blossom list is written with an HTTP or HTTPS server, and an emptied one is read" {
+    assert (try server_list([])) is .Err(.MissingTag { .. })
+    let ftp = nostr.Url.parse("ftp://example.com/")?
+    assert (try server_list([ftp])) is .Err(.InvalidTag { .. })
+    for tags in [nostr.Tags.new(), nostr.internal.row(["server", "ftp://example.com/"])] {
+        assert servers(event_of(nostr.Draft { kind: .BlossomServerList, tags: tags.clone() }))?.is_empty()
+    }
 }
 
 test "server tags that are no URL are skipped" {

@@ -14,7 +14,9 @@ pub struct DeletionRequest {
     pub reason: Option<str> = .None
 }
 
-pub fn DeletionRequest.to_draft(r: DeletionRequest) -> nostr.Draft {
+pub fn DeletionRequest.to_draft(r: DeletionRequest) -> nostr.Draft fails { nostr.Error } {
+    if r.ids.is_empty() && r.addresses.is_empty() { fail nostr.Error.MissingTag { name: "e" } }
+    for address in r.addresses { if !address.is_valid() { fail nostr.Error.InvalidAddress } }
     let draft = nostr.Draft { kind: .Deletion }
     if r.reason is .Some(reason) { draft.content.push(reason) }
     for id in r.ids { draft.tags.push(id) }
@@ -35,9 +37,11 @@ pub fn DeletionRequest.parse(event: nostr.Event) -> DeletionRequest fails { nost
         if tag.name() != "k" { continue }
         if (try nostr.Kind.parse(tag.value() ?? "")) is .Ok(kind) { kinds.push(kind) }
     }
+    let ids = event.tags.event_ids()
+    let addresses = event.tags.addresses()
     DeletionRequest {
-        ids: event.tags.event_ids(),
-        addresses: event.tags.addresses(),
+        ids,
+        addresses,
         kinds,
         reason: if event.content.is_empty() { .None } else { .Some(event.content.clone()) },
     }

@@ -52,6 +52,53 @@ test "a full outbox forgets the key used longest ago" {
     }
 }
 
+test "reading a key keeps it in a full outbox" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Outbox.MemoryWith(Outbox.Config { max_public_keys: .Some(2) }) } {
+            let keys = Keys.generate()?
+            defer keys.wipe()
+            let first = keys.public_key()
+            let second = PublicKey { bytes: [2; 32] }
+            let third = PublicKey { bytes: [3; 32] }
+            Outbox.mark_checked(first, .ReadWrite)?
+            Outbox.mark_checked(second, .ReadWrite)?
+            assert Outbox.freshness(first, .ReadWrite)? == .Fresh
+            Outbox.mark_checked(third, .ReadWrite)?
+            assert Outbox.freshness(second, .ReadWrite)? == .Unchecked
+            let _ = Outbox.relays(first, Outbox.Selection { read: 1 })?
+            Outbox.mark_checked(second, .ReadWrite)?
+            assert Outbox.freshness(first, .ReadWrite)? == .Fresh
+        }
+    }
+}
+
+test "a list learned by number still names the key's relays" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let tags = Tags.from_rows([["r", "wss://relay.example.com"]])?
+        Outbox.learn(Draft { kind: .Custom(10002), tags }.sign(keys)?, .None)?
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { write: 1 })? == [RelayUrl.parse("wss://relay.example.com")?]
+    }
+}
+
+test "rotating lists do not grow the memory outbox's sighting history" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        for i in 1u64..16 {
+            let text = "wss://relay$i.example.com"
+            let tags = Tags.from_rows([["r", text.clone()]])?
+            let list = Draft { kind: .RelayList, tags, created_at: .Some(Timestamp.from_secs(i)) }.sign(keys)?
+            Outbox.learn(list, .Some(RelayUrl.parse(text)?))?
+        }
+        let selected = Outbox.relays(keys.public_key(), Outbox.Selection { delivered: 20 })?
+        // The list in force and eight that are gone.
+        assert selected.len() == 9
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { read: 1 })? == [RelayUrl.parse("wss://relay15.example.com")?]
+    }
+}
+
 test "a list adds at most seven relays to a key" {
     provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.Memory } {
         let keys = Keys.generate()?
@@ -64,5 +111,23 @@ test "a list adds at most seven relays to a key" {
         Outbox.learn(Draft { kind: .RelayList, tags: move tags }.sign(keys)?, .None)?
         assert Outbox.relays(keys.public_key(), Outbox.Selection { read: 100 })?.len() == 7
         assert Outbox.relays(keys.public_key(), Outbox.Selection { write: 100 })?.len() == 7
+    }
+}
+
+test "relays a list no longer names do not use up the allowance for sighted ones" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        for i in 0u64..8 {
+            let draft = Draft { kind: .TextNote, content: "$i" }
+            Outbox.learn(draft.sign(keys)?, .Some(RelayUrl.parse("wss://seen$i.example.com")?))?
+        }
+        let rows: Vec<Vec<str>> = [["r", "wss://listed$i.example.com"] for i in 0u64..7]
+        let empty: Vec<Vec<str>> = []
+        for (at, listed) in [(1u64, move rows), (2u64, move empty)] {
+            let list = Draft { kind: .RelayList, tags: Tags.from_rows(listed)?, created_at: .Some(Timestamp.from_secs(at)) }
+            Outbox.learn(list.sign(keys)?, .None)?
+        }
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { delivered: 20 })?.len() == 8
     }
 }

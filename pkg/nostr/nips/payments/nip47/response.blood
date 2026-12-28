@@ -59,20 +59,26 @@ impl Answer for Payment { fn drop_blanks(mut _x: Payment) {} }
 /// Result of `make_invoice`.
 @derive(Eq, std.Json)
 pub struct Invoice {
+    @std.Json(rename: "type", omit_empty: true) pub direction: Option<Direction> = .None
+    @std.Json(omit_empty: true) pub state: Option<State> = .None
     /// BOLT11 invoice.
-    pub invoice: str
+    @std.Json(omit_empty: true) pub invoice: Option<str> = .None
     @std.Json(omit_empty: true) pub payment_hash: Option<str> = .None
     @std.Json(omit_empty: true) pub description: Option<str> = .None
     @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
     @std.Json(omit_empty: true) pub preimage: Option<str> = .None
     /// In millisatoshis.
     @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    @std.Json(omit_empty: true) pub fees_paid: Option<u64> = .None
     @std.Json(omit_empty: true) pub created_at: Option<nostr.Timestamp> = .None
     @std.Json(omit_empty: true) pub expires_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub settled_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
 }
 
 impl Answer for Invoice {
     fn drop_blanks(mut x: Invoice) {
+        drop_blank(mut x.invoice)
         drop_blank(mut x.payment_hash)
         drop_blank(mut x.description)
         drop_blank(mut x.description_hash)
@@ -81,27 +87,110 @@ impl Answer for Invoice {
 }
 
 /// An invoice or a payment, as lookups, lists, hold invoices and notifications report it.
-@derive(Eq, std.Json)
+@derive(Eq)
 pub struct Transaction {
-    @std.Json(rename: "type", omit_empty: true) pub direction: Option<Direction> = .None
-    @std.Json(omit_empty: true) pub state: Option<State> = .None
+    pub direction: Option<Direction> = .None
+    pub state: Option<State> = .None
     /// BOLT11 invoice.
-    @std.Json(omit_empty: true) pub invoice: Option<str> = .None
-    @std.Json(omit_empty: true) pub description: Option<str> = .None
-    @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
+    pub invoice: Option<str> = .None
+    pub description: Option<str> = .None
+    pub description_hash: Option<str> = .None
     /// Proof of payment, absent while unpaid.
-    @std.Json(omit_empty: true) pub preimage: Option<str> = .None
+    pub preimage: Option<str> = .None
     pub payment_hash: str
     /// In millisatoshis.
-    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    pub amount: Option<u64> = .None
     /// In millisatoshis.
-    @std.Json(omit_empty: true) pub fees_paid: Option<u64> = .None
+    pub fees_paid: Option<u64> = .None
     pub created_at: nostr.Timestamp
-    @std.Json(omit_empty: true) pub expires_at: Option<nostr.Timestamp> = .None
-    @std.Json(omit_empty: true) pub settled_at: Option<nostr.Timestamp> = .None
+    pub expires_at: Option<nostr.Timestamp> = .None
+    pub settled_at: Option<nostr.Timestamp> = .None
     /// Block height by which an accepted hold invoice has to be settled.
-    @std.Json(omit_empty: true) pub settle_deadline: Option<u32> = .None
-    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+    pub settle_deadline: Option<u32> = .None
+    pub metadata: Option<std.json.Value> = .None
+}
+
+/// The JSON of a [[Transaction]], which differs only in how the fee is read.
+@derive(std.Json)
+priv struct WireTransaction {
+    @std.Json(rename: "type", omit_empty: true) direction: Option<Direction> = .None
+    @std.Json(omit_empty: true) state: Option<State> = .None
+    @std.Json(omit_empty: true) invoice: Option<str> = .None
+    @std.Json(omit_empty: true) description: Option<str> = .None
+    @std.Json(omit_empty: true) description_hash: Option<str> = .None
+    @std.Json(omit_empty: true) preimage: Option<str> = .None
+    payment_hash: str
+    @std.Json(omit_empty: true) amount: Option<u64> = .None
+    @std.Json(omit_empty: true) fees_paid: Option<WireFee> = .None
+    created_at: nostr.Timestamp
+    @std.Json(omit_empty: true) expires_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) settled_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) settle_deadline: Option<u32> = .None
+    @std.Json(omit_empty: true) metadata: Option<std.json.Value> = .None
+}
+
+/// A fee as it is read. NIP-47 counts it in millisatoshis, but LNbits lists the fee of an outgoing
+/// payment as a negative number, which would hide the whole history.
+@derive(Copy)
+priv struct WireFee { msats: u64 }
+
+impl std.Json for WireFee {
+    fn to_json(x: WireFee, mut out: [u8], mut at: u64) { std.Json.to_json(x.msats, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> WireFee fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> WireFee fails { std.json.Bad } {
+        at = std.json.skip_ws(bytes, at)
+        if at + 1 < bytes.len() && bytes[at] == '-' && std.text.is_ascii_digit(bytes[at + 1]) { at += 1 }
+        let msats: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        WireFee { msats }
+    }
+    fn absent() -> WireFee fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("fees_paid"), expected: "a fee", found: .Missing }
+    }
+}
+
+impl std.Json for Transaction {
+    fn to_json(x: Transaction, mut out: [u8], mut at: u64) {
+        let wire = WireTransaction {
+            direction: x.direction,
+            state: x.state,
+            invoice: x.invoice.clone(),
+            description: x.description.clone(),
+            description_hash: x.description_hash.clone(),
+            preimage: x.preimage.clone(),
+            payment_hash: x.payment_hash.clone(),
+            amount: x.amount,
+            fees_paid: match x.fees_paid { .Some(msats) => .Some(WireFee { msats }), .None => .None },
+            created_at: x.created_at,
+            expires_at: x.expires_at,
+            settled_at: x.settled_at,
+            settle_deadline: x.settle_deadline,
+            metadata: x.metadata.clone(),
+        }
+        std.Json.to_json(wire, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Transaction fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Transaction fails { std.json.Bad } {
+        let w: WireTransaction = std.Json.from_json_at(bytes, mut at, depth)?
+        Transaction {
+            direction: w.direction,
+            state: w.state,
+            invoice: move w.invoice,
+            description: move w.description,
+            description_hash: move w.description_hash,
+            preimage: move w.preimage,
+            payment_hash: move w.payment_hash,
+            amount: w.amount,
+            fees_paid: match w.fees_paid { .Some(fee) => .Some(fee.msats), .None => .None },
+            created_at: w.created_at,
+            expires_at: w.expires_at,
+            settled_at: w.settled_at,
+            settle_deadline: w.settle_deadline,
+            metadata: move w.metadata,
+        }
+    }
+    fn absent() -> Transaction fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a transaction", found: .Missing }
+    }
 }
 
 impl Answer for Transaction {
@@ -117,6 +206,7 @@ impl Answer for Transaction {
 @derive(Eq, std.Json)
 pub struct Transactions {
     pub transactions: Vec<Transaction>
+    @std.Json(omit_empty: true) pub total_count: Option<u64> = .None
 }
 
 impl Answer for Transactions {
@@ -178,8 +268,8 @@ pub struct Bip321Payment {
     pub instruction_type: InstructionType
     /// In millisatoshis.
     pub amount: u64
-    /// In millisatoshis.
-    pub fees_paid: u64
+    /// In millisatoshis. Omission does not imply a zero fee.
+    @std.Json(omit_empty: true) pub fees_paid: Option<u64> = .None
     @std.Json(omit_empty: true) pub payment_hash: Option<str> = .None
     @std.Json(omit_empty: true) pub preimage: Option<str> = .None
     /// BOLT12 payer proof.
@@ -207,15 +297,18 @@ impl Answer for Bip321Uri { fn drop_blanks(mut _x: Bip321Uri) {} }
 pub struct Response<T> {
     /// The method that was called.
     pub result_type: Method
-    @std.Json(omit_empty: true) pub error: Option<Refusal> = .None
-    @std.Json(omit_empty: true) pub result: Option<T> = .None
+    pub error: Option<Refusal> = .None
+    pub result: Option<T> = .None
 }
 
-/// The result of a call of `method`. A reported error wins over a result.
+/// The result of a call of `method`, which the response has to name. A reported error wins over a
+/// result.
 pub fn Response.into_result<T: Answer>(move r: Response<T>, method: Method) -> T fails { Error } {
     let Response { result_type, error, result } = move r
+    // Alby Hub names no method when it could not read the request, only an error.
+    let unnamed = error.is_some() && result_type.as_str().is_empty()
+    if result_type != method && !unnamed { fail .WrongResultType { expected: method.clone(), found: move result_type } }
     if error is .Some(refusal) { fail .Refused(refusal.clone()) }
-    if result_type != method { fail .WrongResultType { expected: method.clone(), found: move result_type } }
     let .Some(value) = move result else { fail .MissingResult }
     Answer.drop_blanks(mut value)
     value

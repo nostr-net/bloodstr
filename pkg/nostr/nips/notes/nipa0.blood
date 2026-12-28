@@ -25,9 +25,9 @@ pub struct Reply {
     pub parent: Option<nostr.nip22.Target> = .None
 }
 
-pub fn Reply.to_draft(r: Reply) -> nostr.Draft {
+pub fn Reply.to_draft(r: Reply) -> nostr.Draft fails { nostr.Error } {
     let draft = nostr.Draft { kind: .VoiceMessageReply, content: r.url.as_str().to_owned() }
-    nostr.nip22.push_targets(mut draft.tags, r.root, r.parent)
+    nostr.nip22.push_targets(mut draft.tags, r.root, r.parent)?
     draft
 }
 

@@ -12,8 +12,14 @@ priv fn json_expected(at: u64, what: str) -> std.json.Bad {
 }
 
 /// The failure for a required value that is not there.
-priv fn json_missing(what: str) -> std.json.Bad {
-    std.json.Bad { at: 0, field: .None, expected: what.clone(), found: .Missing }
+priv fn json_missing(what: str, at: u64 = 0) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: what.clone(), found: .Missing }
+}
+
+/// Pull reports positions relative to the slice it was given.
+priv fn json_error_at(base: u64, move error: std.json.Bad) -> std.json.Bad {
+    error.at += base
+    error
 }
 
 /// The failure for an object that has the same key twice.
@@ -90,17 +96,33 @@ priv fn json_value<T: std.Json>(bytes: [u8], mut at: u64) -> T fails { std.json.
 /// Reads the string at `at`.
 priv fn json_string(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
     let p = json_pull(bytes[at..])
-    let text = p.read_str()?
+    let text = p.read_str() catch { e => fail json_error_at(at, move e) }
     at += p.offset()
     text
 }
 
-/// Reads a string of exactly `out.len()` bytes of hex into `out`, without allocating.
-priv fn json_hex(bytes: [u8], mut at: u64, mut out: [u8]) fails { std.json.Bad } {
+/// Reads a string of hex into `out`, without allocating unless it was written with escapes.
+priv fn json_hex(bytes: [u8], mut at: u64, mut out: [u8], lowercase: bool = false) fails { std.json.Bad } {
     let p = json_pull(bytes[at..])
-    let raw = p.read_str_raw()?
-    if !decode_hex(raw, mut out) { fail json_expected(at, "a hex string") }
+    let raw = p.read_str_raw() catch { e => fail json_error_at(at, move e) }
+    if !decode_hex(raw, mut out, lowercase) {
+        let again = json_pull(bytes[at..])
+        let scratch = std.bytes.Bytes.new()
+        let text = again.read_str_bytes(mut scratch) catch { e => fail json_error_at(at, move e) }
+        if !decode_hex(text, mut out, lowercase) { fail json_expected(at, "a hex string") }
+    }
     at += p.offset()
+}
+
+/// Reads an object key, leaving escapes for `std.json.key_eq`, and consumes its colon.
+priv fn json_key(bytes: [u8], mut at: u64) -> [u8] from { bytes } fails { std.json.Bad } {
+    let p = json_pull(bytes[at..])
+    let key = p.read_str_raw() catch { e => fail json_error_at(at, move e) }
+    let end = at + p.offset() - 1
+    at = std.json.skip_ws(bytes, end + 1)
+    if at >= bytes.len() || bytes[at] != ':' { fail json_expected(at, "`:`") }
+    at += 1
+    bytes[end - key.len()..end]
 }
 
 /// Moves `at` past whitespace and the byte `open`.

@@ -42,7 +42,7 @@ pub fn Torrent.to_draft(t: Torrent) -> nostr.Draft {
         let value = "$CATEGORY$category"
         tags.push_row(["i", value])
     }
-    for hashtag in t.hashtags { tags.push_row(["t", hashtag]) }
+    for hashtag in t.hashtags { tags.push_row(["t", unicode.lowercase(hashtag)]) }
     nostr.Draft { kind: .Torrent, content: t.description.clone(), tags }
 }
 

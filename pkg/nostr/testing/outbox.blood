@@ -85,6 +85,46 @@ pub fn check_outbox() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.t
     check_hints_and_deliveries()?
     check_selection()?
     check_replaced_lists()?
+    check_tied_lists()?
+    check_endless_times()?
+}
+
+/// A list dated past what a file can hold would never be replaced, so none is taken.
+priv fn check_endless_times() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    let selection = nostr.Outbox.Selection { read: 5 }
+    for (at, url) in [(std.u64.MAX, "wss://endless.example.com"), (1000, "wss://real.example.com")] {
+        learn(listing(author, .RelayList, nostr.Tags.from_rows([["r", url.clone()]])?, at)?, .None)?
+    }
+    std.test.assert_msg(same(best(author.public_key(), selection)?.view_of(), ["wss://real.example.com"])?,
+        "a list dated beyond 2^63-1 is ignored")
+}
+
+priv fn check_tied_lists() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    for list in [nostr.Outbox.List.ReadWrite, .PrivateMessages] {
+        let tag = if list == .ReadWrite { "r" } else { "relay" }
+        let a = "wss://a.example.com"
+        let b = "wss://b.example.com"
+        let first = listing(author, list.kind(), nostr.Tags.from_rows([[tag.clone(), a.clone()]])?, 1000)?
+        let second = listing(author, list.kind(), nostr.Tags.from_rows([[tag, b.clone()]])?, 1000)?
+        let selection = match list {
+            .ReadWrite => nostr.Outbox.Selection { read: 1 }
+            .PrivateMessages => nostr.Outbox.Selection { private_messages: 1 }
+        }
+        learn(first, .None)?
+        learn(second, .None)?
+        let winner = if first.id < second.id { a } else { b }
+        std.test.assert_msg(same(best(author.public_key(), selection)?.view_of(), [winner.clone()])?, "tied lists keep the lowest ID")
+        learn(first, .None)?
+        std.test.assert_msg(same(best(author.public_key(), selection)?.view_of(), [winner])?, "replaying a tied list changes nothing")
+    }
 }
 
 priv fn check_hints_and_deliveries() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }

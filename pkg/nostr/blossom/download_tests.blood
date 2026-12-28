@@ -65,6 +65,27 @@ test "a redirect whose hash is only in the query is refused" {
     }
 }
 
+test "blob checks follow redirects with HEAD and never send payment" {
+    let hash = blob_hash()
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([redirect("/objects/$hash"), reply(200, "")]) } {
+        assert contains(server()?, hash, paid())?
+        let sent = Script.sent()
+        assert sent.len() == 2 && sent[1].method == .Head
+        assert sent[1].url == "https://cdn.example/objects/$hash"
+        assert header(sent[1], "X-Cashu").is_none()
+        assert Script.open_bodies() == 0
+    }
+}
+
+test "a 304 is not a redirect to another blob location" {
+    let hash = blob_hash()
+    let cached = Reply { status: 304, headers: [("Location", "/$hash")] }
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([move cached, reply(200, "blob")]) } {
+        assert (try download(server()?, hash)) is .Err(.Refused { status: 304, .. })
+        assert Script.sent().len() == 1 && Script.open_bodies() == 0
+    }
+}
+
 test "a redirect needs a location, and at most ten are followed" {
     let hash = blob_hash()
     provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(302, "")]) } {
@@ -124,6 +145,19 @@ test "a URI is downloaded from the first candidate that serves its bytes" {
         ]
         assert header(Script.sent()[0], "Authorization") == .None
         assert Script.open_bodies() == 0
+    }
+}
+
+test "a URI checks the hash in every redirect path before following it" {
+    let hash = blob_hash()
+    let uri = Uri { sha256: hash }
+    let replies: Vec<Reply> = [redirect("/elsewhere?hash=$hash"), redirect("/$hash"), reply(200, "blob")]
+    provide { Scripted(move replies) } {
+        let result = try uri.download([server()?])
+        assert result is .Err(e) && e == .Unresolved {
+            failures: [.RedirectWithoutHash { url: "https://cdn.example/elsewhere?hash=$hash" }],
+        }
+        assert Script.sent().len() == 1 && Script.open_bodies() == 0
     }
 }
 

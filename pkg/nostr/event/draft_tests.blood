@@ -1,0 +1,16 @@
+namespace nostr
+
+test "the signature of a rumor is skipped, empty or not" {
+    provide { std.sys.Host } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let event = Draft { kind: .TextNote, content: "hello" }.sign(keys)?
+        let signed = std.json.encode(event)
+        let rumor = event.into_rumor()
+        assert std.json.decode<Rumor>(signed)? == rumor
+        let json = std.json.encode(rumor)
+        let open: view str = json[..json.len() - 1]
+        let empty = "$open,\"sig\":\"\"}"
+        assert std.json.decode<Rumor>(empty)? == rumor
+    }
+}

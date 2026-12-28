@@ -13,9 +13,15 @@ test "a proxy tag reads and writes the source of a bridged event" {
     assert nostr.internal.writes(proxy, ["proxy", id, "activitypub"])
 }
 
+test "a bridge must identify both the object and its protocol" {
+    for tags in [nostr.internal.row(["proxy", "", "web"]), nostr.internal.row(["proxy", "https://example.org/", ""])] {
+        assert (try Proxy.parse(tags.at(0))) is .Err(.InvalidTag { .. })
+    }
+}
+
 test "every proxy tag reads back" {
     verify.property(name: "nip48_round_trip") { mut t =>
-        let proxy = Proxy { id: t.utf8(24), protocol: Protocol.parse(nostr.internal.draw_text(mut t)) }
+        let proxy = Proxy { id: nostr.internal.draw_text(mut t), protocol: Protocol.parse(nostr.internal.draw_text(mut t)) }
         let tags = nostr.Tags.new()
         tags.push(proxy)
         let back = try Proxy.parse(tags.at(0))

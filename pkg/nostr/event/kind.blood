@@ -9,7 +9,7 @@ namespace nostr
 pub enum Kind {
     /// Metadata (kind: 0) <https://github.com/nostr-protocol/nips/blob/master/01.md> and <https://github.com/nostr-protocol/nips/blob/master/05.md>
     Metadata
-    /// Short Text Note (kind: 1) <https://github.com/nostr-protocol/nips/blob/master/32.md>
+    /// Short Text Note (kind: 1) <https://github.com/nostr-protocol/nips/blob/master/10.md>
     TextNote
     /// Recommend Relay (deprecated) (kind: 2)
     RecommendRelay
@@ -21,9 +21,9 @@ pub enum Kind {
     EncryptedDirectMessage
     /// Event Deletion (kind: 5) <https://github.com/nostr-protocol/nips/blob/master/09.md>
     Deletion
-    /// Repos (kind: 6) <https://github.com/nostr-protocol/nips/blob/master/18.md>
+    /// Repost (kind: 6) <https://github.com/nostr-protocol/nips/blob/master/18.md>
     Repost
-    /// Generic Repos (kind: 16) <https://github.com/nostr-protocol/nips/blob/master/18.md>
+    /// Generic Repost (kind: 16) <https://github.com/nostr-protocol/nips/blob/master/18.md>
     GenericRepost
     /// Comment (kind: 1111) <https://github.com/nostr-protocol/nips/blob/master/22.md>
     Comment
@@ -41,11 +41,11 @@ pub enum Kind {
     ChannelHideMessage
     /// Channel Mute User (kind: 44) <https://github.com/nostr-protocol/nips/blob/master/28.md>
     ChannelMuteUser
-    /// MLS Key Package (kind: 443) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    /// MLS Key Package (kind: 443) <https://github.com/nostr-protocol/nips/blob/master/EE.md>
     MlsKeyPackage
-    /// MLS Welcome (kind: 444) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    /// MLS Welcome (kind: 444) <https://github.com/nostr-protocol/nips/blob/master/EE.md>
     MlsWelcome
-    /// MLS Group Message (kind: 445) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    /// MLS Group Message (kind: 445) <https://github.com/nostr-protocol/nips/blob/master/EE.md>
     MlsGroupMessage
     /// Repository state announcements (kind: 30618) <https://github.com/nostr-protocol/nips/blob/master/34.md>
     RepoState
@@ -133,7 +133,7 @@ pub enum Kind {
     Emojis
     /// Inbox Relays (kind: 10050) <https://github.com/nostr-protocol/nips/blob/master/17.md>
     InboxRelays
-    /// MLS Key Package Relays (kind: 10051) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    /// MLS Key Package Relays (kind: 10051) <https://github.com/nostr-protocol/nips/blob/master/EE.md>
     MlsKeyPackageRelays
     /// Blossom Server List (kind: 10063) <https://github.com/nostr-protocol/nips/blob/master/B7.md>
     BlossomServerList
@@ -147,7 +147,7 @@ pub enum Kind {
     WalletConnectNotification
     /// Wallet Connect Notification encrypted using nip44_v2 (kind: 23197) <https://github.com/nostr-protocol/nips/blob/master/47.md>
     WalletConnectNotificationNip44V2
-    /// Nostr Connect (kind: 24133) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    /// Nostr Connect (kind: 24133) <https://github.com/nostr-protocol/nips/blob/master/46.md>
     NostrConnect
     /// Live Event (kind: 30311) <https://github.com/nostr-protocol/nips/blob/master/53.md>
     LiveEvent

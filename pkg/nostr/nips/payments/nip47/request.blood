@@ -112,6 +112,11 @@ priv struct RequestEnvelope {
     @std.Json(raw: true) params: str = "{}"
 }
 
+priv fn has_reference(lookup: LookupInvoice) -> bool {
+    if lookup.invoice is .Some(invoice) && !invoice.is_empty() { return true }
+    lookup.payment_hash is .Some(hash) && !hash.is_empty()
+}
+
 /// `.None` for a method without a request type. The parameters of a method that takes none are ignored.
 priv fn request_of(envelope: RequestEnvelope) -> Option<Request> fails { std.json.Bad } {
     let params: view str = envelope.params
@@ -151,12 +156,15 @@ priv fn request_params(r: Request) -> str {
 
 impl std.Json for Request {
     fn to_json(x: Request, mut out: [u8], mut at: u64) {
-        std.Json.to_json(RequestEnvelope { method: x.method(), params: request_params(x) }, mut out, mut at)
+        let envelope = RequestEnvelope { method: x.method(), params: request_params(x) }
+        defer std.text.zeroize(mut envelope.params)
+        std.Json.to_json(envelope, mut out, mut at)
     }
     fn from_json(bytes: [u8], mut at: u64) -> Request fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Request fails { std.json.Bad } {
         let start = at
         let envelope: RequestEnvelope = std.Json.from_json_at(bytes, mut at, depth)?
+        defer std.text.zeroize(mut envelope.params)
         let .Some(request) = request_of(envelope)? else {
             fail std.json.Bad { at: start, field: .Some("method"), expected: "a known method", found: .Str }
         }

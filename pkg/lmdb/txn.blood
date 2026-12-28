@@ -12,6 +12,9 @@ priv struct DbState {
 }
 
 priv struct State {
+    priv owner: u64
+    /// Distinct even for readers of the same snapshot or writers after an abort.
+    priv instance: u64
     priv write: bool
     priv failed: bool
     priv changed: bool
@@ -65,12 +68,14 @@ pub linear struct WriteTxn {
     priv wlock: Option<std.os.Fd>
 }
 
-priv fn new_state(psize: u64, meta: Meta, write: bool, handle: std.SharedRwHandle, max_readers: u64) -> State {
+priv fn new_state(inner: Inner, meta: Meta, write: bool, handle: std.SharedRwHandle, max_readers: u64) -> State {
     State {
+        owner: inner.owner,
+        instance: std.sync.next_unique_id(),
         write,
         failed: false,
         changed: false,
-        psize,
+        psize: inner.psize,
         txnid: if write { meta.txnid + 1 } else { meta.txnid },
         main: meta.main,
         free: meta.free,
@@ -146,6 +151,20 @@ priv fn give_slot(inner: Inner, slot: u64) {
     }
 }
 
+/// The last commit its writer has announced in the lock file. A meta page may be in the file
+/// before that and be taken back when its sync fails.
+priv fn published_meta(inner: Inner) -> Meta fails { Error } {
+    if inner.lock.len() == 0 { return newest_meta(inner, std.u64.MAX)? }
+    let h: std.SharedRwHandle = inner.lock[0].handle
+    loop {
+        let txnid: u64 = lock_load64(h, LOCK_TXNID)
+        if mapped_meta(inner.meta, inner.psize, txnid & 1) is .Some(m) && m.txnid == txnid { break m }
+        // The lock file lags behind the data file: a torn meta page, or a writer that died.
+        let m: Meta = newest_meta(inner, std.u64.MAX)?
+        if lock_load64(h, LOCK_TXNID) == txnid { break m }
+    }
+}
+
 /// Publishes a snapshot in the reader table and answers its meta page, as C does.
 priv fn pin_snapshot(inner: Inner, lock: LockFile, slot: u64) -> Meta fails { Error } {
     publish_slot(lock.handle, slot)
@@ -182,7 +201,7 @@ priv fn begin_read(inner: Inner) -> (std.ReadMap, State) needs { std.sys.Fs } fa
     errdefer unmap_data(move map)
     let pages: u64 = map.len() / inner.psize
     if !meta_fits(meta, pages) { meta = newest_meta(inner, pages)? }
-    let st: State = new_state(inner.psize, meta, false, handle, max_readers)
+    let st: State = new_state(inner, meta, false, handle, max_readers)
     st.slot = slot
     let used: u64 = (meta.last_pg + 1) * inner.psize
     if used > inner.map_size.load(.Acquire) { fail .MapTooSmall { used } }
@@ -239,7 +258,8 @@ priv fn begin_write(inner: Inner) -> (std.ReadMap, Option<std.os.Fd>, State) nee
     if inner.lock.len() > 0 && lock_load64(inner.lock[0].handle, LOCK_TXNID) != meta.txnid {
         lock_store64(inner.lock[0].handle, LOCK_TXNID, meta.txnid)
     }
-    let st: State = new_state(inner.psize, meta, true, handle, max_readers)
+    if meta.txnid == MAX_TXNID { fail .Corrupted }
+    let st: State = new_state(inner, meta, true, handle, max_readers)
     st.max_pages = inner.map_size.load(.Acquire) / inner.psize
     if st.next_pgno > st.max_pages { fail .MapTooSmall { used: st.next_pgno * inner.psize } }
     (move map, move wlock, st)
@@ -356,7 +376,7 @@ priv fn write_records(mut t: ReadTxn) fails { Error } {
         record.clear()
         tree_write(t.st.dbs[i].tree, mut record)
         let main: Tree = t.st.main
-        tree_put(mut t, mut main, .Builtin(.Lexical), name, record.view_of(), F_SUBDATA)?
+        tree_put(mut t, mut main, .Builtin(key_order(main.flags)), name, record.view_of(), F_SUBDATA)?
         t.st.main = main
         t.st.dbs[i].dirty = false
     }
@@ -410,14 +430,31 @@ priv fn write_out(inner: Inner, t: ReadTxn) needs { std.sys.Fs } fails { Error }
     if !(durability is .Deferred) { io_sync(inner.data)? }
 
     let meta = encode_meta(Meta {
-        mapsize: std.num.max(inner.map_size.load(.Acquire), t.st.next_pgno * psize),
+        mapsize: std.num.max(t.st.mapsize, std.num.max(inner.map_size.load(.Acquire), t.st.next_pgno * psize)),
         free: t.st.free,
         main: t.st.main,
         last_pg: t.st.next_pgno - 1,
         txnid: t.st.txnid,
     }, t.st.txnid & 1)
-    io_write_at(inner.data, (t.st.txnid & 1) * psize, meta.view_of())?
-    if durability is .Full { io_sync(inner.data)? }
+    let at = (t.st.txnid & 1) * psize
+    // What a failed publish puts back, so it has to be read before.
+    let previous = std.bytes.Bytes.zeroed(META_BYTES)
+    let got = std.sync.Mutex.with(inner.meta) { mut map => map.copy_out(at, mut previous.slice_mut(0, META_BYTES)) }
+    if got != META_BYTES { fail .Corrupted }
+    try {
+        io_write_at(inner.data, at, meta.view_of())?
+        if durability is .Full { io_sync(inner.data)? }
+    } catch {
+        e => {
+            // A failed write or sync can leave a complete new meta in the page cache. As in C,
+            // put the previous one back before giving up the writer lock, and report the first
+            // failure whether or not that works.
+            io_write_at(inner.data, at, previous.view_of()) catch {
+                _ => fail e,
+            }
+            fail e
+        },
+    }
     if inner.lock.len() > 0 { lock_store64(inner.lock[0].handle, LOCK_TXNID, t.st.txnid) }
 }
 

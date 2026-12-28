@@ -170,8 +170,12 @@ pub fn EncryptedKey.to_bytes(k: EncryptedKey) -> [u8; 91] {
 
 /// Reads an `ncryptsec`.
 pub fn EncryptedKey.from_bech32(text: str) -> EncryptedKey fails { Error } {
-    let decoded = bech32.decode(text) catch { e => fail Error.Bech32 { cause: e } }
-    if decoded.hrp != PREFIX { fail .WrongPrefix }
+    let decoded = bech32.decode_bytes(text) catch { e => fail Error.Bech32 { cause: e } }
+    if decoded.hrp != PREFIX {
+        // The caller may have supplied an unencrypted nsec.
+        decoded.data.zeroize()
+        fail .WrongPrefix
+    }
     EncryptedKey.from_bytes(decoded.data.view_of())?
 }
 

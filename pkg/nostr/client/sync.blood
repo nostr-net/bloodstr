@@ -99,8 +99,12 @@ priv fn queue_full() -> nostr.Relays.Refusal { .Unreachable { detail: "too many 
 
 /// The items of the store a reconciliation of `filter` starts from.
 priv fn local_items(filter: nostr.Filter) -> Vec<negentropy.Item> needs { nostr.Store } fails { Error } {
-    let ids: Vec<(nostr.EventId, nostr.Timestamp)> = nostr.Store.ids(filter) catch { e => fail Error.Store { cause: e } }
-    [negentropy.Item { timestamp: entry.1.secs, id: negentropy.Id { bytes: entry.0.bytes } } for entry in ids]
+    // NIP-77 reserves the last time for infinity: an event dated then cannot be named in a
+    // reconciliation, so the store is not asked for it and no limit counts it.
+    let asked = filter.clone()
+    asked.until = .Some(std.num.min(asked.until ?? nostr.Timestamp.from_secs(std.u64.MAX), nostr.Timestamp.from_secs(std.u64.MAX - 1)))
+    let ids: Vec<(nostr.EventId, nostr.Timestamp)> = nostr.Store.ids(asked) catch { e => fail Error.Store { cause: e } }
+    [negentropy.Item { timestamp: at.secs, id: negentropy.Id { bytes: id.bytes } } for (id, at) in ids]
 }
 
 /// The relays to sync with, each with its filter.
@@ -150,7 +154,7 @@ priv fn sync_with(c: Hub, filter: nostr.Filter, options: SyncOptions)
     let idle = nanoseconds(options.idle_timeout)
     for i in 0..targets.len() {
         let side = new_side(local_items(own[i])?, own[i], options.direction, idle)
-        peers.push(Peer { target: targets[i].clone(), side: move side, id: request_id() })
+        peers.push(Peer { target: targets[i].clone(), side: move side, id: request_id(c) })
     }
     let ticket = open_box(c)?
     defer release_box(c, ticket)
@@ -175,7 +179,7 @@ priv fn sync_with(c: Hub, filter: nostr.Filter, options: SyncOptions)
 /// Starts what can be started with the relay without waiting: uploads and the next download.
 priv fn start_work(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTreeMap<nostr.EventId, Fetch>,
     mut report: SyncReport)
-    needs { nostr.Store, std.sys.Random, std.sys.Clock }
+    needs { nostr.Store, std.sys.Clock }
     fails { Error } {
     while take_upload(mut peer.side) is .Some(id) {
         // An event that is gone meanwhile is not uploaded.
@@ -190,7 +194,7 @@ priv fn start_work(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTre
     }
     if take_batch(mut peer.side, mut fetches, std.sys.Clock.now()) is .Some(ids) {
         // Each batch has its own ID: a late `CLOSED` of the previous one must not end the next.
-        peer.download = request_id()
+        peer.download = request_id(c)
         let filter = nostr.Filter { ids: .Some(ids.clone()) }
         let open: Command = .Open { ticket, id: peer.download.clone(), filters: [move filter], mode: .Stored { limit: ids.len() } }
         if !send_to(c, peer.target.key, move open) {
@@ -313,10 +317,7 @@ priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: R
             }
             match move found.reply {
                 .Some(payload) => {
-                    let frame = std.json.encode(nostr.ClientMessage.NegMsg {
-                        subscription_id: nostr.SubscriptionId.new(peers[i].id), message: move payload
-                    })
-                    if !send_to(c, peers[i].target.key, .Send { frame: move frame }) {
+                    if !send_to(c, peers[i].target.key, .Send { id: peers[i].id.clone(), message: move payload }) {
                         fail_peer(c, ticket, mut peers[i], mut fetches, queue_full(), mut report)
                     }
                 }
@@ -368,13 +369,6 @@ priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: R
                     .None => nostr.Relays.Refusal.rejected("the reconciliation was closed")
                 }
                 fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
-            }
-        }
-        .Notice { from, message } => {
-            let .Some(i) = peer_of(peers.view_of(), from) else { return }
-            if refused_by(peers[i].side, message) {
-                fail_peer(c, ticket, mut peers[i], mut fetches,
-                    .Rejected { prefix: .Some(.Unsupported), message: "negentropy not supported: $message" }, mut report)
             }
         }
         _ => {}

@@ -35,7 +35,7 @@ test "a discovery event writes one tag per fact" {
         rtt_read: .Some(std.time.millis(235)),
         rtt_write: .Some(std.time.millis(236)),
     }
-    let draft = discovery.to_draft()
+    let draft = discovery.to_draft()?
     assert draft.kind == .RelayDiscovery
     assert draft.content == "{}"
     assert draft.tags == nostr.Tags.from_rows([
@@ -76,23 +76,41 @@ test "a discovery event names its relay" {
     assert (try Discovery.parse(event_of(nostr.Draft { kind: .TextNote }))) is .Err(.WrongKind { .. })
 }
 
+test "discovery is written for a relay URL or a hex key" {
+    for invalid in ["", "garbage", "https://example.org/"] {
+        assert (try Discovery { relay: invalid.clone() }.to_draft()) is .Err(.InvalidTag("d"))
+    }
+    let hex = std.text.repeat("ab", 32)
+    assert Discovery { relay: hex.clone() }.to_draft()?.tags.identifier() == .Some(hex)
+    assert parsed([["d", "wss://some.relay"]])?.relay == "wss://some.relay"
+}
+
+test "discovery writes normalized URLs and skips negative round trips" {
+    let draft = Discovery { relay: "WSS://EXAMPLE.org:443/a/../b", rtt_read: .Some(std.time.millis(-2)) }.to_draft()?
+    assert draft.tags.identifier() == .Some("wss://example.org/b")
+    assert draft.tags.find("rtt-read").is_none()
+}
+
 test "any discovery survives the round trip" {
     verify.property(name: "nip66_round_trip", trials: 200) { mut t =>
         let discovery = Discovery {
-            relay: t.utf8(20),
+            relay: "wss://relay.example/${t.draw<u16>()}",
             document: t.utf8(20),
             network: if t.bool() { .Some(Network.parse(t.utf8(8))) } else { .None },
             types: t.vec<str>(3) { mut t => t.utf8(6) },
             nips: t.vec<str>(3) { mut t => t.utf8(3) },
             requirements: t.vec<Requirement>(3) { mut t => Requirement { name: t.ascii(5).replace("!", "a"), required: t.bool() } },
             kinds: t.vec<KindSupport>(3) { mut t => KindSupport { kind: nostr.Kind.from_u16(t.draw<u16>()), accepted: t.bool() } },
-            topics: t.vec<str>(3) { mut t => t.utf8(6) },
+            topics: t.vec<str>(3) { mut t => unicode.lowercase(t.utf8(6)) },
             geohash: if t.bool() { .Some(t.utf8(9)) } else { .None },
             rtt_open: if t.bool() { .Some(std.time.millis(t.draw<u32>().to_i64())) } else { .None },
         }
-        match try Discovery.parse(event_of(discovery.to_draft())) {
-            .Ok(back) => back == discovery
-            .Err(_) => false
-        }
+        let back: Option<Discovery> = try { Discovery.parse(event_of(discovery.to_draft()?))? }
+        back == .Some(discovery)
     }
+}
+
+test "discovery writes topics in lowercase" {
+    let draft = Discovery { relay: "wss://some.relay/", topics: ["News"] }.to_draft()?
+    assert draft.tags.value("t") == .Some("news")
 }

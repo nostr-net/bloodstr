@@ -19,6 +19,7 @@ priv fn role_targets(c: Hub, roles: Roles) -> Vec<Target> {
 /// The relay at `url`, added without roles if it is new.
 priv fn reach(c: Hub, url: nostr.RelayUrl, mut failures: Vec<nostr.Relays.Failure>) -> Option<Target>
     needs { Admission, std.sys.Net, std.sys.Poll } {
+    if (failures.any { failure => failure.relay == url }) { return .None }
     let added: Result<bool, Error> = try add_relay(c, url, RelayOptions { roles: Roles.NONE, connect: false })
     if added is .Err(e) {
         failures.push(unreachable(url, "$e"))
@@ -171,7 +172,7 @@ priv fn outbox_split(c: Hub, filter: nostr.Filter) -> Vec<Share> needs { Service
     let lists: Vec<nostr.Outbox.List> = [.ReadWrite]
     if private { lists.push(.PrivateMessages) }
     refresh(c, filter.public_keys().view_of(), lists.view_of())
-    let shares = split_filter(filter, private, c.outbox.relays)
+    let shares = split_filter(filter, private, c.outbox.relays, .Some(c))
     if shares.len() > 0 { return shares }
     // Not about keys, or no relay is known for them.
     [Share { url: target.url.clone(), filter: filter.clone() } for target in role_targets(c, Roles.READ)]
@@ -200,19 +201,34 @@ priv fn pick_one(mut picked: Vec<Picked>, move url: nostr.RelayUrl, key: nostr.P
 
 /// The relays to ask for events of or about `keys`: `main`, hints, the relays that delivered
 /// them and, for private messages, their inbox relays.
-priv fn pick_relays(keys: [nostr.PublicKey], main: nostr.Outbox.Selection, private: bool, limits: nostr.Outbox.Selection) -> Vec<Picked>
+priv fn pick_relays(keys: [nostr.PublicKey], main: nostr.Outbox.Selection, private: bool, limits: nostr.Outbox.Selection,
+    client: Option<view Hub>) -> Vec<Picked>
     needs { nostr.Outbox, std.Log } {
     let picked: Vec<Picked> = []
     pick(mut picked, keys, main)
     pick(mut picked, keys, nostr.Outbox.Selection { hints: limits.hints, allowed: limits.allowed })
     pick(mut picked, keys, nostr.Outbox.Selection { delivered: limits.delivered, allowed: limits.allowed })
     if private { pick(mut picked, keys, nostr.Outbox.Selection { private_messages: limits.private_messages, allowed: limits.allowed }) }
+    // A known key must not displace its unrouted neighbors. Merge those into the read
+    // relays' shares before splitting, so even a sync has one filter per relay.
+    if !picked.is_empty() && client is .Some(c) {
+        let served: std.BTreeSet<nostr.PublicKey> = std.BTreeSet.new()
+        for one in picked { for key in one.keys { let _ = served.insert(key) } }
+        if !(keys.all { key => served.contains(key) }) {
+            for target in role_targets(c, Roles.READ) {
+                for key in keys {
+                    if !served.contains(key) { pick_one(mut picked, target.url.clone(), key) }
+                }
+            }
+        }
+    }
     for i in 0..picked.len() { picked[i].keys.sort() }
     picked
 }
 
 /// Splits a filter by the relays that serve the keys it names; empty when there are none.
-priv fn split_filter(filter: nostr.Filter, private: bool, limits: nostr.Outbox.Selection) -> Vec<Share> needs { nostr.Outbox, std.Log } {
+priv fn split_filter(filter: nostr.Filter, private: bool, limits: nostr.Outbox.Selection, client: Option<view Hub> = .None)
+    -> Vec<Share> needs { nostr.Outbox, std.Log } {
     // The `#p` values that are public keys.
     let tagged: Option<Vec<nostr.PublicKey>> = match filter.tags.get_view(nostr.TagLetter.P) {
         .Some(values) => {
@@ -233,11 +249,22 @@ priv fn split_filter(filter: nostr.Filter, private: bool, limits: nostr.Outbox.S
                 read: limits.read, write: limits.write, hints: limits.hints, delivered: limits.delivered,
                 private_messages: if private { limits.private_messages } else { 0 }, allowed: limits.allowed,
             }
-            return [Share { url: url.clone(), filter: filter.clone() } for url in relays_of_keys(both.view_of(), all)]
+            let urls: Vec<nostr.RelayUrl> = []
+            let unrouted = false
+            for key in both {
+                let own = best_relays(key, all)
+                if own.is_empty() { unrouted = true }
+                add_urls(mut urls, own.view_of())
+            }
+            // The read relays answer for the keys without a relay, beside those that have one.
+            if unrouted && !urls.is_empty() && client is .Some(c) {
+                for target in role_targets(c, Roles.READ) { add_urls(mut urls, [target.url.clone()]) }
+            }
+            return [Share { url: url.clone(), filter: filter.clone() } for url in urls]
         }
         let outbox = nostr.Outbox.Selection { write: limits.write, allowed: limits.allowed }
         let shares: Vec<Share> = []
-        for one in pick_relays(authors.view_of(), outbox, private, limits) {
+        for one in pick_relays(authors.view_of(), outbox, private, limits, client) {
             let own = filter.clone()
             own.authors = .Some(one.keys.clone())
             shares.push(Share { url: one.url.clone(), filter: move own })
@@ -247,7 +274,7 @@ priv fn split_filter(filter: nostr.Filter, private: bool, limits: nostr.Outbox.S
     let .Some(p) = tagged else { return [] }
     let inbox = nostr.Outbox.Selection { read: limits.read, allowed: limits.allowed }
     let shares: Vec<Share> = []
-    for one in pick_relays(p.view_of(), inbox, private, limits) {
+    for one in pick_relays(p.view_of(), inbox, private, limits, client) {
         let own = filter.clone()
         own.tags.insert(nostr.TagLetter.P, [key.to_hex() for key in one.keys])
         shares.push(Share { url: one.url.clone(), filter: move own })
@@ -346,7 +373,7 @@ priv fn refresh_keys(c: Hub, keys: [nostr.PublicKey], lists: [nostr.Outbox.List]
     let own: Vec<Vec<nostr.Filter>> = [[filter.clone()] for _ in 0..targets.len()]
     let out = Collected {}
     // The connections hand every event to the outbox.
-    let collected: Result<bool, Error> = try collect(c, targets.view_of(), own.view_of(), .Stored { limit: max_fetched(c) }, std.u64.MAX, mut out)
+    let collected: Result<bool, nostr.Relays.Error> = try collect(c, targets.view_of(), own.view_of(), .Stored { limit: max_fetched(c) }, std.u64.MAX, mut out)
     if collected is .Err(e) {
         if std.Log.enabled(.Error, LOG) {
             let why = "$e"

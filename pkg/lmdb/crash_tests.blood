@@ -78,6 +78,74 @@ test "a truncated file with a torn meta page opens the previous commit" {
     provide { std.sys.Host } { case(cut_and_tear)? }
 }
 
+test "a failed meta sync does not publish the transaction on reopen" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            let options = Options { max_dbs: 1 }
+            with_env(path, options) { env =>
+                put_one(env, "a", "k", "old")?
+                provide { FailMetaSync } {
+                    assert (try put_one(env, "a", "k", "new")) is .Err(.Io(_))
+                }
+            }?
+            with_env(path, options) { env =>
+                expect_value(env, "k", "old")?
+                put_one(env, "a", "k", "next")?
+                expect_value(env, "k", "next")?
+            }?
+        }?
+    }
+}
+
+priv layer FailMetaSync: std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let n = std.sync.Mutex.with(calls) { mut count =>
+            count += 1
+            count
+        }
+        if n == 2 { fail std.sys.IoError { kind: .Denied, path: "data.mdb" } }
+        std.sys.Fs.sync(fd, how)?
+    }
+    ..
+}
+
+test "named database records use the main database order" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            let data = new_meta_pages(4096, 10485760, 0)
+            for i in 0u64..2 { data.put_u16_le(i * 4096 + 92, MD_REVERSEKEY) }
+            std.sys.Fs.write("$path/data.mdb", data.into_vec())?
+            with_env(path, Options { max_dbs: 2 }) { env =>
+                put_one(env, "az", "k", "1")?
+                put_one(env, "ba", "k", "2")?
+                env.read { t =>
+                    let c = t.cursor(t.main_db())
+                    defer c.close()
+                    assert c.first(t)? is .Some(e) && e.key.eq(b"ba")
+                    assert t.get(t.main_db(), "az")?.is_some()
+                }?
+            }?
+        }?
+    }
+}
+
+test "integer and duplicate main databases cannot hold named databases" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            for flags in [MD_DUPSORT, MD_INTEGERKEY] {
+                let data = new_meta_pages(4096, 10485760, 0)
+                for i in 0u64..2 { data.put_u16_le(i * 4096 + 92, flags) }
+                std.sys.Fs.write("$path/data.mdb", data.into_vec())?
+                with_env(path, Options { max_dbs: 1 }) { env =>
+                    assert (try put_one(env, "db", "k", "v")) is .Err(.WrongDatabaseKind)
+                    assert env.stat()?.entries == 0
+                }?
+            }
+        }?
+    }
+}
+
 /// A meta page written by C's layout: a new file opens with both pages at transaction 0.
 priv fn fresh_cases(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
     with_env(path, Options {}) { env => assert env.stat()?.entries == 0 }?

@@ -18,11 +18,12 @@ priv fn example() fails { bech32.Error } {
 |---|---|
 | `encode(hrp, data, checksum: .Bech32)` | the lowercase string for 8-bit `data` |
 | `decode(text)` | `Decoded { hrp, data, checksum, uppercase }` |
+| `decode_bytes(text, checksum: .Bech32)` | the same result, requiring the requested checksum and canonical byte padding |
 
 ## Contract
 
 - `decode` accepts all lowercase or all uppercase, never a mix, and lowercases the human-readable part. `uppercase` says which it was.
-- Trailing bits that do not fill a byte are dropped without a padding check, so two strings can carry the same data. Do not compare encoded strings to compare data.
+- `decode` drops trailing bits without a padding check, so two strings can carry the same data. Use `decode_bytes` for byte encodings such as NIP-19.
 - Every failure is a `bech32.Error`; no input traps.
 
 ## License

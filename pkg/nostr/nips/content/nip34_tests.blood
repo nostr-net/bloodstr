@@ -70,7 +70,7 @@ test "a branch named like a ref keeps its whole name" {
 
 test "an issue" {
     let issue = Issue { repository: repository()?, content: "My issue content", subject: .Some("My issue subject"), labels: ["bug"] }
-    let draft = issue.to_draft()
+    let draft = issue.to_draft()?
     assert draft.kind == .GitIssue
     assert draft.content == "My issue content"
     assert draft.tags == nostr.Tags.from_rows([["a", REPOSITORY], ["p", OWNER], ["subject", "My issue subject"], ["t", "bug"]])?
@@ -89,7 +89,7 @@ test "a patch" {
         }),
         labels: ["root"],
     }
-    let draft = patch.to_draft()
+    let draft = patch.to_draft()?
     assert draft.kind == .GitPatch
     assert draft.content == "<patch>"
     assert draft.tags == nostr.Tags.from_rows([
@@ -110,7 +110,7 @@ test "a cover letter is a patch labelled cover-letter" {
     let text = cover_letter(commit(ROOT)?, 2, "t", "d")
     assert text == "From 59429cfc6cb35b0a1ddace73b5a5c5ed57b8f5ca Mon Sep 17 00:00:00 2001\nSubject: [PATCH 0/2] t\n\nd"
     let letter = Patch { repository: repository()?, content: text, euc: .Some(commit(ROOT)?), labels: ["cover-letter", "root"] }
-    let draft = letter.to_draft()
+    let draft = letter.to_draft()?
     assert draft.tags == nostr.Tags.from_rows([["a", REPOSITORY], ["p", OWNER], ["r", ROOT], ["t", "cover-letter"], ["t", "root"]])?
     assert Patch.parse(event_of(draft))? == letter
 }
@@ -126,6 +126,31 @@ test "the committer offset is a signed 32-bit number" {
     }
 }
 
+test "a pull request and its updates are written with a clone URL only, and read without one" {
+    let tags = nostr.Tags.from_rows([["a", REPOSITORY], ["c", CURRENT], ["E", EVENT], ["P", OWNER]])?
+    let request = PullRequest.parse(event_of(nostr.Draft { kind: .GitPullRequest, tags: tags.clone() }))?
+    assert request.clone_urls.is_empty()
+    assert (try request.to_draft()) is .Err(.MissingTag { .. })
+    let update = PullRequest.Update.parse(event_of(nostr.Draft { kind: .GitPullRequestUpdate, tags }))?
+    assert update.clone_urls.is_empty()
+    assert (try update.to_draft()) is .Err(.MissingTag { .. })
+}
+
+test "a status with an address that is no repository is read without it" {
+    let tags = nostr.Tags.from_rows([["e", EVENT, "", "root"], ["a", "30023:$OWNER:post"]])?
+    assert Status.parse(event_of(nostr.Draft { kind: .GitStatusOpen, tags }))?.repository.is_none()
+}
+
+test "a git issue cannot point to an article as its repository" {
+    let tags = nostr.Tags.from_rows([["a", "30023:$OWNER:post"]])?
+    assert (try Issue.parse(event_of(nostr.Draft { kind: .GitIssue, tags }))) is .Err(.InvalidTag { .. })
+}
+
+test "status finds the repository commit after applied commits" {
+    let tags = nostr.Tags.from_rows([["e", EVENT, "", "root"], ["r", CURRENT], ["applied-as-commits", CURRENT], ["r", ROOT]])?
+    assert Status.parse(event_of(nostr.Draft { kind: .GitStatusApplied, tags }))?.euc == .Some(commit(ROOT)?)
+}
+
 test "a pull request" {
     let request = PullRequest {
         repository: repository()?,
@@ -139,7 +164,7 @@ test "a pull request" {
         root_patch: .Some(nostr.EventId.from_hex(EVENT)?),
         merge_base: .Some(commit(PARENT)?),
     }
-    let draft = request.to_draft()
+    let draft = request.to_draft()?
     assert draft.kind == .GitPullRequest
     assert draft.tags == nostr.Tags.from_rows([
         ["a", REPOSITORY], ["p", OWNER], ["r", ROOT], ["subject", "Feature"], ["t", "enhancement"], ["c", CURRENT],
@@ -157,7 +182,7 @@ test "a pull request update" {
         clone_urls: [nostr.Url.parse("https://github.com/nostrdevkit/nostr.git")?],
         merge_base: .Some(commit(PARENT)?),
     }
-    let draft = update.to_draft()
+    let draft = update.to_draft()?
     assert draft.kind == .GitPullRequestUpdate
     assert draft.content == ""
     assert draft.tags == nostr.Tags.from_rows([
@@ -179,7 +204,7 @@ test "a status of merged patches" {
         merge_commit: .Some(commit(PARENT)?),
         applied_as: [commit(CURRENT)?, commit(PARENT)?],
     }
-    let draft = status.to_draft()
+    let draft = status.to_draft()?
     assert draft.kind == .GitStatusApplied
     assert draft.tags == nostr.Tags.from_rows([
         ["e", EVENT, "", "root"], ["e", "0202020202020202020202020202020202020202020202020202020202020202", "", "reply"], ["p", OWNER],
@@ -188,7 +213,7 @@ test "a status of merged patches" {
     ])?
     assert Status.parse(event_of(draft))? == status
     let bare = Status { state: .Draft, root: nostr.EventId.from_hex(EVENT)?, merge_commit: .Some(commit(PARENT)?) }
-    assert Status.parse(event_of(bare.to_draft()))? == bare
+    assert Status.parse(event_of(bare.to_draft()?))? == bare
     assert (try Status.parse(event_of(nostr.Draft { kind: .GitStatusOpen }))) is .Err(.MissingTag { .. })
 }
 
@@ -216,7 +241,8 @@ test "any patch survives the round trip" {
             patch.commit = .Some(change)
         }
         for _ in 0..t.uint_span(0, 3) { patch.labels.push(words[t.pick(2)].clone()) }
-        match try Patch.parse(event_of(patch.to_draft())) {
+        let .Ok(draft) = move (try patch.to_draft()) else { return false }
+        match try Patch.parse(event_of(draft)) {
             .Ok(back) => back == patch
             .Err(_) => false
         }

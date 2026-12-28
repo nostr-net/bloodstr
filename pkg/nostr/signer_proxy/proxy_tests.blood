@@ -167,6 +167,26 @@ test "a request nobody answers times out, and a late answer is dropped" {
     }
 }
 
+test "a negative timeout never waits for a tab" {
+    provide { std.sys.Clock.Test } {
+        let proxy = new_proxy("http://127.0.0.1:7400", std.time.seconds(-1))
+        defer release_proxy(move proxy)
+        assert (try request(proxy, "get_public_key", "{}")) is .Err(.TimedOut)
+    }
+}
+
+test "requests that time out before a poll never reach the page" {
+    provide { std.sys.Clock.Test } {
+        assert with_proxy(std.time.millis(0)) { proxy =>
+            for _ in 0..3 {
+                assert (try request(proxy, "get_public_key", "{}")) is .Err(.TimedOut)
+            }
+            assert take_pending(proxy, 0) == r#"{"requests":[]}"#
+            true
+        }
+    }
+}
+
 test "a stopped proxy refuses waiting and later requests" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
         assert with_proxy(std.time.seconds(30)) { proxy =>
@@ -181,6 +201,19 @@ test "a stopped proxy refuses waiting and later requests" {
             }
             true
         }
+    }
+}
+
+test "a request past its deadline is not handed to the page before its caller removes it" {
+    assert with_proxy(std.time.seconds(1)) { proxy =>
+        let channel: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+        defer channel.release()
+        // As between the end of the caller's wait and the removal of the request.
+        let queued: Option<u64> = try enqueue(proxy, "sign_event", "{}", 100, channel.sink())
+        assert queued.is_some()
+        assert take_pending(proxy, 100) == r#"{"requests":[]}"#
+        assert take_pending(proxy, 99) != r#"{"requests":[]}"#
+        true
     }
 }
 
@@ -344,6 +377,8 @@ priv fn check_endpoints(proxy: Proxy)
 
     assert get(port, "/nothing", "")?.status == "404"
     assert send(port, "HEAD /", host(port), "")?.status == "404"
+    let refused = send(port, "HEAD /", "Host: localhost:$port\r\n", "")?
+    assert refused.status == "403" && refused.body.is_empty()
     assert send(port, "POST /api/pending", host(port), "")?.status == "404"
 
     // Tokens.
@@ -358,6 +393,8 @@ priv fn check_endpoints(proxy: Proxy)
     let pending = get(port, "/api/pending", token)?
     assert pending.status == "200" && pending.body == r#"{"requests":[]}"#
     assert pending.head.contains("Content-Type: application/json\r\n")
+    assert pending.head.contains("Cache-Control: no-store\r\n")
+    assert script.head.contains("Cache-Control: no-store\r\n")
     assert proxy.is_connected()
 
     let answered = send(port, "POST /api/response", "${host(port)}$token", r#"{"id":"99","result":1}"#)?

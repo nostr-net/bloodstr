@@ -38,6 +38,34 @@ priv fn response(status: str, extra: str) -> str {
     "HTTP/1.1 $status\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n$extra\r\n"
 }
 
+test "a response may list Upgrade among other Connection tokens" {
+    let req = build_request("a", "/", "k", [])?
+    let head = "HTTP/1.1 101 x\r\nUpgrade: websocket\r\nConnection: keep-alive\r\nConnection: foo,\tUpGrAdE\r\nSec-WebSocket-Accept: ${req.accept}\r\n\r\n"
+    assert (try check_response(head, req)) is .Ok
+}
+
+test "harmless oddities of a response are tolerated" {
+    let req = build_request("a", "/", "k", [])?
+    let fields = "Upgrade: websocket\r\nUpgrade: WebSocket\r\nConnection: a b, Upgrade\r\nSec-WebSocket-Accept: ${req.accept}\r\n\r\n"
+    assert (try check_response("HTTP/1.1 101\r\n$fields", req)) is .Ok
+    assert (try check_response("HTTP/1.1 101 x\r\nUpgrade: h2c\r\n$fields", req)) is .Err(.MissingHeader { .. })
+}
+
+test "a server may decline subprotocols or select from a later offer" {
+    let req = build_request("a", "/", "k", [("Sec-WebSocket-Protocol", "chat"), ("Sec-WebSocket-Protocol", "events")])?
+    let accept = "Sec-WebSocket-Accept: ${req.accept}\r\n"
+    assert (try check_response(response("101 ok", accept), req)) is .Ok
+    assert (try check_response(response("101 ok", "${accept}Sec-WebSocket-Protocol: events\r\n"), req)) is .Ok
+    assert (try check_response(response("101 ok", "${accept}Sec-WebSocket-Protocol: chat\r\nSec-WebSocket-Protocol: events\r\n"), req)) is .Err(.Subprotocol)
+}
+
+test "an extension or a duplicate accept cannot complete the upgrade" {
+    let req = build_request("a", "/", "k", [])?
+    let accept = "Sec-WebSocket-Accept: ${req.accept}\r\n"
+    assert (try check_response(response("101 ok", "${accept}Sec-WebSocket-Extensions: permessage-deflate\r\n"), req)) is .Err(_)
+    assert (try check_response(response("101 ok", "$accept$accept"), req)) is .Err(.AcceptMismatch)
+}
+
 test "response checks" {
     let key = "dGhlIHNhbXBsZSBub25jZQ=="
     let request = build_request("a", "/", key, [])?
@@ -55,12 +83,37 @@ test "server answers a browser style request" {
     assert server_response(request)? == "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
 }
 
+test "an upgrade requires one Host, version and 16-byte key" {
+    let key = "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+    let head = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n"
+    for fields in [key.clone(), "Host: a\r\nHost: b\r\n$key", "Host: a\r\n$key$key", "Host: a\r\nSec-WebSocket-Version: 13\r\n$key", "Host: a\r\nSec-WebSocket-Key: YQ==\r\n"] {
+        assert (try server_response("$head$fields\r\n")) is .Err(_)
+    }
+}
+
+test "accept replies with a bad request instead of a silent hangup" {
+    provide { Sim } {
+        let (fd, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        assert (try std.sys.Net.send(peer, "GET / HTTP/1.1\r\nHost: a\r\n\r\n")) is .Ok
+        match move try accept(move fd) {
+            .Ok(conn) => {
+                conn.abort()
+                std.test.fail_msg("accepted an incomplete upgrade")
+            }
+            .Err(e) => assert e is .MissingHeader { .. },
+        }
+        assert text(raw_head(peer)).starts_with("HTTP/1.1 400 ")
+    }
+}
+
 test "upgrade request detection" {
     let good = [
         ("connection", "Upgrade"),
         ("upgrade", "websocket"),
         ("sec-websocket-version", "13"),
-        ("sec-websocket-key", "k"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("host", "relay.test"),
     ]
     assert is_upgrade_request("GET", good)
     assert !is_upgrade_request("POST", good)
@@ -74,6 +127,24 @@ test "a host or target that would break the request is refused" {
     for (host, target) in [("a\r\nx: 1", "/"), ("a", "/ HTTP/1.1"), ("a", "/\nb"), ("a b", "/")] {
         assert (try build_request(host, target, "k", [])) is .Err(.InvalidUrl)
     }
+}
+
+test "malformed HTTP start lines and field controls are rejected" {
+    for head in ["GET / HTTP/1.x\r\n\r\n", "GET  HTTP/1.1\r\n\r\n", "GET / HTTP/1.1\r\nX: a\nb\r\n\r\n"] {
+        assert (try RequestHead.read(head)) is .Err(.MalformedHead)
+    }
+    let req = build_request("a", "/", "k", [])?
+    assert (try check_response(response("0101 x", "Sec-WebSocket-Accept: ${req.accept}\r\n"), req)) is .Err(.MalformedHead)
+    assert (try build_request("a", "/", "k", [("X", "a\0b")])) is .Err(.InvalidHeader { .. })
+}
+
+test "the head limit applies through the terminator but not to following bytes" {
+    let start = "GET / HTTP/1.1\r\nX: "
+    let padding = "x".repeat(MAX_HEAD - start.len() - 4)
+    assert RequestHead.read("$start$padding\r\n\r\nbody")? is .Some(_)
+    let long = "${start}x$padding\r\n\r\n"
+    assert (try RequestHead.read(long, MAX_HEAD)) is .Err(.HeadTooLarge)
+    assert (try upgrade_response(long)) is .Err(.HeadTooLarge)
 }
 
 test "a head with too many header lines is refused" {
@@ -90,7 +161,7 @@ test "a head with too many header lines is refused" {
 }
 
 test "an upgrade request arriving in pieces is answered once it is whole" {
-    let request = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let request = "GET / HTTP/1.1\r\nHost: relay.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
     let bytes = std.bytes.of_str(request)
     assert upgrade_response(bytes.view_of()[..bytes.len() - 1])? is .None
     assert upgrade_response(bytes.view_of(), bytes.len() - 1)? is .Some(_)

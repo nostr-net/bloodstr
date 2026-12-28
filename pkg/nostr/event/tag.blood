@@ -64,7 +64,7 @@ pub fn Tag.public_key(t: Tag, index: u64) -> PublicKey fails { Error } { PublicK
 /// A hex event ID.
 pub fn Tag.event_id(t: Tag, index: u64) -> EventId fails { Error } { EventId.from_hex(t.field(index)?)? }
 /// A `<kind>:<pubkey>:<identifier>` address.
-pub fn Tag.address(t: Tag, index: u64) -> Address fails { Error } { Address.parse(t.field(index)?.to_owned())? }
+pub fn Tag.address(t: Tag, index: u64) -> Address fails { Error } { tag_address(t.field(index)?)? }
 pub fn Tag.relay_url(t: Tag, index: u64) -> RelayUrl fails { Error } { RelayUrl.parse(t.field(index)?)? }
 /// Decimal seconds.
 pub fn Tag.timestamp(t: Tag, index: u64) -> Timestamp fails { Error } { Timestamp.parse(t.field(index)?)? }
@@ -81,7 +81,7 @@ pub fn Tag.optional_event_id(t: Tag, index: u64) -> Option<EventId> fails { Erro
 }
 /// An address, if the field is there and not empty.
 pub fn Tag.optional_address(t: Tag, index: u64) -> Option<Address> fails { Error } {
-    match t.optional(index) { .Some(field) => .Some(Address.parse(field.to_owned())?), .None => .None }
+    match t.optional(index) { .Some(field) => .Some(tag_address(field)?), .None => .None }
 }
 /// A relay URL, if the field is there and not empty.
 pub fn Tag.optional_relay_url(t: Tag, index: u64) -> Option<RelayUrl> fails { Error } {

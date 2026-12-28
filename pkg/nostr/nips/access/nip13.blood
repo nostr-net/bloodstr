@@ -89,8 +89,9 @@ pub fn Miner.new(move draft: nostr.Draft, author: nostr.PublicKey, target: u8) -
 }
 
 /// Tries the nonces `first + step`, `first + 2 * step` and so on. `.None` once `found` is set,
-/// which the worker that succeeds does, or the task scope is cancelled.
+/// which the worker that succeeds does, the task scope is cancelled, or no larger nonce fits.
 pub fn Miner.search(m: Miner, first: u64, step: u64, found: std.sync.Atomic<bool>) -> Option<u64> {
+    if step == 0 { return .None }
     // The nonce in decimal, right-aligned, kept up to date instead of formatted each time.
     let digits: [u8; 20] = ['0'; 20]
     let start: u64 = 19
@@ -99,6 +100,7 @@ pub fn Miner.search(m: Miner, first: u64, step: u64, found: std.sync.Atomic<bool
     let tries: u64 = 0
     loop {
         if tries % CHECK_EVERY == 0 && (found.load(.Relaxed) || std.tasks.scope_cancelled()) { return .None }
+        if step > std.u64.MAX - nonce { return .None }
         tries += 1
         nonce += step
         add_decimal(mut digits, mut start, step)

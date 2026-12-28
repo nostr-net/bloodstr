@@ -18,9 +18,9 @@ priv fn sign_remotely(keys: nostr.Keys)
         .None => nostr.client.invite_signer(keys, relays: [nostr.RelayUrl.parse(RELAY)?]) { uri =>
             let text = uri.to_uri()
             std.sys.Stdio.eprintln("give this to your signer:")
-            std.sys.Stdio.write_out(text.expose_bytes()) catch { e => std.sys.Stdio.eprintln("$e") }
-            std.sys.Stdio.eprintln("")
-            text.wipe()
+            defer text.wipe()
+            std.sys.Stdio.write_out(text.expose_bytes())?
+            std.sys.Stdio.write_out("\n")?
         }?
     }
     provide { nostr.client.RemoteSigner(move pairing, keys.duplicate(), .{}) } {

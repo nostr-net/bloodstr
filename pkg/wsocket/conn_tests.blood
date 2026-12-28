@@ -156,6 +156,20 @@ priv fn send_two(move l: Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Ra
     l.close()
 }
 
+test "wait reports a drained queue without waiting for a reply" {
+    provide { Sim } {
+        let (fd, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        let c = Conn.from_upgraded(move fd, .Server)?
+        defer c.abort()
+        let slot = std.sync.IoSlot.new()
+        defer close_slot(move slot)
+        c.queue(.Text("hi"))?
+        assert c.wait(mut slot, [], .Some(std.sync.wait_clock_ns()))? == .Socket
+        assert raw_read(peer, 4) == [0x81, 2, 'h', 'i']
+    }
+}
+
 test "wait wakes for a channel while idle and never misses buffered data" {
     provide { std.tasks.Tasks.Deterministic, Sim } {
         let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
@@ -376,6 +390,18 @@ test "SOCKS5 sends the host name to the proxy" {
     }
 }
 
+test "SOCKS5 rejects a nonzero reserved reply byte" {
+    provide { Sim } {
+        let (fd, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move fd)
+        defer std.sys.Net.close_quiet(move peer)
+        let slot = std.sync.IoSlot.new()
+        defer close_slot(move slot)
+        std.sys.Net.send(peer, [5, 0, 5, 0, 1, 1, 127, 0, 0, 1, 0, 80])?
+        assert (try socks_connect(fd, mut slot, "127.0.0.1", 80, .None)) is .Err(.ProxyReply)
+    }
+}
+
 test "SOCKS5 refusals are reported" {
     provide { std.tasks.Tasks.Deterministic, Sim } {
         let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
@@ -390,6 +416,24 @@ test "SOCKS5 refusals are reported" {
             assert refusal("ws://relayexample.onion/", through(port_from(ports))) == .Some(.ProxyAuthentication)
             assert proxy.join_ok() == "no request"
         }
+    }
+}
+
+test "poll flushes a Ping answered on its last read" {
+    provide { Sim } {
+        let (fd, peer) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move peer)
+        let c = Conn.from_upgraded(move fd, .Client)?
+        defer c.abort()
+        let frames: Vec<u8> = Vec.filled((MAX_POLL_READS - 1) * READ_CHUNK, 0)
+        frames[0] = 1
+        frames.push_bytes([0x89, 0])
+        std.sys.Net.send(peer, frames)?
+        assert c.poll()? == .Some(.Ping([]))
+        std.sys.Net.set_nonblocking(peer, true)?
+        let pong = std.bytes.Bytes.new()
+        assert std.sys.Net.recv(peer, mut pong)? == 6
+        assert pong.view_of()[0] == 0x8a
     }
 }
 

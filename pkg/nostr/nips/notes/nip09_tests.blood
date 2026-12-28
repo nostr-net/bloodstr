@@ -9,7 +9,7 @@ test "a deletion request names events and addresses and says why" {
         addresses: [nostr.Address.parse(ADDRESS)?],
         reason: .Some("these posts were published by accident"),
     }
-    let draft = request.to_draft()
+    let draft = request.to_draft()?
     assert draft.kind == nostr.Kind.Deletion
     assert draft.content == "these posts were published by accident"
     assert draft.tags == nostr.Tags.from_rows([["e", ID.clone()], ["a", ADDRESS.clone()]])?
@@ -18,7 +18,7 @@ test "a deletion request names events and addresses and says why" {
 
 test "a deletion request without a reason has no content" {
     let request = DeletionRequest { ids: [nostr.EventId.from_hex(ID)?] }
-    let draft = request.to_draft()
+    let draft = request.to_draft()?
     assert draft.content.is_empty()
     assert draft.tags == nostr.Tags.from_rows([["e", ID.clone()]])?
     assert DeletionRequest.parse(nostr.internal.event_of(draft))? == request
@@ -26,7 +26,12 @@ test "a deletion request without a reason has no content" {
 
 test "the kinds of the deleted events are k tags" {
     let request = DeletionRequest { ids: [nostr.EventId.from_hex(ID)?], kinds: [.TextNote, .LongFormTextNote] }
-    assert request.to_draft().tags == nostr.Tags.from_rows([["e", ID.clone()], ["k", "1"], ["k", "30023"]])?
+    assert request.to_draft()?.tags == nostr.Tags.from_rows([["e", ID.clone()], ["k", "1"], ["k", "30023"]])?
+}
+
+test "a deletion request is not published without a target" {
+    assert (try DeletionRequest {}.to_draft()) is .Err(.MissingTag { .. })
+
 }
 
 test "every deletion request reads back" {
@@ -37,7 +42,15 @@ test "every deletion request reads back" {
             kinds: t.vec(2) { mut t => nostr.Kind.from_u16(t.pick(65536).to_u16()) },
             reason: nostr.internal.draw_optional_text(mut t),
         }
-        let back = try DeletionRequest.parse(nostr.internal.event_of(request.to_draft()))
+        let draft = try request.to_draft()
+        if request.ids.is_empty() && request.addresses.is_empty() { return draft.is_err() }
+        let .Ok(written) = move draft else { return false }
+        let back = try DeletionRequest.parse(nostr.internal.event_of(written))
         back is .Ok(read) && read == request
     }
+}
+
+test "a deletion request is not published with an address nobody can have" {
+    let address = nostr.Address { kind: .TextNote, pubkey: nostr.PublicKey.from_hex(nostr.internal.ALICE)? }
+    assert (try DeletionRequest { addresses: [address] }.to_draft()) is .Err(.InvalidAddress)
 }

@@ -5,13 +5,26 @@ namespace examples.serve_signer
 
 priv const RELAY: str = "wss://nos.lol"
 
+/// Reads one line. Polled, so that a question left open ends with the program: a blocking read would not.
+priv fn confirmed() -> bool needs { std.sys.Stdio, std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let ready: Vec<std.sys.PollEvent> = []
+    let line = std.bytes.Bytes.new()
+    while !std.tasks.scope_cancelled() {
+        if std.sys.Poll.wait(mut poller, mut ready, .Some(100_000_000))? == 0 { continue }
+        if std.sys.Stdio.read_in_max(mut line, 1)? == 0 { return false }
+        if line.view_of()[line.len() - 1] == '\n' { return (std.bytes.to_str(line.view_of()) ?? "").trim() == "y" }
+    }
+    false
+}
+
 /// Asks on the terminal; anything but `y` refuses.
-priv layer Confirm: nostr.client.Approval needs { std.sys.Stdio } {
+priv layer Confirm: nostr.client.Approval needs { std.sys.Stdio, std.sys.Poll } {
     fn approves(client: nostr.PublicKey, request: nostr.nip46.Request) -> bool {
         std.sys.Stdio.eprintln("$client asks for ${request.method()}. Approve? [y/N]")
-        let input = std.bytes.Bytes.new()
-        let read = std.sys.Stdio.read_in(mut input) ?? 0
-        read > 0 && input.view_of()[0] == 'y'
+        confirmed() catch { e => { std.sys.Stdio.eprintln("$e"); false } }
     }
 }
 
@@ -20,7 +33,7 @@ priv fn serve(interrupt: std.sys.SignalWatcher)
         nostr.Relays, nostr.Signer, nostr.client.Approval, std.Log, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Signals,
         std.sys.Stdio, std.tasks.Tasks,
     }
-    fails { nostr.Error, nostr.nip46.Error, nostr.Signer.Error } {
+    fails { nostr.Error, nostr.nip46.Error, nostr.Signer.Error, std.sys.IoError } {
     let relay = nostr.RelayUrl.parse(std.sys.Env.arg(0) ?? RELAY)?
     // The signer's own key towards its clients; a real signer keeps it, so that they stay paired.
     let keys = nostr.Keys.generate()?
@@ -28,13 +41,11 @@ priv fn serve(interrupt: std.sys.SignalWatcher)
     let secret = nostr.nip46.Secret.generate()?
     nostr.client.serve_signer(keys.duplicate(), relays: [relay], secret: .Some(move secret)) { uri =>
         let text = uri.to_uri()
-        std.sys.Stdio.write_out(text.expose_bytes()) catch { e => std.sys.Stdio.eprintln("$e") }
-        std.sys.Stdio.eprintln("")
+        let written = try std.sys.Stdio.write_out(text.expose_bytes())
         text.wipe()
-        let _ = std.sys.Signals.wait(interrupt, .None) catch { e => {
-            std.sys.Stdio.eprintln("$e")
-            .None
-        } }
+        written?
+        std.sys.Stdio.write_out("\n")?
+        while std.sys.Signals.wait(interrupt, .None)? is .None {}
     }?
 }
 

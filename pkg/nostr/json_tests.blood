@@ -1,5 +1,36 @@
 namespace nostr
 
+test "JSON escapes in hex fields are decoded before checking length" {
+    let text = "a".repeat(64)
+    let escaped = "\"\\u0061${text[1..]}\""
+    assert std.json.decode<EventId>(escaped)? == EventId.from_hex(text)?
+    assert std.json.decode<PublicKey>(escaped)? == PublicKey.from_hex(text)?
+    assert std.json.decode<Sha256Hash>(escaped)? == Sha256Hash.from_hex(text)?
+    assert (try std.json.decode<EventId>("\"\\u0062$text\"")) is .Err(_)
+}
+
+priv fn event_json(id: str, pubkey: str, sig: str) -> str {
+    "{\"id\":\"$id\",\"pubkey\":\"$pubkey\",\"created_at\":1,\"kind\":1,\"tags\":[],\"content\":\"\",\"sig\":\"$sig$sig\"}"
+}
+
+test "the ids, authors and signatures of events require lowercase hex" {
+    let lower = "a".repeat(64)
+    let upper = "A".repeat(64)
+    assert (try std.json.decode<Event>(event_json(lower, lower, lower))) is .Ok(_)
+    assert (try std.json.decode<Event>(event_json(upper, lower, lower))) is .Err(_)
+    assert (try std.json.decode<Event>(event_json(lower, upper, lower))) is .Err(_)
+    assert (try std.json.decode<Event>(event_json(lower, lower, upper))) is .Err(_)
+    // Elsewhere, such as in the authors of a filter, either case names the same key.
+    assert std.json.decode<PublicKey>("\"$upper\"")?.to_hex() == lower
+}
+
+test "nested JSON failures point into the whole message" {
+    assert (try std.json.decode<RelayMessage>(r#"["NOTICE",42]"#)) is .Err(e) && e.at == 10
+    assert (try std.json.decode<ClientMessage>(r#"["REQ","s",{"limit":1,"limit":2}]"#)) is .Err(e) && e.at == 30
+    assert (try std.json.decode<RelayMessage>(r#"["COUNT","s",{42:1}]"#)) is .Err(e) && e.at == 14
+    assert (try std.json.decode<Rumor>(r#"{"tags":[[false]]}"#)) is .Err(e) && e.at == 10
+}
+
 /// The hex of `bytes` as `std` writes it, quoted.
 priv fn reference_hex(bytes: [u8]) -> str { "\"${std.enc.hex_str(bytes)}\"" }
 

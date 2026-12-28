@@ -30,6 +30,23 @@ test "the a tag" {
     assert failure(["a"]) == .Some(.MissingField { tag: "a", index: 1 })
 }
 
+test "an a tag requires a wire address of a replaceable or addressable kind" {
+    let address = nostr.Address.parse(ADDRESS)?
+    for value in ["1:$AUTHOR:", "0:$AUTHOR:x", address.to_bech32()?, address.to_nostr_uri()?] {
+        assert failure(["a", value.clone()]).is_some()
+        let tags = nostr.Tags.from_rows([["a", value.clone()]])?
+        assert tags.addresses().is_empty()
+    }
+    assert parse(["a", "0:$AUTHOR:"])? is .Address { .. }
+}
+
+test "references in tags are read in either case" {
+    let upper = std.text.ascii_upper_str(AUTHOR)
+    let tags = nostr.Tags.from_rows([["p", upper.clone()], ["a", "30000:$upper:x"]])?
+    assert tags.public_keys() == [nostr.PublicKey.from_hex(AUTHOR)?]
+    assert tags.addresses()[0].pubkey.to_hex() == AUTHOR
+}
+
 test "the e tag" {
     let id = nostr.EventId.from_hex(ID)?
     let relay = nostr.RelayUrl.parse(RELAY)?

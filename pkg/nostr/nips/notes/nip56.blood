@@ -55,13 +55,19 @@ pub struct Report {
     pub pubkey: nostr.PublicKey
     pub reason: Reason
     pub event: Option<nostr.EventId> = .None
+    /// The hash of a reported blob in `event`.
+    pub blob: Option<nostr.Sha256Hash> = .None
     /// What the reporter has to add.
     pub content: str = ""
 }
 
-/// The reason goes on the tag of what is reported: the event if there is one, else the account.
-pub fn Report.to_draft(r: Report) -> nostr.Draft {
+/// A reported blob must also name the event containing it.
+pub fn Report.to_draft(r: Report) -> nostr.Draft fails { nostr.Error } {
     let draft = nostr.Draft { kind: .Reporting, content: r.content.clone() }
+    if r.blob is .Some(hash) {
+        if r.event.is_none() { fail nostr.Error.MissingTag { name: "e" } }
+        draft.tags.push_row(["x", hash.to_hex(), r.reason.as_str()])
+    }
     let pubkey = r.pubkey.to_hex()
     if r.event is .Some(id) {
         draft.tags.push_row(["e", id.to_hex(), r.reason.as_str()])
@@ -72,18 +78,33 @@ pub fn Report.to_draft(r: Report) -> nostr.Draft {
     draft
 }
 
-/// The first `p` tag and the first `e` tag count. A report without a reason on either is
-/// `.MissingField`.
+/// The first `p`, `e` and `x` tags count. The reason is taken from the most specific of them that
+/// gives a known one; some clients write it one field late on `e`, after an empty relay.
 pub fn Report.parse(event: nostr.Event) -> Report fails { nostr.Error } {
     if event.kind != .Reporting { fail nostr.Error.WrongKind { expected: .Reporting, found: event.kind } }
     let .Some(account) = event.tags.find("p") else { fail nostr.Error.MissingTag { name: "p" } }
     let pubkey = account.public_key(1)?
     let reported = event.tags.find("e")
     let id: Option<nostr.EventId> = match reported { .Some(tag) => .Some(tag.event_id(1)?), .None => .None }
-    let source = match reported {
-        .Some(tag) => if tag.len() > 2 { tag } else { account }
-        .None => account
+    let blob: Option<nostr.Sha256Hash> = .None
+    let reason: Option<Reason> = .None
+    if event.tags.find("x") is .Some(tag) {
+        reason = reason_of(tag.get(2) ?? "")
+        let hash = try nostr.Sha256Hash.from_hex(tag.value() ?? "")
+        if id.is_some() && hash is .Ok(found) { blob = .Some(found) }
     }
-    let .Some(reason) = reason_of(source.field(2)?) else { fail nostr.Error.InvalidTag { name: source.name().to_owned() } }
-    Report { pubkey, reason, event: id, content: event.content.clone() }
+    if reason.is_none() && reported is .Some(tag) {
+        reason = reason_of(tag.get(2) ?? "")
+        if reason.is_none() { reason = reason_of(tag.get(3) ?? "") }
+    }
+    if reason.is_none() { reason = reason_of(account.get(2) ?? "") }
+    let .Some(reason) = reason else {
+        let source = match reported {
+            .Some(tag) if tag.len() > 2 => tag
+            _ => account
+        }
+        let _ = source.field(2)?
+        fail nostr.Error.InvalidTag { name: source.name().to_owned() }
+    }
+    Report { pubkey, reason, event: id, blob, content: event.content.clone() }
 }

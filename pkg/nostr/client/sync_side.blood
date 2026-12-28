@@ -29,8 +29,6 @@ priv struct Side {
     idle: u64
     deadline: u64 = 0
     rounds: u64 = 0
-    /// The relay has answered with a `NEG-MSG`: it speaks NIP-77.
-    supported: bool = false
     reconciled: bool = false
     /// Nothing more happens with this relay: it is through, or failed.
     over: bool = false
@@ -87,7 +85,6 @@ priv fn take_neg_msg(mut s: Side, message: str, now: u64) -> Option<Round> fails
     let .Some(bytes) = move decoded else { fail broken("the NEG-MSG is not hex") }
     let difference = negentropy.Difference {}
     let next: Option<Vec<u8>> = s.session.reconcile(bytes.view_of(), mut difference) catch { e => fail broken("$e") }
-    s.supported = true
     side_progressed(mut s, now)
     let round = Round {}
     for found in difference.have {
@@ -191,8 +188,7 @@ priv fn side_due(s: Side) -> Option<u64> {
 }
 
 /// Whether a `NOTICE` is how a relay without NIP-77 answers `NEG-OPEN`.
-priv fn refused_by(s: Side, notice: str) -> bool {
-    if s.supported { return false }
+priv fn unsupported_notice(notice: str) -> bool {
     if notice == "ERROR: negentropy error: negentropy query missing elements" { return true }
     notice.contains("bad msg")
         && (notice.contains("unknown cmd") || notice.contains("negentropy") || notice.contains("NEG-"))

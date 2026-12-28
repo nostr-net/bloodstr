@@ -63,7 +63,7 @@ test "many publications and a sync run side by side" {
             provide { nostr.Store.Memory } {
                 run(relays: ["${relay.url()}"]) { client =>
                     provide { nostr.client.Live(client) } {
-                        for i in 0..50 { assert nostr.Relays.publish(note(keys, "note $i")?)?.is_accepted() }
+                        for i in 0..50 { nostr.Relays.publish(note(keys, "note $i")?)? }
                         let report = client.sync(kind_filter(.TextNote))?
                         assert report.received.len() == 50
                         assert report.failed.is_empty()
@@ -146,7 +146,7 @@ test "a slow signer holds up neither its relay nor the others" {
                         provide { nostr.client.Live(client) } {
                             let _ = client.wait_connected(std.time.seconds(20))?
                             let started = std.sys.Clock.now()
-                            assert nostr.Relays.publish(note(keys, "open")?, .Some([open.url()]))?.is_accepted()
+                            nostr.Relays.publish(note(keys, "open")?, .Some([open.url()]))?
                             // The guarded relay serves reads while the signer is busy. Both relays
                             // keep one store.
                             assert nostr.Relays.fetch([kind_filter(.TextNote)], .Some([guarded.url()]))?.len() == 1
@@ -196,7 +196,7 @@ test "a relay slow to answer the handshake can be removed while it connects" {
 
 priv fn greet_relay(keys: nostr.Keys) needs { nostr.Relays, std.sys.Clock, std.sys.Random }
     fails { nostr.Error, nostr.Relays.Error } {
-    assert nostr.Relays.publish(note(keys, "Hello")?)?.is_accepted()
+    let _ = nostr.Relays.publish(note(keys, "Hello")?)?
 }
 
 @tag("live")
@@ -312,6 +312,26 @@ test "relays removed and added from several tasks at once stay in step with thei
                 client.remove_relay(at)?
                 assert client.relays().len() == 0
             }?
+        }?
+    }
+}
+
+@tag("live")
+test "a client with a signer syncs with a relay that requires authentication to read" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(auth: .Read) { relay =>
+            let _ = relay.publish(note(keys, "members only")?)?
+            provide { nostr.Store.Memory } {
+                provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                    run(relays: ["${relay.url()}"]) { client =>
+                        let report = client.sync(kind_filter(.TextNote))?
+                        assert report.failed.is_empty()
+                        assert report.received.len() == 1
+                    }?
+                }
+            }
         }?
     }
 }

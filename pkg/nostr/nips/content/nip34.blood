@@ -121,12 +121,19 @@ priv fn commit_of(tags: nostr.Tags, name: str) -> Option<nostr.Sha1Hash> { commi
 /// The `a` tag's repository.
 priv fn repository_of(tags: nostr.Tags) -> nostr.Address fails { nostr.Error } {
     let .Some(tag) = tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
-    tag.address(1) catch { _ => fail nostr.Error.InvalidTag { name: "a" } }
+    let address = tag.address(1) catch { _ => fail nostr.Error.InvalidTag { name: "a" } }
+    check_repository(address)?
+    address
+}
+
+priv fn check_repository(address: nostr.Address) fails { nostr.Error } {
+    if address.kind != .GitRepoAnnouncement { fail nostr.Error.InvalidTag { name: "a" } }
 }
 
 /// The `a` tag of a repository and the `p` tag of its owner.
-priv fn push_repository(mut tags: nostr.Tags, repository: nostr.Address) {
-    tags.push(repository.clone())
+priv fn push_repository(mut tags: nostr.Tags, repository: nostr.Address) fails { nostr.Error } {
+    check_repository(repository)?
+    tags.push(repository)
     tags.push(repository.pubkey)
 }
 
@@ -206,9 +213,9 @@ pub struct Issue {
     pub labels: Vec<str> = []
 }
 
-pub fn Issue.to_draft(x: Issue) -> nostr.Draft {
+pub fn Issue.to_draft(x: Issue) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
-    push_repository(mut tags, x.repository)
+    push_repository(mut tags, x.repository)?
     push_text(mut tags, "subject", x.subject)
     push_labels(mut tags, x.labels)
     nostr.Draft { kind: .GitIssue, content: x.content.clone(), tags }
@@ -261,9 +268,9 @@ pub fn cover_letter(last_commit: nostr.Sha1Hash, patches: u64, title: str, descr
     "From $last_commit Mon Sep 17 00:00:00 2001\nSubject: [PATCH 0/$patches] $title\n\n$description"
 }
 
-pub fn Patch.to_draft(p: Patch) -> nostr.Draft {
+pub fn Patch.to_draft(p: Patch) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
-    push_repository(mut tags, p.repository)
+    push_repository(mut tags, p.repository)?
     push_commit(mut tags, "r", p.euc)
     if p.commit is .Some(commit) {
         let id = commit.id.to_hex()
@@ -345,9 +352,10 @@ pub struct PullRequest {
     pub merge_base: Option<nostr.Sha1Hash> = .None
 }
 
-pub fn PullRequest.to_draft(x: PullRequest) -> nostr.Draft {
+pub fn PullRequest.to_draft(x: PullRequest) -> nostr.Draft fails { nostr.Error } {
+    if x.clone_urls.is_empty() { fail nostr.Error.MissingTag { name: "clone" } }
     let tags = nostr.Tags.new()
-    push_repository(mut tags, x.repository)
+    push_repository(mut tags, x.repository)?
     push_commit(mut tags, "r", x.euc)
     push_text(mut tags, "subject", x.subject)
     push_labels(mut tags, x.labels)
@@ -395,9 +403,10 @@ pub struct PullRequest.Update {
     pub merge_base: Option<nostr.Sha1Hash> = .None
 }
 
-pub fn PullRequest.Update.to_draft(u: PullRequest.Update) -> nostr.Draft {
+pub fn PullRequest.Update.to_draft(u: PullRequest.Update) -> nostr.Draft fails { nostr.Error } {
+    if u.clone_urls.is_empty() { fail nostr.Error.MissingTag { name: "clone" } }
     let tags = nostr.Tags.new()
-    push_repository(mut tags, u.repository)
+    push_repository(mut tags, u.repository)?
     push_commit(mut tags, "r", u.euc)
     tags.push_row(["E", u.pull_request.to_hex()])
     tags.push_row(["P", u.author.to_hex()])
@@ -446,12 +455,15 @@ pub struct Status {
 @derive(Copy, Eq, Show)
 pub enum Status.State { Open, Applied, Closed, Draft }
 
-pub fn Status.to_draft(s: Status) -> nostr.Draft {
+pub fn Status.to_draft(s: Status) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
     tags.push_row(["e", s.root.to_hex(), "", "root"])
     if s.revision is .Some(id) { tags.push_row(["e", id.to_hex(), "", "reply"]) }
     for key in s.people { tags.push(key) }
-    if s.repository is .Some(repository) { tags.push(repository.clone()) }
+    if s.repository is .Some(repository) {
+        check_repository(repository)?
+        tags.push(repository)
+    }
     push_commit(mut tags, "r", s.euc)
     push_commit(mut tags, "merge-commit", s.merge_commit)
     push_commit(mut tags, "r", s.merge_commit)
@@ -500,15 +512,16 @@ pub fn Status.parse(event: nostr.Event) -> Status fails { nostr.Error } {
         people: event.tags.public_keys(),
         merge_commit: commit_of(event.tags, "merge-commit"),
     }
-    if event.tags.find("a") is .Some(tag) {
-        if (try tag.address(1)) is .Ok(repository) { status.repository = .Some(repository.clone()) }
-    }
-    // The `r` tags of merged and applied commits come after the repository's.
+    let repository: Option<nostr.Address> = (try repository_of(event.tags)).ok()
+    status.repository = move repository
+    let applied: std.BTreeSet<nostr.Sha1Hash> = std.BTreeSet.new()
+    for commit in applied_as { let _ = applied.insert(commit) }
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
         if tag.name() != "r" { continue }
         if commit_at(tag, 1) is .Some(commit) {
-            if status.merge_commit != .Some(commit) && !applied_as.contains(commit) { status.euc = .Some(commit) }
+            if status.merge_commit == .Some(commit) || applied.contains(commit) { continue }
+            status.euc = .Some(commit)
             break
         }
     }

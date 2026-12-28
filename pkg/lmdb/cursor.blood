@@ -10,7 +10,9 @@ priv enum At {
     Pair
     /// The pair the cursor was on is gone and the position names the one after it.
     Successor
-    /// A search went past the last pair.
+    /// The deleted pair has no successor yet.
+    AfterDelete
+    /// A search missed; there is no saved pair to restore.
     End
 }
 
@@ -30,6 +32,7 @@ pub struct Bounds {
 /// A position in a database, used with the transaction that made it.
 pub linear struct Cursor {
     priv db: OrderedDb
+    priv instance: u64
     priv bounds: Bounds
     priv path: Path
     /// Position in the value tree of a key with many values.
@@ -47,6 +50,7 @@ pub linear struct Cursor {
 pub fn ReadTxn.cursor<D: DbHandle>(txn: ReadTxn, db: D, move bounds: Bounds = .{}) -> Cursor {
     Cursor {
         db: D.ordered(db),
+        instance: txn.st.instance,
         bounds,
         path: empty_path(),
         dup: empty_path(),
@@ -59,7 +63,11 @@ pub fn ReadTxn.cursor<D: DbHandle>(txn: ReadTxn, db: D, move bounds: Bounds = .{
 }
 
 pub fn Cursor.close(move c: Cursor) {
-    let Cursor { db: _, bounds: _, path: _, dup: _, sub: _, at: _, seq: _, key: _, value: _ } = c
+    let Cursor { db: _, instance: _, bounds: _, path: _, dup: _, sub: _, at: _, seq: _, key: _, value: _ } = c
+}
+
+priv fn check_cursor(t: ReadTxn, c: Cursor) fails { Error } {
+    if t.st.instance != c.instance { fail .Unpositioned }
 }
 
 priv fn before_from(c: Cursor, key: [u8]) -> bool {
@@ -191,19 +199,21 @@ priv fn dup_sorted(t: ReadTxn, c: Cursor) -> bool fails { Error } {
 
 /// Puts a writer's cursor back where it was after changes made since it last moved.
 priv fn resync(t: ReadTxn, mut c: Cursor) fails { Error } {
-    if c.seq == t.st.seq || c.at is .Unset { return }
-    c.seq = t.st.seq
+    check_cursor(t, c)?
+    if c.seq == t.st.seq || c.at is .Unset | .End { return }
     let tree: Tree = tree_of(t, c.db)?
+    c.seq = t.st.seq
     let found: bool = descend(t, tree, c.db.cmp, c.key.view_of(), mut c.path)?
     if !found {
         c.at = if settle(t, mut c.path)? {
             enter(t, mut c, false)?
             .Successor
         } else {
-            .End
+            .AfterDelete
         }
         return
     }
+    if c.at is .AfterDelete { c.at = .Successor }
     enter(t, mut c, false)?
     if !dup_sorted(t, c)? { return }
     let value = c.value.clone()
@@ -213,25 +223,32 @@ priv fn resync(t: ReadTxn, mut c: Cursor) fails { Error } {
         enter(t, mut c, false)?
         c.at = .Successor
     } else {
-        c.at = .End
+        c.at = .AfterDelete
     }
+}
+
+/// The tree to position `c` in afresh. The cursor is unpositioned until that succeeds, so that a
+/// stale handle leaves no old position behind.
+priv fn reposition(t: ReadTxn, mut c: Cursor) -> Tree fails { Error } {
+    check_cursor(t, c)?
+    c.at = .Unset
+    let tree: Tree = tree_of(t, c.db)?
+    c.seq = t.st.seq
+    tree
 }
 
 /// The first or last pair of the tree, bounds aside.
 priv fn to_edge(t: ReadTxn, mut c: Cursor, last: bool) -> bool fails { Error } {
-    c.seq = t.st.seq
-    if !seek_edge(t, tree_of(t, c.db)?, last, mut c.path)? {
-        c.at = .Unset
-        return false
-    }
+    let tree: Tree = reposition(t, mut c)?
+    if !seek_edge(t, tree, last, mut c.path)? { return false }
     enter(t, mut c, last)?
     true
 }
 
 /// Positions on the first pair with a key not below `key`.
 priv fn to_key(t: ReadTxn, mut c: Cursor, key: [u8]) -> bool fails { Error } {
-    c.seq = t.st.seq
-    let found: bool = descend(t, tree_of(t, c.db)?, c.db.cmp, key, mut c.path)?
+    let tree: Tree = reposition(t, mut c)?
+    let found: bool = descend(t, tree, c.db.cmp, key, mut c.path)?
     if !found && !settle(t, mut c.path)? {
         c.at = .End
         return false
@@ -279,12 +296,11 @@ pub fn Cursor.last(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fa
 /// `.None` at the end of the bounds, leaving the cursor where it was.
 priv fn step_key(t: ReadTxn, mut c: Cursor, forward: bool) -> Option<Entry> from { t } fails { Error } {
     if !step(t, mut c.path, forward)? { return .None }
-    enter(t, mut c, !forward)?
     if outside(c, here_key(t, c)?) {
         let _ = step(t, mut c.path, !forward)?
-        enter(t, mut c, forward)?
         return .None
     }
+    enter(t, mut c, !forward)?
     land(t, mut c)?
 }
 
@@ -293,7 +309,7 @@ priv fn step_key(t: ReadTxn, mut c: Cursor, forward: bool) -> Option<Entry> from
 pub fn Cursor.next(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
     if c.at is .Unset { return c.first(txn)? }
-    if c.at is .End { return .None }
+    if c.at is .End | .AfterDelete { return .None }
     if c.at is .Successor { return land_inside(txn, mut c, .Successor)? }
     if dup_step(txn, mut c, true)? { return land(txn, mut c)? }
     step_key(txn, mut c, true)?
@@ -302,7 +318,7 @@ pub fn Cursor.next(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fa
 /// The pair before the current one, or the last when the cursor is not positioned.
 pub fn Cursor.prev(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return c.last(txn)? }
+    if c.at is .Unset | .End | .AfterDelete { return c.last(txn)? }
     if dup_step(txn, mut c, false)? { return land_inside(txn, mut c, .Successor)? }
     step_key(txn, mut c, false)?
 }
@@ -310,7 +326,7 @@ pub fn Cursor.prev(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fa
 /// The next value of the current key.
 pub fn Cursor.next_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Unset | .End | .AfterDelete { return .None }
     if c.at is .Successor {
         // The successor of a deleted value counts only while it has the same key.
         if compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal { return land(txn, mut c)? }
@@ -323,7 +339,7 @@ pub fn Cursor.next_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { tx
 /// The previous value of the current key.
 pub fn Cursor.prev_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Unset | .End | .AfterDelete { return .None }
     if c.at is .Successor && !(compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal) { return .None }
     if !dup_step(txn, mut c, false)? { return .None }
     land(txn, mut c)?
@@ -333,7 +349,7 @@ pub fn Cursor.prev_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { tx
 pub fn Cursor.next_key(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
     if c.at is .Unset { return c.first(txn)? }
-    if c.at is .End { return .None }
+    if c.at is .End | .AfterDelete { return .None }
     if c.at is .Successor && !(compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal) {
         return land_inside(txn, mut c, .Successor)?
     }
@@ -343,7 +359,7 @@ pub fn Cursor.next_key(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn 
 /// The last value of the previous key.
 pub fn Cursor.prev_key(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return c.last(txn)? }
+    if c.at is .Unset | .End | .AfterDelete { return c.last(txn)? }
     step_key(txn, mut c, false)?
 }
 
@@ -356,8 +372,8 @@ pub fn Cursor.seek(mut c: Cursor, txn: ReadTxn, key: [u8]) -> Option<Entry> from
 
 /// Positions on exactly `key`, at its first value.
 pub fn Cursor.find(mut c: Cursor, txn: ReadTxn, key: [u8]) -> Option<Entry> from { txn } fails { Error } {
-    c.seq = txn.st.seq
-    if outside(c, key) || !descend(txn, tree_of(txn, c.db)?, c.db.cmp, key, mut c.path)? {
+    let tree: Tree = reposition(txn, mut c)?
+    if outside(c, key) || !descend(txn, tree, c.db.cmp, key, mut c.path)? {
         c.at = .End
         return .None
     }
@@ -387,7 +403,7 @@ pub fn Cursor.seek_value(mut c: Cursor, txn: ReadTxn, key: [u8], value: [u8]) ->
 /// The pair the cursor is on; after a delete, the one that followed it.
 pub fn Cursor.current(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Unset | .End | .AfterDelete { return .None }
     let key: [u8] = here_key(txn, c)?
     if outside(c, key) { return .None }
     .Some(Entry { key, value: here_value(txn, c)? })
@@ -396,7 +412,7 @@ pub fn Cursor.current(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn }
 /// The first value of the current key.
 pub fn Cursor.first_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Unset | .End | .AfterDelete { return .None }
     enter(txn, mut c, false)?
     let missed: At = c.at
     land_inside(txn, mut c, missed)?
@@ -405,7 +421,7 @@ pub fn Cursor.first_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { t
 /// The last value of the current key.
 pub fn Cursor.last_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Unset | .End | .AfterDelete { return .None }
     enter(txn, mut c, true)?
     let missed: At = c.at
     land_inside(txn, mut c, missed)?
@@ -414,7 +430,8 @@ pub fn Cursor.last_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { tx
 /// How many values the current key has.
 pub fn Cursor.value_count(mut c: Cursor, txn: ReadTxn) -> u64 fails { Error } {
     resync(txn, mut c)?
-    if c.at is .Unset || c.at is .End { fail .Unpositioned }
+    if c.at is .Successor && outside(c, here_key(txn, c)?) { fail .Unpositioned }
+    if c.at is .Unset | .End | .AfterDelete { fail .Unpositioned }
     let (pg, i) = here(c)
     let flags: u16 = here_flags(txn, c)?
     if (flags & F_DUPDATA) == 0 { return 1 }

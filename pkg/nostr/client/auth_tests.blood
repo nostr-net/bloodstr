@@ -24,6 +24,67 @@ priv fn logged(lines: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, message: s
     lines.with_mutex { mut all => all.contains(message.clone()) }
 }
 
+test "a replacement challenge supersedes the outstanding AUTH reply" {
+    provide { Machine, std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"first\"]")?
+        assert take_challenge(mut r) == .Some("first")
+        let answer = nostr.nip42.auth(r.url, "first").sign(keys)?
+        let old = answer.id
+        apply(mut r, .Signed { epoch: r.epoch, event: .Some(answer) }, SECOND)
+        let _ = sent(mut r)
+        open_count(mut r)
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"auth-required: log in\"]")?
+        hear(mut r, "[\"AUTH\",\"second\"]")?
+        hear(mut r, ok_frame(old, false, "invalid: stale"))?
+        assert told(mut r).is_empty()
+        assert take_challenge(mut r) == .Some("second")
+    }
+}
+
+test "a refusal after a new challenge waits for its answer" {
+    provide { Machine, std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"first\"]")?
+        let _ = take_challenge(mut r)
+        let answer = nostr.nip42.auth(r.url, "first").sign(keys)?
+        let id = answer.id
+        apply(mut r, .Signed { epoch: r.epoch, event: .Some(answer) }, SECOND)
+        hear(mut r, ok_frame(id, true, ""))?
+        hear(mut r, "[\"AUTH\",\"second\"]")?
+        assert !r.authenticated
+        open_count(mut r)
+        let _ = sent(mut r)
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"auth-required: again\"]")?
+        // Not asked again before the new challenge is answered.
+        assert sent(mut r).is_empty()
+        assert told(mut r).is_empty()
+    }
+}
+
+test "a challenge repeated with another refusal is answered once" {
+    provide { Machine, std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"same\"]")?
+        assert take_challenge(mut r) == .Some("same")
+        let answer = nostr.nip42.auth(r.url, "same").sign(keys)?
+        let id = answer.id
+        apply(mut r, .Signed { epoch: r.epoch, event: .Some(answer) }, SECOND)
+        hear(mut r, "[\"AUTH\",\"same\"]")?
+        assert take_challenge(mut r) is .None
+        hear(mut r, ok_frame(id, true, ""))?
+        hear(mut r, "[\"AUTH\",\"same\"]")?
+        assert take_challenge(mut r) is .None
+        assert r.authenticated
+    }
+}
+
 test "with a signer, a subscription refused until authentication is sent again" {
     provide { Virtual } {
         set_date()
@@ -90,7 +151,7 @@ test "with a signer, an event refused until authentication is published" {
             defer keys.wipe()
             provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
                 run(relays: [A]) { client =>
-                    provide { Live(client) } { assert nostr.Relays.publish(note(keys, "signed in")?)?.is_accepted() }
+                    provide { Live(client) } { nostr.Relays.publish(note(keys, "signed in")?)? }
                 }?
             }
             assert count_frames(net, A, "[\"AUTH\"")? == 1
@@ -115,14 +176,45 @@ test "without a signer, what needs authentication is refused with the relay's wo
             run(relays: [A]) { client =>
                 provide { Live(client) } {
                     let published = try nostr.Relays.publish(event)
-                    assert published is .Ok(receipt) && !receipt.is_accepted()
-                        && "${receipt.refused[0].refusal}".contains("auth-required: log in")
+                    assert published is .Err(.Failed { failures })
+                        && "${failures[0].refusal}".contains("auth-required: log in")
                     let fetched = try nostr.Relays.fetch([kind_filter(.TextNote)])
                     assert fetched is .Err(.Failed { .. })
                 }
             }?
             assert count_frames(net, A, "[\"AUTH\"")? == 0
         }
+    }
+}
+
+test "a forged AUTH event is never sent to the relay" {
+    provide { Machine, std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"current\"]")?
+        assert take_challenge(mut r) == .Some("current")
+        let answer = nostr.nip42.auth(r.url, "current").sign(keys)?
+        answer.content = "changed"
+        apply(mut r, .Signed { epoch: r.epoch, event: .Some(answer) }, SECOND)
+        assert sent(mut r).is_empty()
+        assert r.anonymous
+    }
+}
+
+test "an authentication retry goes behind earlier writes of the same event" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        let id = nostr.EventId { bytes: [7; 32] }
+        publication(mut r, 1, id)
+        publication(mut r, 2, id)
+        let _ = sent(mut r)
+        refuse_auth_required(mut r, id)?
+        resend_waiting(mut r, 3 * SECOND)
+        let _ = sent(mut r)
+        hear(mut r, ok_frame(id, false, "blocked: second"))?
+        hear(mut r, ok_frame(id, true, ""))?
+        assert [answer.0.id for answer in r.replies] == [2, 1]
     }
 }
 
@@ -145,7 +237,7 @@ test "a refused authentication fails what waited for it" {
                 run(relays: [A]) { client =>
                     provide { Live(client) } {
                         let started = now()
-                        assert !nostr.Relays.publish(event)?.is_accepted()
+                        assert (try nostr.Relays.publish(event)) is .Err(.Failed { .. })
                         assert now() - started < 5_000_000_000
                     }
                 }?

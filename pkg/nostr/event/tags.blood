@@ -101,7 +101,8 @@ pub fn Tags.pop(mut t: Tags) {
 /// Removes every tag and keeps the capacity.
 pub fn Tags.clear(mut t: Tags) {
     t.rows.clear()
-    truncate_fields(mut t.fields, 0)
+    t.fields.ends.clear()
+    t.fields.text.clear()
 }
 
 @inline
@@ -144,7 +145,7 @@ pub fn Tags.public_keys(t: Tags) -> Vec<PublicKey> {
     for i in 0..t.len() {
         let tag = t.at(i)
         if tag.name() != "p" { continue }
-        if (try PublicKey.from_hex(tag.value() ?? "")) is .Ok(key) { out.push(key) }
+        if (try tag.public_key(1)) is .Ok(key) { out.push(key) }
     }
     out
 }
@@ -155,7 +156,7 @@ pub fn Tags.event_ids(t: Tags) -> Vec<EventId> {
     for i in 0..t.len() {
         let tag = t.at(i)
         if tag.name() != "e" { continue }
-        if (try EventId.from_hex(tag.value() ?? "")) is .Ok(id) { out.push(id) }
+        if (try tag.event_id(1)) is .Ok(id) { out.push(id) }
     }
     out
 }
@@ -166,8 +167,7 @@ pub fn Tags.addresses(t: Tags) -> Vec<Address> {
     for i in 0..t.len() {
         let tag = t.at(i)
         if tag.name() != "a" { continue }
-        let value = (tag.value() ?? "").to_owned()
-        let parsed = try Address.parse(value)
+        let parsed = try tag.address(1)
         if move parsed is .Ok(address) { out.push(address) }
     }
     out
@@ -211,7 +211,7 @@ impl std.Json for Tags {
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Tags fails { std.json.Bad } {
         let body = bytes[at..]
         let p = json_pull(body)
-        let tags = read_tags(mut p, body)?
+        let tags = read_tags(mut p, body) catch { e => fail json_error_at(at, move e) }
         at += p.offset()
         tags
     }

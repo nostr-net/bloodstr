@@ -45,6 +45,7 @@ pub fn Pipe.connected(pipe: Pipe) {
 pub fn Pipe.deliver(pipe: Pipe, move message: Message) {
     let slot: Option<Message> = .Some(message)
     std.sync.Shared.with_mutex(pipe.state) { mut p =>
+        if p.released || p.ended.is_some() { return }
         if std.mem.replace(mut slot, .None) is .Some(m) { p.incoming.push_back(m) }
     }
 }
@@ -70,31 +71,33 @@ pub fn Pipe.is_released(pipe: Pipe) -> bool {
 
 /// Drops the host's end.
 pub fn Pipe.release(move pipe: Pipe) {
+    pipe.end(.Closed)
     let Pipe { state } = move pipe
     state.release_mutex()
 }
 
-priv fn pipe_send(state: view std.sync.Shared<std.sync.Mutex<PipeState>>, message: Message) {
-    std.sync.Shared.with_mutex(state) { mut p => p.outgoing.push_back(message.clone()) }
+priv fn pipe_send(state: view std.sync.Shared<std.sync.Mutex<PipeState>>, message: Message) fails { Error } {
+    let queued = std.sync.Shared.with_mutex(state) { mut p =>
+        if p.ended.is_some() { return false }
+        p.outgoing.push_back(message.clone())
+        true
+    }
+    if !queued { fail .Closed }
 }
 
 priv fn pipe_receive(state: view std.sync.Shared<std.sync.Mutex<PipeState>>, max: u64) -> Option<Message> fails { Error } {
-    let got: Option<Message> = std.sync.Shared.with_mutex(state) { mut p => p.incoming.pop_front() }
-    match move got {
-        .Some(message) => {
-            let size: u64 = match message {
-                .Text(text) => text.len()
-                .Binary(data) | .Ping(data) | .Pong(data) => data.len()
-                .Close(_) => 0
-            }
-            if size > max { fail .TooLarge { len: size, max } }
-            .Some(message)
-        }
-        .None => {
-            if (std.sync.Shared.with_mutex(state) { mut p => p.ended.clone() }) is .Some(why) { fail why }
-            .None
-        }
+    let got: Result<Option<Message>, Error> = std.sync.Shared.with_mutex(state) { mut p =>
+        if p.incoming.is_empty() && p.ended is .Some(why) { return .Err(why.clone()) }
+        .Ok(p.incoming.pop_front())
     }
+    let .Some(message) = got? else { return .None }
+    let size: u64 = match message {
+        .Text(text) => text.len()
+        .Binary(data) | .Ping(data) | .Pong(data) => data.len()
+        .Close(_) => 0
+    }
+    if size > max { fail .TooLarge { len: size, max } }
+    .Some(message)
 }
 
 priv fn pipe_release(move state: std.sync.Shared<std.sync.Mutex<PipeState>>) {

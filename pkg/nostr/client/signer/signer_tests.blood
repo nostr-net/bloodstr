@@ -151,6 +151,33 @@ test "the signer answers every method, and only clients that showed the secret" 
     }
 }
 
+test "a bunker secret admits one client, which may connect again until it logs out" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let url = relay()?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), Approval.All } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url], secret: .Some(nostr.nip46.Secret.new("s3"))) { _ =>
+                assert connect_reply(at, app, at, "wrong")? == "wrong secret"
+                assert connect_reply(at, app, at, "s3")? == "ack"
+                assert connect_reply(at, other, at, "s3")? == "already paired"
+                // The answer was lost, or the application started anew.
+                assert connect_reply(at, app, at, "s3")? == "ack"
+                assert connect_reply(at, app, at, "wrong")? == "wrong secret"
+                assert asked(at, app, .GetPublicKey)?.starts_with("ok:")
+                assert asked(at, app, .Logout)? == "ok:ack"
+                assert connect_reply(at, app, at, "s3")? == "already paired"
+                assert connect_reply(at, other, at, "s3")? == "already paired"
+                assert asked(at, app, .GetPublicKey)? == "err:the signer refused: not connected"
+            }?
+        }
+    }
+}
+
 priv layer Approval.Nothing: Approval {
     fn approves(_client: nostr.PublicKey, _request: nostr.nip46.Request) -> bool { false }
 }
@@ -182,7 +209,7 @@ test "events that are no requests are skipped" {
                 let tags = nostr.Tags.new()
                 tags.push(at)
                 let garbage = nostr.Draft { kind: .NostrConnect, content: "x", tags }.sign(app)?
-                assert nostr.Relays.publish(garbage)?.is_accepted()
+                nostr.Relays.publish(garbage)?
                 assert asked(at, app, .Ping)? == "ok:pong"
             }?
         }
@@ -235,6 +262,28 @@ priv fn impostor(uri: nostr.nip46.ConnectUri)
     let guess = wrong.echo("y")
     wrong.wipe()
     let _ = nostr.Relays.publish(guess.to_event(keys, uri.client)?)?
+}
+
+/// Why a test could not show an invitation.
+@derive(Copy)
+priv struct Unshown {}
+
+test "an invitation that cannot be shown fails at once with the reason" {
+    provide { SignerWorld } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let url = relay()?
+        // Without the failure, the invitation would time out instead.
+        let outcome: str = try {
+            let pairing = invite_signer(client, relays: [url.clone()], timeout: std.time.millis(20)) { _ => fail Unshown {} }?
+            drop_pairing(std.sync.Mutex.new(move pairing))
+            "paired"
+        } catch {
+            Unshown {} => "not shown"
+            other => "$other"
+        }
+        assert outcome == "not shown"
+    }
 }
 
 test "an invitation nobody accepts times out" {
@@ -476,7 +525,7 @@ test "a served signer answers a request once, and none made before it began" {
                 let once = request.to_call("once").to_event(app, at)?
                 let last = request.to_call("last").to_event(app, at)?
                 for event in [old.clone(), once.clone(), once.clone(), last.clone()] {
-                    assert nostr.Relays.publish(event)?.is_accepted()
+                    nostr.Relays.publish(event)?
                 }
                 for expected in ["once", "last"] {
                     let deadline = std.sys.Clock.now() + 5_000_000_000
@@ -509,7 +558,7 @@ test "a server stops while an approval is still waiting" {
             let at = keys.public_key()
             serve_signer(move keys, relays: [url.clone()]) { _ =>
                 let request: nostr.nip46.Request = .Ping
-                assert nostr.Relays.publish(request.to_call("1").to_event(app, at)?)?.is_accepted()
+                nostr.Relays.publish(request.to_call("1").to_event(app, at)?)?
                 assert asked.recv_timeout(10_000_000_000) is .Ok(_)
             }?
         }

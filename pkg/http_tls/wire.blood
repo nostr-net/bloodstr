@@ -40,8 +40,13 @@ priv fn wire_close(move w: Wire) needs { std.sys.Net } {
 /// Blocks until `fd` is ready or `deadline` passes.
 priv fn wait_ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: Option<u64>, phase: http.TimeoutPhase)
     needs { std.sys.Poll } fails { Fault } {
+    wait_for(fd, std.sys.Interest.of(flag), deadline, phase)?
+}
+
+priv fn wait_for(fd: std.os.BorrowedFd, interest: std.sys.Interest, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Poll } fails { Fault } {
     let slot: std.sync.IoSlot = std.sync.IoSlot.new()
-    let waited: Result<(), Fault> = try wait_in(mut slot, fd, flag, deadline, phase)
+    let waited: Result<(), Fault> = try wait_in(mut slot, fd, interest, deadline, phase)
     // Closing drops the registration, and there is no one to tell if it fails.
     match try slot.close() {
         .Ok(_) | .Err(_) => (),
@@ -49,10 +54,10 @@ priv fn wait_ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: 
     waited?
 }
 
-priv fn wait_in(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: Option<u64>, phase: http.TimeoutPhase)
+priv fn wait_in(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd, interest: std.sys.Interest, deadline: Option<u64>, phase: http.TimeoutPhase)
     needs { std.sys.Poll } fails { Fault } {
     try {
-        let source: std.sync.WaitSource = slot.io(fd, std.sys.Interest.of(flag))?
+        let source: std.sync.WaitSource = slot.io(fd, interest)?
         if std.sync.wait_any(mut slot, [source], deadline)? is .None { fail Fault.Timeout { phase } }
     } catch {
         std.tasks.Cancelled {} => fail Fault.Cancelled,
@@ -76,6 +81,18 @@ priv fn expired(deadline: Option<u64>) -> bool {
     if deadline is .Some(at) { std.sync.wait_clock_ns() >= at } else { false }
 }
 
+/// Identify the ceiling that ended the operation, even when the transport
+/// only knows which operation was in progress.
+priv fn timed_fault(move fault: Fault, deadline: Option<u64>, total: Option<u64>) -> Fault {
+    if fault is .Timeout { .. } && total.is_some() && deadline == total { return .Timeout(.Total) }
+    fault
+}
+
+priv fn check_deadline(deadline: Option<u64>, phase: http.TimeoutPhase) fails { Fault } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if expired(deadline) { fail .Timeout(phase) }
+}
+
 /// The time left until `deadline`.
 priv fn remaining(deadline: Option<u64>) -> Option<std.time.Duration> {
     let .Some(at) = deadline else { return .None }
@@ -87,6 +104,7 @@ priv fn plain_send(fd: std.os.Fd, data: std.bytes.Bytes, deadline: Option<u64>, 
     needs { std.sys.Net, std.sys.Poll } fails { Fault } {
     loop (at: u64 = 0) {
         if at == data.len() { break }
+        check_deadline(deadline, phase)?
         let n: u64 = try {
             std.sys.Net.send_from(fd, data, at)?
         } catch {
@@ -104,6 +122,7 @@ priv fn plain_send(fd: std.os.Fd, data: std.bytes.Bytes, deadline: Option<u64>, 
 priv fn flush13(mut s: tls.io.Stream, deadline: Option<u64>, phase: http.TimeoutPhase)
     needs { std.sys.Net, std.sys.Poll } fails { Fault } {
     loop {
+        check_deadline(deadline, phase)?
         match s.flush() {
             tls.io.Flush.Done => break
             tls.io.Flush.Pending => wait_ready(s.borrow_fd(), .Writable, deadline, phase)?
@@ -160,11 +179,15 @@ priv fn wire_send(move w: Wire, data: std.bytes.Bytes, deadline: Option<u64>) ->
         }
         Wire.Tls12 { stream } => {
             try {
-                stream.write_all(data.view_of(), remaining(deadline))?
+                check_deadline(deadline, .Header)?
+                try { stream.write_all(data.view_of(), remaining(deadline))? } catch {
+                    tls12.Error.Timeout => fail Fault.Timeout(.Header)
+                    e => fail fault12(e)
+                }
             } catch {
                 e => {
                     stream.close()
-                    fail if e == tls12.Error.Timeout { Fault.Timeout { phase: .Header } } else { fault12(e) }
+                    fail e
                 }
             }
             Wire.Tls12 { stream }
@@ -189,9 +212,23 @@ priv fn plain_recv(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: Option<u6
     }
 }
 
+/// A TLS read may have queued a protocol reply. Keep reading under
+/// backpressure, and also wake when the reply can be flushed.
+priv fn wait_tls_read(fd: std.os.BorrowedFd, writing: bool, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Poll } fails { Fault } {
+    let read = std.sys.Interest.of(.Readable)
+    wait_for(fd, if writing { read.with(.Writable) } else { read }, deadline, phase)?
+}
+
 /// Appends more of the response to `into`; false at a clean end. The wire is closed on failure.
 priv fn wire_recv(move w: Wire, mut into: std.bytes.Bytes, deadline: Option<u64>, phase: http.TimeoutPhase) -> (Wire, bool)
     needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    try { check_deadline(deadline, phase)? } catch {
+        e => {
+            wire_close(move w)
+            fail e
+        }
+    }
     match move w {
         Wire.Plain { fd } => {
             let more: bool = try {
@@ -216,7 +253,7 @@ priv fn wire_recv(move w: Wire, mut into: std.bytes.Bytes, deadline: Option<u64>
                     }
                     tls.io.Flow.Blocked => {
                         try {
-                            wait_ready(next.borrow_fd(), if next.wants_write() { .Writable } else { .Readable }, deadline, phase)?
+                            wait_tls_read(next.borrow_fd(), next.wants_write(), deadline, phase)?
                         } catch {
                             e => {
                                 next.close()
@@ -250,7 +287,7 @@ priv fn recv12(mut s: tls12.Stream, mut into: std.bytes.Bytes, deadline: Option<
         match flow {
             tls12.Flow.Moved { .. } => break true
             tls12.Flow.Ended => break false
-            tls12.Flow.Blocked => wait_ready(s.borrow_fd(), .Readable, deadline, phase)?
+            tls12.Flow.Blocked => wait_tls_read(s.borrow_fd(), s.wants_write(), deadline, phase)?
         }
     }
 }

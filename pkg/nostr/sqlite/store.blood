@@ -6,7 +6,7 @@ pub struct Options {
     pub relay_url: Option<nostr.RelayUrl> = .None
     /// Whether deletion requests delete (NIP-09).
     pub apply_deletions: bool = true
-    /// Whether requests to vanish delete and ban their author (NIP-62).
+    /// Whether requests to vanish remove events through the request time (NIP-62).
     pub apply_vanish_requests: bool = true
 }
 
@@ -109,7 +109,7 @@ priv fn open_events(path: Option<str>) -> Connection
     needs { std.sys.Fs, std.sys.Random } fails { nostr.Store.Error }
 {
     // Foreign keys stay off: the engine cascades by scanning, so both tables are deleted by hand.
-    open_database(path, [EVENTS_SCHEMA, VANISHED_SCHEMA], false) catch { f => fail store_error(f) }
+    open_database(path, [EVENTS_SCHEMA, VANISHED_SCHEMA], false, EVENT_RECORDS) catch { f => fail store_error(f) }
 }
 
 priv fn in_store<T>(move result: Result<T, Failure>) -> T fails { nostr.Store.Error } {
@@ -132,16 +132,26 @@ priv fn stored_status(db: Connection, id: nostr.EventId) -> nostr.Store.Status n
     in_store(try { std.sync.Mutex.with(db.db) { mut c => status_of(mut c, id)? } })?
 }
 
-priv fn stored_event(db: Connection, id: nostr.EventId) -> Option<nostr.Event> needs { std.sys.Fs } fails { nostr.Store.Error } {
-    in_store(try { std.sync.Mutex.with(db.db) { mut c => event_of(mut c, id)? } })?
+priv fn stored_event(db: Connection, id: nostr.EventId) -> Option<nostr.Event>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now()
+    match in_store(try { std.sync.Mutex.with(db.db) { mut c => by_id(mut c, id.bytes)? } })? {
+        .Some(event) if !event.is_expired(now) => .Some(move event)
+        _ => .None
+    }
 }
 
-priv fn stored_events(db: Connection, filter: nostr.Filter) -> Vec<nostr.Event> needs { std.sys.Fs } fails { nostr.Store.Error } {
-    in_store(try { std.sync.Mutex.with(db.db) { mut c => select(mut c, filter)? } })?
+priv fn stored_events(db: Connection, filter: nostr.Filter) -> Vec<nostr.Event>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now()
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => select(mut c, filter, .Some(now))? } })?
 }
 
-priv fn stored_count(db: Connection, filter: nostr.Filter) -> u64 needs { std.sys.Fs } fails { nostr.Store.Error } {
-    in_store(try { std.sync.Mutex.with(db.db) { mut c => count_matching(mut c, filter)? } })?
+priv fn stored_count(db: Connection, filter: nostr.Filter) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error } {
+    let now = nostr.Timestamp.now()
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => count_matching(mut c, filter, now)? } })?
 }
 
 priv fn stored_ids(db: Connection, filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)>

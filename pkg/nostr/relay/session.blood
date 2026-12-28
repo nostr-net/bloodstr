@@ -1,21 +1,19 @@
 /// What the relay remembers about one connection. It travels to a worker with each slow message.
 namespace nostr.relay
 
-/// Challenges a connection may leave unanswered before they are forgotten.
-priv const MAX_CHALLENGES: u64 = 20
+/// Bound the identities kept for the lifetime of one connection.
+priv const MAX_IDENTITIES: u64 = 64
 /// How far the `created_at` of an `AUTH` event may be from now, in seconds.
 priv const AUTH_WINDOW_SECS: u64 = 120
 
 priv struct Session {
-    peer: std.sys.SocketAddr
-    /// The key the client authenticated with.
-    public_key: Option<nostr.PublicKey> = .None
-    /// Sent and not yet answered.
-    challenges: Vec<str> = []
+    context: Policy.Context
+    /// NIP-42 allows multiple authors to answer the same challenge.
+    challenge: Option<str> = .None
     subscriptions: Vec<Subscription> = []
     subscription_bytes: u64 = 0
     syncs: Vec<Sync> = []
-    /// The number of the first publication that the message now handled may not have seen.
+    /// The first publication that a subscription of the `REQ` now handled gets live.
     horizon: u64 = 0
     messages: ratelimit.Limiter
     events: ratelimit.Limiter
@@ -44,7 +42,7 @@ priv struct Sync {
 
 priv fn new_session(rates: Rates, peer: std.sys.SocketAddr) -> Session {
     Session {
-        peer,
+        context: Policy.Context { peer, public_key: .None },
         messages: ratelimit.Limiter.new(rates.messages),
         events: ratelimit.Limiter.new(rates.events),
         queries: ratelimit.Limiter.new(rates.queries),
@@ -53,34 +51,36 @@ priv fn new_session(rates: Rates, peer: std.sys.SocketAddr) -> Session {
     }
 }
 
-priv fn policy_context(s: Session) -> Policy.Context { Policy.Context { peer: s.peer, public_key: s.public_key } }
-
-/// A new challenge for the client to answer.
-priv fn new_challenge(mut s: Session) -> str needs { std.sys.Random } fails { Error } {
+/// Reuse the connection's challenge so that concurrent requests do not invalidate an answer.
+priv fn challenge_for(mut s: Session) -> str needs { std.sys.Random } fails { Error } {
+    if s.challenge is .Some(challenge) { return challenge.clone() }
     let bytes = std.sys.Random.bytes(16) catch { errno => fail Error.Random { errno } }
     let challenge = std.enc.hex_str(bytes.view_of())
-    // A client that never answers must not grow the list.
-    if s.challenges.len() > MAX_CHALLENGES { s.challenges.clear() }
-    s.challenges.push(challenge.clone())
+    s.challenge = .Some(challenge.clone())
     challenge
 }
 
-/// Authenticates the connection when `event` answers one of its challenges; `.Some` says why not.
+/// Authenticates the author when `event` answers this connection's challenge.
 priv fn authenticate(mut s: Session, event: nostr.Event, url: nostr.RelayUrl) -> Option<str>
     needs { std.sys.Clock } {
     if event.kind != .Authentication { return .Some("invalid authentication event kind") }
     let .Some(challenge) = event.tags.value("challenge") else { return .Some("challenge not found") }
-    let answered = challenge.to_owned()
-    if !s.challenges.contains(answered) { return .Some("received invalid challenge") }
+    let .Some(expected) = s.challenge else { return .Some("received invalid challenge") }
+    if challenge != expected { return .Some("received invalid challenge") }
     let now = nostr.Timestamp.now().secs
     let created = event.created_at.secs
     let age = if now > created { now - created } else { created - now }
     if age > AUTH_WINDOW_SECS { return .Some("challenge is too old (max allowed 2 min)") }
     if (try event.verify()) is .Err(e) { return .Some("$e") }
-    if !nostr.nip42.answers(event, url, answered) { return .Some("invalid authentication event") }
-    // Used up only now, so that a malformed answer leaves the challenge open.
-    s.challenges.retain { c => c != answered }
-    s.public_key = .Some(event.pubkey)
+    if !nostr.nip42.answers(event, url, expected) { return .Some("invalid authentication event") }
+    if s.context.public_key is .Some(previous) && previous != event.pubkey {
+        if s.context.other_keys.len() + 1 >= MAX_IDENTITIES && !s.context.other_keys.contains(event.pubkey) {
+            return .Some("too many authenticated keys")
+        }
+        s.context.other_keys.retain { key => key != event.pubkey }
+        s.context.other_keys.push(previous)
+    }
+    s.context.public_key = .Some(event.pubkey)
     .None
 }
 
@@ -91,16 +91,8 @@ priv fn subscription_index(s: Session, id: nostr.SubscriptionId) -> Option<u64> 
     .None
 }
 
-/// Whether a `REQ` of `size` bytes under `id` keeps the connection within `max`; the subscription
-/// it replaces gives its bytes back.
-priv fn subscription_fits(s: Session, id: nostr.SubscriptionId, size: u64, max: u64) -> bool {
-    let replaced: u64 = match subscription_index(s, id) { .Some(i) => s.subscriptions[i].size, .None => 0 }
-    s.subscription_bytes.saturating_sub(replaced).saturating_add(size) <= max
-}
-
 priv fn subscribe(mut s: Session, move subscription: Subscription) {
-    unsubscribe(mut s, subscription.id)
-    s.subscription_bytes = s.subscription_bytes.saturating_add(subscription.size)
+    s.subscription_bytes += subscription.size
     s.subscriptions.push(subscription)
 }
 

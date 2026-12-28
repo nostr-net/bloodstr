@@ -33,7 +33,8 @@ pub fn InboxRelays.parse(event: nostr.Event) -> InboxRelays fails { nostr.Error 
 /// `nostr.nip59.wrap` once for each receiver and once for the author.
 @derive(Eq, Show)
 pub struct Message {
-    /// Everyone in the room but the author; together with the author they name the room.
+    /// Everyone in the room but the author; together with the author they name the room. A note
+    /// to oneself that another client wrote may name nobody; to write one, name the author.
     pub receivers: Vec<nostr.PublicKey>
     pub content: str
     /// Renames the room.
@@ -42,7 +43,8 @@ pub struct Message {
     pub reply_to: Option<nostr.EventId> = .None
 }
 
-pub fn Message.to_draft(m: Message) -> nostr.Draft {
+pub fn Message.to_draft(m: Message) -> nostr.Draft fails { nostr.Error } {
+    if m.receivers.is_empty() { fail .MissingTag { name: "p" } }
     let tags = nostr.Tags.new()
     for receiver in m.receivers { tags.push(receiver) }
     if m.reply_to is .Some(id) { tags.push(id) }
@@ -55,10 +57,11 @@ pub fn Message.parse(rumor: nostr.Rumor) -> Message fails { nostr.Error } {
     if rumor.kind != .PrivateDirectMessage {
         fail nostr.Error.WrongKind { expected: .PrivateDirectMessage, found: rumor.kind }
     }
+    let receivers = rumor.tags.public_keys()
     let replied = rumor.tags.event_ids()
     let subject: Option<str> = match rumor.tags.value("subject") { .Some(s) => .Some(s.to_owned()), .None => .None }
     Message {
-        receivers: rumor.tags.public_keys(),
+        receivers,
         content: rumor.content.clone(),
         subject,
         reply_to: if replied.is_empty() { .None } else { .Some(replied[0]) },

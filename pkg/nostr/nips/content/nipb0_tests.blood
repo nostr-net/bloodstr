@@ -20,6 +20,17 @@ test "a bookmark is written with its URL as identifier and hashtags in lowercase
     assert draft.tags == nostr.Tags.from_rows([["d", "alice.blog/post"], ["published_at", "5"], ["title", "T"], ["t", "news"]])?
 }
 
+test "HTTPS bookmarks start at the host" {
+    for url in ["https://alice.blog/post", "HTTPS://alice.blog/post", "https://user@alice.blog/post"] {
+        let draft = Bookmark { url: url.clone() }.to_draft()
+        assert draft.tags.identifier() == .Some("alice.blog/post")
+    }
+    let unicode = Bookmark { url: "https://[::1]:443/é@a?q=@" }.to_draft()
+    assert unicode.tags.identifier() == .Some("[::1]:443/é@a?q=@")
+    let http = Bookmark { url: "http://alice.blog/post?q=@" }.to_draft()
+    assert http.tags.identifier() == .Some("http://alice.blog/post?q=@")
+}
+
 test "a bookmark reads back" {
     let tags = nostr.Tags.from_rows([["d", "alice.blog/post"], ["published_at", "1738863000"], ["title", "Blog insights by Alice"], ["t", "insight"]])?
     assert Bookmark.parse(event_of(nostr.Draft { kind: .WebBookmark, tags }))? == Bookmark {
@@ -43,4 +54,9 @@ test "any bookmark survives the round trip" {
             .Err(_) => false
         }
     }
+}
+
+test "a bookmark is read with the identifier it was published under" {
+    let tags = nostr.Tags.from_rows([["d", "https://alice.blog/post"]])?
+    assert Bookmark.parse(event_of(nostr.Draft { kind: .WebBookmark, tags }))?.url == "https://alice.blog/post"
 }

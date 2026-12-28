@@ -47,7 +47,7 @@ priv fn open_rig(config: Config) -> Rig needs { std.sys.Net, std.sys.Poll } fail
     let hub = std.sync.Shared.new(new_hub(config, url, move tls, move links, jobs, publishes))
     let task = new_task(move poller, 0, hub.share())
     let link = hub.with { h => share_link(h.links[0]) }
-    post_through(link, .Listen(listener))
+    post_through(link, .Listen { fd: listener, done: .Nobody })
     release_link(move link)
     Rig { hub, task, commands, jobs, publishes, events: [], address }
 }
@@ -247,6 +247,52 @@ test "a subscriber receives what another client publishes" {
     }
 }
 
+test "CLOSED on a replacement retires the old subscription and frees its slot" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { limits: Limits { max_filters: 1, max_subscriptions: 1 } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let event = note(keys, "stored")?
+            let _ = nostr.Store.save(event)?
+            for replacement in ["{},{}", "{\"ids\":[\"${event.id}\"]}"] {
+                say_to(mut rig, mut c, "[\"REQ\",\"old\",{\"limit\":0}]")?
+                say_to(mut rig, mut c, "[\"REQ\",\"old\",$replacement]")?
+                let frames = heard(mut rig, mut c)
+                assert frames[0] == "[\"EOSE\",\"old\"]"
+                assert frames[frames.len() - 1].starts_with("[\"CLOSED\",\"old\",")
+                announce(mut rig, note(keys, "later")?)?
+                say_to(mut rig, mut c, "[\"REQ\",\"new\",{\"limit\":0}]")?
+                assert heard(mut rig, mut c) == ["[\"EOSE\",\"new\"]"]
+                say_to(mut rig, mut c, "[\"CLOSE\",\"new\"]")?
+            }
+        }?
+    }
+}
+
+test "what is published while a REQ waits for a worker reaches it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let reader = upgraded(mut rig)?
+            defer reader.abort()
+            rig.held = true
+            say_to(mut rig, mut reader, "[\"REQ\",\"live\",{\"limit\":0}]")?
+            // Neither is in what the store answers: one is beyond the limit, one is never stored.
+            let saved = note(keys, "during")?
+            let _ = nostr.Store.save(saved)?
+            announce(mut rig, saved)?
+            let passing = nostr.Draft { kind: .Custom(20_001), content: "passing" }.sign(keys)?
+            announce(mut rig, passing)?
+            rig.held = false
+            assert heard(mut rig, mut reader) ==
+                ["[\"EOSE\",\"live\"]", event_line("live", saved), event_line("live", passing)]
+        }?
+    }
+}
+
 test "the messages of a connection are answered in order" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config {}) { mut rig =>
@@ -265,6 +311,25 @@ test "the messages of a connection are answered in order" {
     }
 }
 
+test "a live event that expires in the backlog is not delivered" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            say_to(mut rig, mut c, "[\"REQ\",\"live\",{}]")?
+            rig.held = true
+            say_to(mut rig, mut c, "[\"COUNT\",\"pause\",{}]")?
+            let event = event_of(keys, .TextNote, "brief", [["expiration", "${nostr.Timestamp.now().secs + 1}"]])?
+            announce(mut rig, event)?
+            std.sys.Clock.sleep(std.time.seconds(2))
+            rig.held = false
+            assert heard(mut rig, mut c) == ["[\"EOSE\",\"live\"]", "[\"COUNT\",\"pause\",{\"count\":0}]"]
+        }?
+    }
+}
+
 test "a message the relay cannot read gets a notice and the connection stays" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config {}) { mut rig =>
@@ -278,6 +343,22 @@ test "a message the relay cannot read gets a notice and the connection stays" {
                 "[\"NOTICE\",\"binary messages are not processed by this relay\"]",
                 "[\"EOSE\",\"valid\"]",
             ]
+        }?
+    }
+}
+
+test "NIP-42 never broadcasts authentication events from the program" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            say_to(mut rig, mut c, "[\"REQ\",\"all\",{}]")?
+            let event = nostr.nip42.auth(nostr.RelayUrl.parse(RELAY_URL)?, "challenge").sign(keys)?
+            announce(mut rig, event)?
+            rig.hub.with { h => let _ = store_and_send(h, event.clone()) }
+            assert heard(mut rig, mut c) == ["[\"EOSE\",\"all\"]"]
         }?
     }
 }
@@ -394,6 +475,37 @@ test "events arrive whole and in order over a socket that takes a part at a time
     }
 }
 
+test "a close whose reply had to wait is still an orderly end of Relay.serve" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            // Each seed lets other writes of the relay find the socket full.
+            for seed in 0..32 {
+                let (near, far) = tcp_pair()?
+                let _ = try std.sys.Net.set_nonblocking(near, true)
+                let _ = try std.sys.Net.set_nonblocking(far, true)
+                let ends = std.sync.Channel.new<Option<Error>>(1)
+                defer ends.release()
+                let peer = rig.address
+                let done = ends.sink()
+                let link = rig.hub.with { h => share_link(h.links[0]) }
+                post_through(link, .Upgraded { fd: far, buffered: [], peer, done })
+                release_link(move link)
+                let c = wsocket.Conn.from_upgraded(move near, .Client)?
+                defer c.abort()
+                pump(mut rig)
+                std.sim.TapeCtrl.seed(seed)
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 2 })
+                c.queue(.Close(.None))?
+                while !c.flush()? {}
+                pump(mut rig)
+                std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+                pump(mut rig)
+                assert ends.try_recv() is .Ok(.None)
+            }
+        }?
+    }
+}
+
 test "an event still under way when a REQ is answered from the store is not sent twice" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config {}) { mut rig =>
@@ -437,6 +549,31 @@ test "what a client published reaches others even if it is gone before it is han
     }
 }
 
+test "a resumed connection reports failure to restore its input watch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        let rig = open_rig(Config {})?
+        defer close_rig(move rig)
+        pump(mut rig)
+        let c = upgraded(mut rig)?
+        defer c.abort()
+        rig.held = true
+        say_to(mut rig, mut c, "[\"REQ\",\"held\",{}]")?
+        say_to(mut rig, mut c, "[\"CLOSE\",\"held\"]")?
+        rig.held = false
+        provide { RefuseWatch } { pump(mut rig) }
+        let relay = handle_of(rig)?
+        defer release_handle(move relay)
+        assert relay.clients() == 0
+    }
+}
+
+priv layer RefuseWatch: std.sys.Poll needs { std.sys.Poll } {
+    fn register(mut _p: std.sys.Poller, _fd: i32, _token: std.sys.Token, _interest: std.sys.Interest) fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "register" }
+    }
+    ..
+}
+
 test "connections are limited and counted" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config { limits: Limits { max_connections: .Some(1) } }) { mut rig =>
@@ -472,6 +609,28 @@ test "sockets that have not asked for anything yet are limited" {
             assert drain(second)? == ("", true)
             assert drain(first)? == ("", false)
         }?
+    }
+}
+
+priv layer BrokenPoll: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut _p: std.sys.Poller, mut _events: Vec<std.sys.PollEvent>, _timeout: Option<u64>) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "wait" }
+    }
+    ..
+}
+
+test "a failed poll stops the relay instead of spinning" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        let rig = open_rig(Config {})?
+        defer close_rig(move rig)
+        pump(mut rig)
+        let relay = handle_of(rig)?
+        defer release_handle(move relay)
+        provide { BrokenPoll } {
+            relay.hub.with { h => step(h, mut rig.task, rig.commands, mut rig.events, .None) }
+        }
+        assert !relay.is_running()
+        assert !connects(rig)
     }
 }
 
@@ -534,6 +693,23 @@ test "a relay with a handshake delay answers late" {
     }
 }
 
+test "the poll after a handshake delay still wakes at the request deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { handshake_delay: .Some(std.time.seconds(1)) }) { mut rig =>
+            let fd = dial(rig)?
+            defer std.sys.Net.close_quiet(move fd)
+            pump(mut rig)
+            std.sys.Clock.sleep(std.time.seconds(1))
+            let hub = rig.hub.share()
+            defer hub_release(move hub)
+            hub.with { h => step(h, mut rig.task, rig.commands, mut rig.events, .Some(20_000_000_000)) }
+            assert std.sys.Clock.now() == 11_000_000_000
+            pump(mut rig)
+            assert drain(fd)? == ("", true)
+        }?
+    }
+}
+
 /// The relay's whole answer to an HTTP request.
 priv fn http_answer(mut rig: Rig, request: str) -> (str, bool)
     needs { nostr.Store, Policy, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
@@ -566,13 +742,24 @@ test "NIP-11: the relay information document is served on the same port" {
     }
 }
 
-test "an HTTP request the relay does not serve is dropped, and a CORS preflight answered" {
+test "an invalid upgrade receives an HTTP error and the supported version" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let (response, closed) = http_answer(mut rig, UPGRADE.replace("Version: 13", "Version: 12"))?
+            assert closed && response.starts_with("HTTP/1.1 426 ")
+            assert response.contains("\r\nsec-websocket-version: 13\r\n")
+            assert http_answer(mut rig, UPGRADE.replace("Connection: Upgrade", "Connection: close"))?.0.starts_with("HTTP/1.1 400 ")
+        }?
+    }
+}
+
+test "an unsupported HTTP request gets an error and a CORS preflight is answered" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config {}) { mut rig =>
             let (preflight, _) = http_answer(mut rig, "OPTIONS / HTTP/1.1\r\nHost: relay\r\n\r\n")?
             assert preflight.starts_with("HTTP/1.1 204 No Content\r\n")
             assert preflight.contains("\r\naccess-control-allow-origin: *\r\n")
-            assert http_answer(mut rig, "GET / HTTP/1.1\r\nHost: relay\r\n\r\n")? == ("", true)
+            assert http_answer(mut rig, "GET / HTTP/1.1\r\nHost: relay\r\n\r\n")?.0.starts_with("HTTP/1.1 400 ")
         }?
     }
 }
@@ -591,6 +778,20 @@ test "NIP-42 authentication names the configured URL" {
             assert heard(mut rig, mut c)[0].ends_with(",false,\"auth-required: invalid authentication event\"]")
             say_to(mut rig, mut c, auth_frame(keys, url.as_str(), challenge)?)?
             assert heard(mut rig, mut c)[0].ends_with(",true,\"\"]")
+        }?
+    }
+}
+
+test "shutdown refuses new program publications" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let relay = handle_of(rig)?
+            defer release_handle(move relay)
+            relay.shutdown()
+            let event = note(keys, "after")?
+            assert (try relay.broadcast(event)) is .Err(.Closed)
         }?
     }
 }

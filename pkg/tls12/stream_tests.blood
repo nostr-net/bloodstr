@@ -52,7 +52,7 @@ test "connect fails on a silent, closed or non-TLS server" {
 }
 
 /// The recorded session on a connected pair: data that came with the handshake, the end of the
-/// stream and a write.
+/// stream and refusal of further writes.
 priv fn recorded_session(move fd: std.os.Fd, server: std.os.Fd, roots: tls.TrustStore) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } fails { Error, tls.BadServerName } {
     let flight = unhex(ECDSA_HANDSHAKE)
     let data = unhex(ECDSA_DATA)
@@ -69,7 +69,7 @@ priv fn recorded_session(move fd: std.os.Fd, server: std.os.Fd, roots: tls.Trust
     assert std.slice.eq(out.view_of(), "olleh\n")
     assert s.buffered_read() == 0
     assert s.read(mut out)? == Flow.Ended
-    s.write_all("hello\n")?
+    assert (try s.write_all("late")) is .Err(.Closed)
     assert !s.wants_write()
 }
 

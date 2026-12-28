@@ -57,12 +57,12 @@ priv enum Command {
     Publish { ticket: Ticket, event_id: nostr.EventId, frame: str }
     Open { ticket: Ticket, id: str, filters: Vec<nostr.Filter>, mode: Mode }
     Close { id: str }
-    /// The caller stopped waiting: events not sent yet are not sent.
+    /// The caller stopped waiting for a connection or a publication.
     Withdraw { ticket: Ticket }
     /// `CLOSE` and `REQ` again, so that the stored events come once more.
     Reissue { id: str }
-    /// A frame that only means something on the current connection (`NEG-MSG`).
-    Send { frame: str }
+    /// Continues one open reconciliation on the current connection.
+    Send { id: str, message: str }
     /// The answer of [[Admission.authenticate]] to the challenge of connection `epoch`.
     Signed { epoch: u64, event: Option<nostr.Event> }
     /// The dialer has a result; only wakes the task.
@@ -89,6 +89,9 @@ priv enum Retry {
     Retried
 }
 
+@derive(Copy, Eq)
+priv enum NegReply { First, More, None }
+
 priv struct Request {
     ticket: Ticket
     id: str
@@ -97,22 +100,32 @@ priv struct Request {
     matchers: Vec<nostr.Filter.Matcher>
     mode: Mode
     eose: bool = false
-    /// Events since the last `REQ`, for the filter's `limit`.
-    received: u64 = 0
+    /// Stored events since the last `REQ`, counted by the set of limited filters each matches.
+    windows: Vec<(u64, u64)> = []
     /// The events a fetch has taken.
     accepted: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
-    /// The `NEG-MSG`s the relay may still send: one for each frame of the reconciliation.
-    expected: u64 = 0
+    /// One reply per reconciliation frame. Only the first may be an unsupported notice.
+    expected: NegReply = .None
     /// The `REQ` is on its way on the current connection.
     sent: bool = false
     deadline: Option<u64> = .None
     retry: Retry = .First
 }
 
+/// An event stays with its publication until the driver takes it for writing. A withdrawal
+/// or timeout can still remove it while an earlier frame blocks the socket.
+priv enum Frame {
+    Text(str)
+    Publication { ticket: Ticket, id: nostr.EventId }
+}
+
 priv struct Publishing {
     ticket: Ticket
     event_id: nostr.EventId
     frame: str
+    /// Written and nobody waits any more: kept until the relay's `OK`, which names only the
+    /// event, so that it is not taken for the answer to a later publication of it.
+    abandoned: bool = false
     sent: bool = false
     deadline: Option<u64> = .None
     retry: Retry = .First
@@ -149,13 +162,15 @@ priv struct Relay {
     backoff: Option<schedule.Driver> = .None
     /// Callers of [[Client.try_connect]].
     connecting: Vec<Ticket> = []
-    frames: std.VecDeque<str> = std.VecDeque.new()
+    frames: std.VecDeque<Frame> = std.VecDeque.new()
     requests: Vec<Request> = []
     publishing: Vec<Publishing> = []
     /// The challenge to sign next; a new one replaces the previous one (NIP-42).
     challenge: Option<str> = .None
     /// The challenge being signed.
     signing: Option<str> = .None
+    /// The last challenge of this connection.
+    known_challenge: Option<str> = .None
     /// The `AUTH` event waiting for its `OK`, and until when.
     awaiting: Option<(nostr.EventId, u64)> = .None
     authenticated: bool = false
@@ -210,8 +225,6 @@ priv fn log_relay(level: std.log.Level, url: nostr.RelayUrl, message: str, detai
     }
 }
 
-priv fn is_connected(r: Relay) -> bool { r.status == .Connected }
-
 /// Whether the relay has mostly failed to connect so far, so that requests do not wait for it.
 priv fn is_flaky(r: Relay, now: u64) -> bool {
     if r.stats.attempts <= 1 || r.stats.connections * 10 >= r.stats.attempts * 9 { return false }
@@ -250,6 +263,7 @@ priv fn out_of_reach(r: Relay, now: u64, patience: Option<u64>) -> Option<nostr.
 /// Why something waiting for the relay got no answer.
 priv fn unanswered(r: Relay, sent: bool) -> nostr.Relays.Refusal {
     if sent { return .TimedOut }
+    if r.status == .Connected { return .Unreachable { detail: "not sent before the deadline" } }
     .Unreachable { detail: if r.failure.is_empty() { "not connected" } else { r.failure.clone() } }
 }
 
@@ -264,7 +278,23 @@ priv fn use_relay(mut r: Relay, now: u64) needs { std.Log } {
     set_status(mut r, .Connecting)
 }
 
-priv fn queue_frame(mut r: Relay, move frame: str) { r.frames.push_back(move frame) }
+priv fn queue_frame(mut r: Relay, move frame: str) { r.frames.push_back(.Text(move frame)) }
+
+priv fn take_frame(mut r: Relay) -> Option<str> {
+    while move r.frames.pop_front() is .Some(frame) {
+        match move frame {
+            .Text(text) => return .Some(move text)
+            .Publication { ticket, id } => {
+                for i in 0..r.publishing.len() {
+                    if r.publishing[i].ticket != ticket || r.publishing[i].event_id != id { continue }
+                    r.publishing[i].sent = true
+                    return .Some(r.publishing[i].frame.clone())
+                }
+            }
+        }
+    }
+    .None
+}
 
 priv fn request_frame(q: Request) -> str {
     let out: str = ""
@@ -274,7 +304,7 @@ priv fn request_frame(q: Request) -> str {
                 subscription_id: nostr.SubscriptionId.new(q.id), filter: q.filters[0].clone(), initial_message: message.clone()
             })
         }
-        .Count => out = std.json.encode(nostr.ClientMessage.Count { subscription_id: nostr.SubscriptionId.new(q.id), filter: q.filters[0].clone() })
+        .Count => out = std.json.encode(nostr.ClientMessage.Count { subscription_id: nostr.SubscriptionId.new(q.id), filters: q.filters.clone() })
         .Live | .Stored { .. } => {
             out = std.json.encode(nostr.ClientMessage.Req {
                 subscription_id: nostr.SubscriptionId.new(q.id), filters: [filter.clone() for filter in q.filters]
@@ -297,15 +327,14 @@ priv fn send_request(mut r: Relay, index: u64) {
     let frame = request_frame(r.requests[index])
     r.requests[index].sent = true
     r.requests[index].eose = false
-    r.requests[index].received = 0
-    r.requests[index].expected = 1
+    r.requests[index].windows.clear()
+    if r.requests[index].mode is .Sync { .. } { r.requests[index].expected = .First }
     queue_frame(mut r, move frame)
 }
 
 priv fn send_publishing(mut r: Relay, index: u64) {
-    r.publishing[index].sent = true
-    let frame = r.publishing[index].frame.clone()
-    queue_frame(mut r, move frame)
+    r.publishing[index].sent = false
+    r.frames.push_back(.Publication { ticket: r.publishing[index].ticket, id: r.publishing[index].event_id })
 }
 
 priv fn find_request(r: Relay, id: str) -> Option<u64> {
@@ -324,6 +353,20 @@ priv fn end_request(mut r: Relay, index: u64, move refusal: Option<nostr.Relays.
     reply(mut r, q.ticket, .Ended { from: key, request: q.id.clone(), refusal: move refusal, complete })
 }
 
+/// Takes back a publication without an answer; what was written keeps its place.
+priv fn abandon_publishing(mut r: Relay, index: u64) {
+    if !r.publishing[index].sent {
+        let .Ok(_) = try r.publishing.remove(index) else { return }
+        return
+    }
+    r.publishing[index].abandoned = true
+    r.publishing[index].deadline = .None
+    r.publishing[index].frame = ""
+}
+
+/// Whether no publication waits for anything.
+priv fn nothing_published(r: Relay) -> bool { r.publishing.all { p => p.abandoned } }
+
 priv fn end_publishing(mut r: Relay, index: u64, move refusal: Option<nostr.Relays.Refusal>) {
     let .Ok(p) = try r.publishing.remove(index) else { return }
     let key = r.key
@@ -341,6 +384,7 @@ priv fn cut_off(retry: Retry, sent: bool, detail: str) -> nostr.Relays.Refusal {
 
 /// Fails everything that does not outlive a connection.
 priv fn fail_requests(mut r: Relay, detail: str, live_too: bool) {
+    r.publishing.retain { p => !p.abandoned }
     while r.publishing.len() > 0 {
         let why = cut_off(r.publishing[0].retry, r.publishing[0].sent, detail)
         end_publishing(mut r, 0, .Some(move why))
@@ -363,6 +407,8 @@ priv fn reset_connection(mut r: Relay) {
     r.frames.clear()
     r.challenge = .None
     r.signing = .None
+    r.publishing.retain { p => !p.abandoned }
+    r.known_challenge = .None
     r.awaiting = .None
     r.authenticated = false
     r.anonymous = false
@@ -517,18 +563,29 @@ priv fn apply(mut r: Relay, move command: Command, now: u64) needs { std.Log } {
         .Publish { ticket, event_id, frame } => publish(mut r, ticket, event_id, move frame, now)
         .Open { ticket, id, filters, mode } => open_request(mut r, ticket, move id, move filters, move mode, now)
         .Close { id } => close_request(mut r, id)
-        .Withdraw { ticket } => r.publishing.retain { p => p.ticket != ticket }
+        .Withdraw { ticket } => {
+            r.connecting.retain { t => t != ticket }
+            let i: u64 = 0
+            while i < r.publishing.len() {
+                if r.publishing[i].ticket == ticket && !r.publishing[i].abandoned {
+                    let before = r.publishing.len()
+                    abandon_publishing(mut r, i)
+                    if r.publishing.len() < before { continue }
+                }
+                i += 1
+            }
+        }
         .Reissue { id } => {
             if find_request(r, id) is .Some(i) && r.status == .Connected && r.requests[i].mode is .Live && r.requests[i].sent {
                 queue_frame(mut r, close_frame(r.requests[i]))
                 send_request(mut r, i)
             }
         }
-        .Send { frame } => if r.status == .Connected {
-            for i in 0..r.requests.len() {
-                if r.requests[i].mode is .Sync { .. } && frame.contains(r.requests[i].id) { r.requests[i].expected += 1 }
-            }
-            queue_frame(mut r, move frame)
+        .Send { id, message } => if active_request(r, id) is .Some(i) && r.requests[i].mode is .Sync { .. } {
+            r.requests[i].expected = .More
+            queue_frame(mut r, std.json.encode(nostr.ClientMessage.NegMsg {
+                subscription_id: nostr.SubscriptionId.new(id), message: move message
+            }))
         }
         .Signed { epoch, event } => if epoch == r.epoch { signed(mut r, move event, now) }
         .Dialed => {}
@@ -559,6 +616,8 @@ priv fn try_connect(mut r: Relay, ticket: Ticket, deadline: u64, now: u64) needs
 
 priv fn publish(mut r: Relay, ticket: Ticket, event_id: nostr.EventId, move frame: str, now: u64) needs { std.Log } {
     use_relay(mut r, now)
+    // Places of abandoned publications give way to one that is wanted.
+    if r.publishing.len() >= MAX_QUEUE { r.publishing.retain { p => !p.abandoned } }
     let refusal: Option<nostr.Relays.Refusal> = if r.publishing.len() >= MAX_QUEUE {
         .Some(.Unreachable { detail: "too many unanswered events" })
     } else if refusal_now(r, now) is .Some(why) {
@@ -650,7 +709,7 @@ priv fn next_deadline(r: Relay, now: u64) -> Option<u64> {
     if r.awaiting is .Some((_, until)) { next = std.num.min(next, until) }
     if r.status == .Connected {
         if r.settings.ping_interval is .Some(_) { next = std.num.min(next, r.ping_at) }
-        if r.requests.len() == 0 && r.publishing.len() == 0 && r.settings.sleep_after is .Some(idle) {
+        if r.requests.len() == 0 && nothing_published(r) && r.settings.sleep_after is .Some(idle) {
             next = std.num.min(next, r.used_at.saturating_add(idle))
         }
     } else if r.dialing is .Some(limit) {
@@ -682,7 +741,7 @@ priv fn tick(mut r: Relay, now: u64, entropy: u64) needs { std.Log } {
         r.ping_due = .Some(entropy)
         r.ping_at = now.saturating_add(interval)
     }
-    if r.settings.sleep_after is .Some(idle) && r.requests.len() == 0 && r.publishing.len() == 0 && now >= r.used_at.saturating_add(idle) {
+    if r.settings.sleep_after is .Some(idle) && r.requests.len() == 0 && nothing_published(r) && now >= r.used_at.saturating_add(idle) {
         reset_connection(mut r)
         r.wanted = false
         set_status(mut r, .Sleeping)
@@ -694,7 +753,17 @@ priv fn expire(mut r: Relay, now: u64) {
     let i: u64 = 0
     while i < r.publishing.len() {
         let over: Option<nostr.Relays.Refusal> = overdue(r, r.publishing[i].retry, r.publishing[i].sent, r.publishing[i].deadline, now)
-        if over is .Some(_) { end_publishing(mut r, i, move over) } else { i += 1 }
+        let .Some(refusal) = move over else {
+            i += 1
+            continue
+        }
+        let before = r.publishing.len()
+        let ticket = r.publishing[i].ticket
+        let event_id = r.publishing[i].event_id
+        let key = r.key
+        reply(mut r, ticket, .Ok { from: key, event_id, refusal: .Some(move refusal) })
+        abandon_publishing(mut r, i)
+        if r.publishing.len() == before { i += 1 }
     }
     let j: u64 = 0
     while j < r.requests.len() {
@@ -718,14 +787,10 @@ priv fn overdue(r: Relay, retry: Retry, sent: bool, deadline: Option<u64>, now: 
 }
 
 /// The answer of the relay to a ping.
-priv fn pong(mut r: Relay, payload: [u8], now: u64, entropy: u64) needs { std.Log } {
-    if r.settings.ping_interval is .None { return }
+priv fn pong(mut r: Relay, payload: [u8], now: u64) {
     let .Some(ping) = r.ping else { return }
-    if payload.len() != 8 || std.bytes.load_u64_be(payload, 0) != ping.nonce {
-        lost(mut r, "the relay answered a ping with other data", now, entropy)
-        return
-    }
-    if ping.answered { return }
+    // RFC 6455 section 5.5.3 permits unsolicited pongs. Only a matching one answers us.
+    if ping.answered || payload.len() != 8 || std.bytes.load_u64_be(payload, 0) != ping.nonce { return }
     r.ping = .Some(Ping { nonce: ping.nonce, at: ping.at, answered: true })
     r.latency_total += now.saturating_sub(ping.at)
     r.latency_count += 1

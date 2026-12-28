@@ -27,6 +27,24 @@ test "invalid relay URLs" {
     assert relay_failure("wss://test://test://test://") is .Some(.InvalidUrl { .. })
 }
 
+test "relay paths and queries can contain another URL" {
+    for text in ["wss://example.com/?next=https://a.test", "ws://example.com/path/wss://b.test"] {
+        assert relay(text)?.as_str() == text
+    }
+}
+
+test "WebSocket endpoints have no userinfo, and a fragment is dropped" {
+    for text in ["ws://user@example.org", "wss://user:pass@example.org/"] {
+        assert relay_failure(text) is .Some(.InvalidUrl { .. })
+    }
+    for text in ["ws://example.org/#", "ws://example.org/#fragment", "ws://example.org/#a@b://c"] {
+        assert relay(text)?.as_str() == "ws://example.org/"
+    }
+    assert relay("ws://example.org#x")?.as_str() == "ws://example.org"
+    assert relay("wss://example.org#https://other.example")?.as_str() == "wss://example.org"
+    assert relay("ws://example.org/%23")?.as_str() == "ws://example.org/%23"
+}
+
 test "a relay URL that is too long" {
     let url = "wss://relay.example.com/"
     for _ in 0..1024 { url.push("a") }
@@ -38,6 +56,22 @@ test "a relay URL keeps the trailing slash it was written with" {
     assert relay("ws://example.com/")?.as_str() == "ws://example.com/"
     assert relay("ws://example.com/")?.as_str_without_trailing_slash() == "ws://example.com"
     assert relay("ws://example.com/")? == relay("ws://example.com")?
+}
+
+test "relay URL normalization preserves significant slashes" {
+    let url = relay("wss://example.org/posts/.")?
+    assert url.as_str() == "wss://example.org/posts/"
+    assert relay(url.as_str())? == url
+    for text in ["ws://example.org/x/", "ws://example.org//", "ws://example.org/?path=/"] {
+        assert relay(text)?.as_str_without_trailing_slash() == text
+    }
+}
+
+test "serialized relay URLs fit the input length limit" {
+    let text = "ws://example.org/${"a".repeat(1007)}"
+    assert relay(text)?.as_str() == text
+    let long = "ws://example.org/${"雪".repeat(120)}"
+    assert relay_failure(long) is .Some(.UrlTooLong { len: 1097, max: 1024 })
 }
 
 test "a relay URL survives a JSON round trip" {
@@ -55,6 +89,20 @@ test "localhost relays" {
     for url in ["ws://10.10.10.10:7777", "ws://192.168.1.10:7777", "ws://localhost.example:7777", "wss://relay.damus.io"] {
         assert !relay(url)?.is_localhost()
     }
+}
+
+test "special relay domains include their absolute DNS spellings" {
+    assert relay("ws://localhost.")?.is_localhost()
+    assert relay("ws://localhost.")?.is_local_addr()
+    assert relay("ws://sub.localhost.")?.is_local_addr()
+    assert relay("ws://service.onion.")?.is_onion()
+    assert !relay("ws://notlocalhost.")?.is_local_addr()
+    assert !relay("ws://service.onion.example.")?.is_onion()
+}
+
+test "IPv4 loopback is still loopback when mapped to IPv6" {
+    assert relay("ws://[::ffff:127.0.0.1]")?.is_localhost()
+    assert !relay("ws://[::ffff:192.168.1.1]")?.is_localhost()
 }
 
 test "relays on local addresses" {
@@ -103,4 +151,5 @@ test "the parts of a URL" {
     assert url.query() == .Some("q=1")
     assert url.port() == .None
     assert url.port_or_default() == .Some(443)
+    assert Url.parse("https://münchen.de/雪")?.as_str() == "https://xn--mnchen-3ya.de/%E9%9B%AA"
 }

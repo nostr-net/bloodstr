@@ -3,7 +3,8 @@ namespace nostr.client
 /// How a client behaves; passed to [[run]] as labels. A duration of `.None` switches the limit or
 /// the feature off.
 pub struct Config {
-    /// Added for reading and writing, and connected, before the body of [[run]] starts.
+    /// Added for reading and writing before [[run]] calls its body. Connections start
+    /// asynchronously; use [[Client.wait_connected]] to wait for them.
     pub relays: [str] = []
     /// Bounds one connection attempt made in the background.
     pub connect_timeout: Option<std.time.Duration> = .Some(std.time.seconds(15))

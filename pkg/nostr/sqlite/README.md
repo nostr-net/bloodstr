@@ -2,6 +2,8 @@
 
 An event store (`nostr.Store`) and an outbox store (`nostr.Outbox`, which relays each key uses), each in a SQLite file. The files are compatible with those of rust-nostr's SQLite stores.
 
+The shared tables and schema versions are unchanged. Separate tables keep deletion requests for unseen events, the time through which a vanish request applies, and the IDs of relay lists. One added index on `events` lists the events that name an expiration. Other implementations that do not maintain these records cannot enforce those rules. A vanished key with no recorded cutoff stays blocked.
+
 ## Example
 
 ```blood

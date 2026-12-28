@@ -91,7 +91,11 @@ priv fn apply_deletion(mut db: bsqlite.Database, request: nostr.Event) -> bool n
     let addresses = request.tags.addresses()
     for address in addresses { if address.pubkey != request.pubkey { return false } }
     let targets: Vec<Row> = []
-    for id in request.tags.event_ids() {
+    let unknown: Vec<nostr.EventId> = []
+    let ids = request.tags.event_ids()
+    ids.sort()
+    ids.dedup()
+    for id in ids {
         let found: Option<(bool, Row)> = .None
         each(mut db, "SELECT id, created_at, kind, pubkey FROM events WHERE id = ?1", [bsqlite.OwnedVal.blob(id.bytes)]) { st =>
             try {
@@ -102,9 +106,17 @@ priv fn apply_deletion(mut db: bsqlite.Database, request: nostr.Event) -> bool n
         }?
         if found is .Some((own, row)) {
             if !own { return false }
-            // Deleting a deletion request has no effect.
-            if row.kind != nostr.Kind.Deletion.to_u16().to_i64() { targets.push(row) }
+            // NIP-09 and NIP-62: neither request can be undone by a deletion.
+            if row.kind != nostr.Kind.Deletion.to_u16().to_i64() && row.kind != nostr.Kind.RequestToVanish.to_u16().to_i64() {
+                targets.push(row)
+            }
+        } else {
+            unknown.push(id)
         }
+    }
+    for id in unknown {
+        let _ = change(mut db, "INSERT OR IGNORE INTO pending_deletions(event_id, pubkey) VALUES (?1, ?2)",
+            [bsqlite.OwnedVal.blob(id.bytes), bsqlite.OwnedVal.blob(request.pubkey.bytes)])?
     }
     for row in targets {
         let _ = change(mut db, "INSERT OR IGNORE INTO deleted_ids(event_id) VALUES (?1)", [bsqlite.OwnedVal.blob(row.id)])?
@@ -112,9 +124,8 @@ priv fn apply_deletion(mut db: bsqlite.Database, request: nostr.Event) -> bool n
     remove(mut db, targets.view_of())?
     let until = as_sql(request.created_at.secs)
     for address in addresses {
-        // Regular kinds have no address, nor has a replaceable kind one with an identifier.
-        let named = if address.kind.is_replaceable() { address.identifier.is_empty() } else { address.kind.is_addressable() }
-        if !named { continue }
+        // NIP-01: regular kinds have no address, nor has a replaceable kind one with an identifier.
+        if !address.is_valid() { continue }
         let key = address_key(address)
         let _ = change(mut db, "INSERT OR IGNORE INTO deleted_coordinates(pubkey, kind, identifier, deleted_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(pubkey, kind, identifier) DO UPDATE SET deleted_at = MAX(deleted_at, excluded.deleted_at)", [key[0].clone(), key[1].clone(), key[2].clone(), .Int(until)])?
         remove(mut db, versions(mut db, address, until)?.view_of())?
@@ -130,13 +141,24 @@ priv fn address_key(address: nostr.Address) -> [bsqlite.OwnedVal; 3] {
     ]
 }
 
-/// Marks the author as vanished and removes their events and the gift wraps sent to them (NIP-62).
-priv fn vanish(mut db: bsqlite.Database, author: nostr.PublicKey) needs { std.sys.Fs } fails { Failure } {
+/// Keep the shared marker, but unlike rust-nostr apply NIP-62 only through the request time.
+priv fn vanish(mut db: bsqlite.Database, author: nostr.PublicKey, until: i64) needs { std.sys.Fs } fails { Failure } {
     let _ = change(mut db, "INSERT OR IGNORE INTO vanished_public_keys(pubkey) VALUES (?1)", [bsqlite.OwnedVal.blob(author.bytes)])?
-    let own = "SELECT id, created_at, kind FROM events WHERE pubkey = ${blob(author.bytes)}"
+    let _ = change(mut db, "INSERT INTO vanish_cutoffs(pubkey, vanished_at) VALUES (?1, ?2) ON CONFLICT(pubkey) DO UPDATE SET vanished_at = excluded.vanished_at",
+        [bsqlite.OwnedVal.blob(author.bytes), .Int(until)])?
+    let own = "SELECT id, created_at, kind FROM events WHERE pubkey = ${blob(author.bytes)} AND created_at <= $until"
     remove(mut db, rows_of(mut db, own, [])?.view_of())?
-    let wraps = "SELECT e.id, e.created_at, e.kind FROM event_tags t CROSS JOIN events e ON e.id = t.event_id WHERE t.tag_name = 'p' AND t.tag_value = ?1 AND e.kind = ${nostr.Kind.GiftWrap.to_u16()}"
+    // The recipient is the key a `p` tag decodes to, in whatever case it is spelled.
+    let wraps = "SELECT e.id, e.created_at, e.kind FROM event_tags t CROSS JOIN events e ON e.id = t.event_id WHERE t.tag_name = 'p' AND lower(t.tag_value) = ?1 AND e.kind = ${nostr.Kind.GiftWrap.to_u16()} AND e.created_at <= $until"
     remove(mut db, rows_of(mut db, wraps, [bsqlite.OwnedVal.text(author.to_hex())])?.view_of())?
+}
+
+priv fn vanished(mut db: bsqlite.Database, key: nostr.PublicKey, at: i64) -> bool needs { std.sys.Fs } fails { Failure } {
+    let params = [bsqlite.OwnedVal.blob(key.bytes)]
+    if !exists(mut db, "SELECT 1 FROM vanished_public_keys WHERE pubkey = ?1", params)? { return false }
+    // A file with only the shared marker has no recoverable upper bound.
+    let until = first_int(mut db, "SELECT vanished_at FROM vanish_cutoffs WHERE pubkey = ?1", params)? ?? std.i64.MAX
+    at <= until
 }
 
 /// Writes the event's row. With `replacing`, the row of that event is turned into the new one: an
@@ -188,8 +210,19 @@ priv fn save_in(mut db: bsqlite.Database, event: nostr.Event, options: Options, 
         return .Rejected(.Duplicate)
     }
     if is_deleted(mut db, event.id)? { return .Rejected(.Deleted) }
-    if exists(mut db, "SELECT 1 FROM vanished_public_keys WHERE pubkey = ?1", [bsqlite.OwnedVal.blob(event.pubkey.bytes)])? {
-        return .Rejected(.Vanished)
+    // NIP-09: an early request counts only after its author's key matches the target.
+    if kind != .Deletion && kind != .RequestToVanish && exists(mut db, "SELECT 1 FROM pending_deletions WHERE event_id = ?1 AND pubkey = ?2",
+        [bsqlite.OwnedVal.blob(event.id.bytes), bsqlite.OwnedVal.blob(event.pubkey.bytes)])? {
+        let _ = change(mut db, "INSERT INTO deleted_ids(event_id) VALUES (?1)", [bsqlite.OwnedVal.blob(event.id.bytes)])?
+        return .Rejected(.Deleted)
+    }
+    let at = as_sql(event.created_at.secs)
+    if vanished(mut db, event.pubkey, at)? { return .Rejected(.Vanished) }
+    if kind == .GiftWrap {
+        let recipients = event.tags.public_keys()
+        recipients.sort()
+        recipients.dedup()
+        for key in recipients { if vanished(mut db, key, at)? { return .Rejected(.Vanished) } }
     }
     let address = address_of(event)
     if address is .Some(a) {
@@ -201,7 +234,6 @@ priv fn save_in(mut db: bsqlite.Database, event: nostr.Event, options: Options, 
     let replaced: Vec<Row> = []
     if address is .Some(a) {
         replaced = versions(mut db, a, std.i64.MAX)?
-        let at = as_sql(event.created_at.secs)
         for old in replaced {
             if old.created_at > at || (old.created_at == at && old.id.cmp(event.id.bytes) is .Less) {
                 return .Rejected(.Superseded)
@@ -212,7 +244,7 @@ priv fn save_in(mut db: bsqlite.Database, event: nostr.Event, options: Options, 
         if !apply_deletion(mut db, event)? { return .Rejected(.ForeignDeletion) }
     } else if options.apply_vanish_requests && kind == .RequestToVanish
         && nostr.nip62.applies_to(event.tags, options.relay_url) {
-        vanish(mut db, event.pubkey)?
+        vanish(mut db, event.pubkey, at)?
     }
     if replaced.len() > 1 { remove(mut db, replaced.view_of()[1..])? }
     insert(mut db, event, if replaced.is_empty() { .None } else { .Some(replaced[0]) })?
@@ -227,7 +259,8 @@ priv fn save(mut db: bsqlite.Database, event: nostr.Event, options: Options, now
     let outcome: nostr.Store.Outcome = .Stored
     transaction(mut db) { mut tx =>
         outcome = save_in(mut tx, event, options, now)?
-        outcome.is_stored()
+        // A rejected arrival can confirm a pending deletion.
+        outcome.is_stored() || outcome == .Rejected(.Deleted)
     }?
     outcome
 }
@@ -237,7 +270,7 @@ priv fn delete_matching(mut db: bsqlite.Database, filter: nostr.Filter) -> u64 n
     let count: u64 = 0
     transaction(mut db) { mut tx =>
         if filter == (nostr.Filter {}) {
-            count = count_matching(mut tx, filter)?
+            count = count_where(mut tx, "")?
             run(mut tx, "DELETE FROM event_tags")?
             run(mut tx, "DELETE FROM events")?
         } else {
@@ -253,7 +286,7 @@ priv fn delete_matching(mut db: bsqlite.Database, filter: nostr.Filter) -> u64 n
 /// Deletes every event and every deletion and vanish record.
 priv fn clear_all(mut db: bsqlite.Database) needs { std.sys.Fs } fails { Failure } {
     transaction(mut db) { mut tx =>
-        for table in ["event_tags", "events", "deleted_ids", "deleted_coordinates", "vanished_public_keys"] {
+        for table in ["event_tags", "events", "deleted_ids", "pending_deletions", "deleted_coordinates", "vanished_public_keys", "vanish_cutoffs"] {
             run(mut tx, "DELETE FROM $table")?
         }
         true

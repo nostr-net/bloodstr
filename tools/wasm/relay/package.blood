@@ -2,8 +2,7 @@
 Package {
     name: "wasm_check.relay"
     entry: "wasm_check.relay.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    ffi: Ffi { symbols: ["getpeername"] }
+    caps: [.Clock, .Env, .Fs, .Net, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "nostr", caps: [.Clock, .Random] }
         Dep { name: "nostr.relay", caps: [.Clock, .Fs, .Net, .Random, .Scheduler], allow_ffi: true }

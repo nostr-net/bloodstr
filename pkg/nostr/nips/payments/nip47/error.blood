@@ -16,6 +16,7 @@ pub enum Error {
     /// An event that the wallet of the connection did not author.
     WrongAuthor
     UnsupportedMethod { method: str }
+    MissingInvoice
     UnsupportedEncryption { scheme: str }
     /// The wallet answered with an error.
     Refused(Refusal)
@@ -37,6 +38,7 @@ impl Show for Error {
             .NoRelay => s.push("the URI names no relay")
             .WrongAuthor => s.push("the event is not from the wallet")
             .UnsupportedMethod { method } => s.push("unsupported method `$method`")
+            .MissingInvoice => s.push("a lookup requires an invoice or payment hash")
             .UnsupportedEncryption { scheme } => s.push("unsupported encryption `$scheme`")
             .Refused(refusal) => s.push("the wallet refused: $refusal")
             .WrongResultType { expected, found } => s.push("a result of `$found` instead of `$expected`")

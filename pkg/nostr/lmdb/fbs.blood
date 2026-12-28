@@ -283,6 +283,13 @@ priv fn visit_tags(buf: [u8], mut v: Verifier, at: u64) -> u64 fails { lmdb.Erro
     items - 4
 }
 
+/// The stored ID must agree with the key used to fetch the event.
+priv fn decode_record(buf: [u8], id: [u8]) -> EventView from { buf } fails { lmdb.Error } {
+    let e = decode_event(buf)?
+    if !id_of(e).eq(id) { fail lmdb.Error.Corrupted }
+    e
+}
+
 /// Verifies `buf` and finds the fields of the event; all but `created_at` and `kind` are required.
 priv fn decode_event(buf: [u8]) -> EventView from { buf } fails { lmdb.Error } {
     if buf.len() > std.u32.MAX.to_u64() { fail lmdb.Error.Corrupted }
@@ -385,7 +392,7 @@ priv fn expired_at(e: EventView, now: u64) -> bool {
     let .Some(value) = first_value_of(e, b"expiration") else { return false }
     let .Ok(text) = try std.text.from_utf8_slice(value) else { return false }
     let .Ok(at) = try nostr.Timestamp.parse(text) else { return false }
-    at.secs < now
+    at.secs <= now
 }
 
 priv fn text_of(bytes: [u8]) -> str fails { lmdb.Error } {

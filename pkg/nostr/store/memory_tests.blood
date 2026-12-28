@@ -70,6 +70,62 @@ test "deleting a deletion request has no effect" {
     }
 }
 
+test "a vanish request covers its timestamp but not later events" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let newer = signed_note(keys, "newer", 3)?
+        assert Store.save(newer)? is .Stored
+        let tags = Tags.from_rows([["relay", "ALL_RELAYS"]])?
+        let vanish = Draft { kind: .RequestToVanish, tags, created_at: .Some(Timestamp.from_secs(2)) }.sign(keys)?
+        assert Store.save(vanish)? is .Stored
+        assert Store.event(newer.id)? is .Some(_)
+        assert Store.save(signed_note(keys, "same", 2)?)? == .Rejected(.Vanished)
+        assert Store.save(signed_note(keys, "after", 4)?)? is .Stored
+    }
+}
+
+test "a gift wrap removed by a vanish request cannot come back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let sender = Keys.generate()?
+        defer sender.wipe()
+        let tags = Tags.from_rows([["p", keys.public_key().to_hex()]])?
+        let wrap = Draft { kind: .GiftWrap, tags }.sign(sender)?
+        assert Store.save(wrap)? is .Stored
+        let vanish = Draft { kind: .RequestToVanish, tags: Tags.from_rows([["relay", "ALL_RELAYS"]])? }.sign(keys)?
+        assert Store.save(vanish)? is .Stored
+        assert Store.save(wrap)? == .Rejected(.Vanished)
+    }
+}
+
+test "a deletion cannot remove a request to vanish" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let vanish = Draft { kind: .RequestToVanish, tags: Tags.from_rows([["relay", "wss://other.example"]])? }.sign(keys)?
+        assert Store.save(vanish)? is .Stored
+        let tags = Tags.new()
+        tags.push(vanish.id)
+        assert Store.save(Draft { kind: .Deletion, tags }.sign(keys)?)? is .Stored
+        assert Store.event(vanish.id)? is .Some(_)
+    }
+}
+
+test "expired events do not use up the reconciliation limit" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let lasting = signed_note(keys, "lasting", 1)?
+        let passing = Draft { kind: .TextNote, created_at: .Some(Timestamp.from_secs(2)), tags: Tags.from_rows([["expiration", "3"]])? }.sign(keys)?
+        assert Store.save(lasting)? is .Stored && Store.save(passing)? is .Stored
+        std.time.sleep(std.time.seconds(4))
+        let one = Filter { limit: .Some(1) }
+        assert Store.ids(one)? == [(lasting.id, lasting.created_at)]
+    }
+}
+
 test "the deletion and vanish rules can be turned off" {
     provide { std.sys.Clock.Test, std.sys.Random.Live } {
         provide { Store.MemoryWith(Store.Config { apply_deletions: false, apply_vanish_requests: false }) } {

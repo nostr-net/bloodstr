@@ -69,8 +69,9 @@ test "a relay for one member" {
 - `run(..) { relay => .. }` serves `ws://`; `run_tls(move server, ..)` serves `wss://` with a `tls.TlsServer`.
 - The settings are labels of one record, `Config`: `address`, the public `url`, `auth` (NIP-42), `gift_wraps`, `owner`, `blocked_kinds`, `min_difficulty` (NIP-13), `limits`, `rates` (`ratelimit.Config` per connection and kind of message) and `info`.
 - The body's `Relay` answers `url`, `address`, `clients` and `is_running`, and does `publish` (store and send), `broadcast` (send only), `serve` (a socket upgraded elsewhere) and `shutdown`.
-- Events are kept in the ambient `nostr.Store`.
+- Events are kept in the ambient `nostr.Store`. For NIP-62 requests naming this relay, configure the store with the same `relay_url` as the relay's public `url`. `nostr.Store.Memory` alone applies only global requests (`ALL_RELAYS`). Requests to vanish addressed to this relay are verified and sent to the store regardless of posting privileges.
 - `Policy` decides what is stored and answered. `Policy.Open` accepts everything; a layer that wraps it overrides `write` or `read`.
+- A connection can authenticate up to 64 keys with the same NIP-42 challenge. `Policy.Context.public_key` is the most recent; `context.is_authenticated(key)` checks all of them.
 - The NIP-11 document is served over HTTP on the same port.
 - NIPs 01, 09, 11, 13, 40, 42, 45, 50, 62, 70 and 77. What is deleted, searched or made to vanish is up to the store.
 

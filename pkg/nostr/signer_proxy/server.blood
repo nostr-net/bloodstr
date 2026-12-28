@@ -82,6 +82,7 @@ priv fn reply(content_type: str, move body: str) -> http.Response {
     http.Response.text(200, move body)
         .with_content_type(content_type)
         .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
 }
 
 priv fn forbidden() -> http.Response { http.Response.text(403, "Forbidden") }
@@ -90,8 +91,17 @@ priv fn forbidden() -> http.Response { http.Response.text(403, "Forbidden") }
 priv fn take_pending(proxy: Proxy, now_ns: u64) -> str {
     proxy.requests.with_mutex { mut r =>
         r.polled = .Some(now_ns)
-        let json = "{\"requests\":[${std.text.join(r.outgoing, ",")}]}"
-        r.outgoing.clear()
+        let json = "{\"requests\":["
+        let separator = ""
+        for waiter in mut r.waiting {
+            if now_ns >= waiter.deadline { continue }
+            if std.mem.take(mut waiter.pending) is .Some(request) {
+                json.push(separator)
+                json.push(request)
+                separator = ","
+            }
+        }
+        json.push("]}")
         json
     }
 }

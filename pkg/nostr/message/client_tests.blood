@@ -21,9 +21,16 @@ test "a REQ with a custom kind" {
 
 // Trailing elements are reserved for future extensions.
 test "trailing elements of a client message are ignored" {
-    assert client_parse(r#"["COUNT","sub",{"kinds":[1]},"extra"]"#)? == .Count { subscription_id: client_sub("sub"), filter: client_notes() }
+    assert client_parse(r#"["COUNT","sub",{"kinds":[1]},"extra"]"#)? == .Count { subscription_id: client_sub("sub"), filters: [client_notes()] }
     assert client_parse(r#"["CLOSE","sub",{"extra":true}]"#)? == .Close(client_sub("sub"))
     assert client_parse(r#"["NEG-MSG","sub","deadbeef",1,2]"#)? == .NegMsg { subscription_id: client_sub("sub"), message: "deadbeef" }
+}
+
+test "a COUNT retains every filter in order" {
+    let json = r#"["COUNT","n",{"kinds":[1]},{"kinds":[7]}]"#
+    assert std.json.encode(client_parse(json)?) == json
+    assert (try client_parse(r#"["COUNT","n"]"#)) is .Err(_)
+    assert (try client_parse(r#"["COUNT","n",{},{"kinds":"bad"}]"#)) is .Err(_)
 }
 
 test "every client message survives a round trip" {
@@ -31,7 +38,7 @@ test "every client message survives a round trip" {
     let messages: Vec<ClientMessage> = [
         .Event(event.clone()),
         .Req { subscription_id: client_sub("sub"), filters: [client_notes(), Filter { authors: .Some([event.pubkey]) }] },
-        .Count { subscription_id: client_sub("sub"), filter: client_notes() },
+        .Count { subscription_id: client_sub("sub"), filters: [client_notes()] },
         .Close(client_sub("sub")),
         .Auth(event.clone()),
         .NegOpen { subscription_id: client_sub("sub"), filter: client_notes(), initial_message: "deadbeef" },

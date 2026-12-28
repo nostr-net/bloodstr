@@ -48,7 +48,7 @@ test "a file metadata event is written in the NIP's tag order with the caption a
     file.magnet = .Some("magnet:?xt=urn:btih:1")
     file.blurhash = .Some("LEHV6nWB2yk8")
     file.image = .Some(Preview { url: nostr.Url.parse("https://image.nostr.build/preview.jpg")? })
-    let draft = file.to_draft()
+    let draft = file.to_draft()?
     assert draft.kind == .FileMetadata
     assert draft.content == "about"
     assert draft.tags == nostr.Tags.from_rows([
@@ -84,12 +84,30 @@ test "optional tags that do not parse are skipped" {
     }
 }
 
+test "a file is written with a MIME type and subtype only, and read with what it says" {
+    for mime in ["", "image", "two words", "/jpeg", "image/", "a/b/c", "image/é", "a/b;", "a/b; p=", "a/b; p=\"oops\\"] {
+        let tags = nostr.Tags.from_rows([["url", URL], ["x", HASH], ["m", mime.clone()]])?
+        let file = File.from_tags(tags)?
+        assert file.mime_type == mime
+        assert (try file.to_draft()) is .Err(.InvalidTag { .. })
+    }
+}
+
+test "MIME case normalization preserves parameter values" {
+    let file = example()?
+    file.mime_type = "Multipart/Mixed; boundary=MixedCase"
+    assert file.to_draft()?.tags.value("m") == .Some("multipart/mixed; boundary=MixedCase")
+    file.mime_type = "TEXT/PLAIN; charset=UTF-8; name=\"a;b\""
+    assert File.parse(event_of(file.to_draft()?))?.mime_type == "text/plain; charset=UTF-8; name=\"a;b\""
+}
+
 test "any file survives the round trip" {
     let words = ["", "a", "two words"]
     let url = nostr.Url.parse(URL)?
     let hash = nostr.Sha256Hash.from_hex(HASH)?
     verify.property(name: "nip94_round_trip", trials: 100) { mut t =>
-        let file = File { url: url.clone(), mime_type: words[t.pick(3)].clone(), hash, description: words[t.pick(3)].clone() }
+        let mime_type = ["image/jpeg", "text/plain", "application/ld+json"][t.pick(3)].clone()
+        let file = File { url: url.clone(), mime_type, hash, description: words[t.pick(3)].clone() }
         if t.pick(2) == 1 { file.original_hash = .Some(hash) }
         if t.pick(2) == 1 { file.size = .Some(t.uint_span(0, 1_000_000)) }
         if t.pick(2) == 1 { file.dimensions = .Some(nostr.image.Dimensions { width: t.uint_span(0, 9999), height: t.uint_span(0, 9999) }) }
@@ -98,7 +116,8 @@ test "any file survives the round trip" {
         if t.pick(2) == 1 { file.image = .Some(Preview { url: url.clone(), hash: .Some(hash) }) }
         if t.pick(2) == 1 { file.service = .Some(words[t.pick(3)].clone()) }
         for _ in 0..t.uint_span(0, 3) { file.fallbacks.push(url.clone()) }
-        match try File.parse(event_of(file.to_draft())) {
+        let .Ok(draft) = move (try file.to_draft()) else { return false }
+        match try File.parse(event_of(draft)) {
             .Ok(back) => back == file
             .Err(_) => false
         }

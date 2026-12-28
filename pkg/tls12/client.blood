@@ -49,6 +49,8 @@ pub linear struct Client {
     priv write_seq: u64 = 0
     priv peer_closed: bool = false
     priv closed: bool = false
+    /// First byte of an alert split across records (RFC 5246 §6.2.1).
+    priv alert_level: Option<u8> = .None
     priv warnings: u8 = 0
     priv renegotiations: u8 = 0
 }
@@ -119,7 +121,7 @@ pub fn Client.handshake(mut c: Client, roots: tls.TrustStore, mut rx: std.bytes.
 }
 
 /// After the handshake: opens every whole record in `rx`, appending application data to `plain`.
-/// Bytes after `close_notify` are discarded.
+/// `close_notify` ends writes and queues the reply in `tx`. Later input is discarded.
 pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Error } {
     if !(c.stage is Stage.Connected) { fail Error.Closed }
     let at: u64 = 0
@@ -137,7 +139,12 @@ pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.
             fail e
         }
     }
-    if c.peer_closed { rx.clear() } else { rx.consume(at) }
+    if c.peer_closed {
+        rx.clear()
+        c.close_notify(mut tx)
+    } else {
+        rx.consume(at)
+    }
 }
 
 /// Appends `data` to `tx` as application-data records.
@@ -236,11 +243,21 @@ priv fn Client.open_record(mut c: Client, record: [u8], mut out: std.bytes.Bytes
     }
 }
 
-priv fn Client.on_alert(mut c: Client, alert: [u8]) fails { Error } {
-    if alert.len != 2 { fail Error.Protocol(.Decode) }
-    let level: u8 = alert[0]
-    let code: u8 = alert[1]
-    if level != 1 && level != 2 { fail Error.Protocol(.IllegalParameter) }
+priv fn Client.alerts(mut c: Client, content: [u8]) fails { Error } {
+    if content.len == 0 { fail Error.Protocol(.Decode) }
+    for b in content {
+        if c.alert_level is .Some(level) {
+            c.alert_level = .None
+            c.on_alert(level, b)?
+            if c.peer_closed { break }
+        } else {
+            if b != 1 && b != 2 { fail Error.Protocol(.IllegalParameter) }
+            c.alert_level = .Some(b)
+        }
+    }
+}
+
+priv fn Client.on_alert(mut c: Client, level: u8, code: u8) fails { Error } {
     if code == 0 {
         if !(c.stage is Stage.Connected) { fail Error.Alert(code) }
         c.peer_closed = true
@@ -256,10 +273,10 @@ priv fn Client.handshake_record(mut c: Client, roots: tls.TrustStore, record: [u
     let content: std.bytes.Bytes = std.bytes.Bytes.new()
     c.open_record(record, mut content)?
     if kind == KIND_ALERT {
-        c.on_alert(content.view_of())?
+        c.alerts(content.view_of())?
     } else if kind == KIND_CCS {
         // No message may straddle the key change.
-        if !(c.stage is Stage.ChangeCipherSpec) || !c.inbox.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
+        if !(c.stage is Stage.ChangeCipherSpec) || !c.inbox.is_empty() || c.alert_level.is_some() { fail Error.Protocol(.UnexpectedMessage) }
         if content.len() != 1 || content.view_of()[0] != 1 { fail Error.Protocol(.Decode) }
         let next: Option<Half> = std.mem.replace(mut c.pending, .None)
         drop_half(std.mem.replace(mut c.reading, move next))
@@ -270,9 +287,12 @@ priv fn Client.handshake_record(mut c: Client, roots: tls.TrustStore, record: [u
         let inbox: std.bytes.Bytes = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
         let at: u64 = 0
         while message_len(inbox.view_of()[at..inbox.len()])? is .Some(n) {
-            if c.stage is Stage.Connected { fail Error.Protocol(.UnexpectedMessage) }
             c.on_message(roots, inbox.view_of()[at..at + n], mut tx)?
             at += n
+            if c.stage is Stage.Connected {
+                at += c.hello_requests(inbox.view_of()[at..], mut tx)?
+                break
+            }
         }
         inbox.consume(at)
         c.inbox = inbox
@@ -289,8 +309,6 @@ priv fn message_len(inbox: [u8]) -> Option<u64> fails { Error } {
 
 priv fn Client.data_record(mut c: Client, record: [u8], mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Error } {
     let kind: u8 = record[0]
-    // A handshake message cut by another kind of record is never finished.
-    if kind != KIND_HANDSHAKE && !c.inbox.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
     if kind == KIND_APPDATA {
         c.open_record(record, mut plain)?
         return
@@ -298,23 +316,32 @@ priv fn Client.data_record(mut c: Client, record: [u8], mut tx: std.bytes.Bytes,
     let content: std.bytes.Bytes = std.bytes.Bytes.new()
     c.open_record(record, mut content)?
     if kind == KIND_ALERT {
-        c.on_alert(content.view_of())?
+        c.alerts(content.view_of())?
     } else if kind == KIND_HANDSHAKE {
         if content.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
         c.inbox.push_bytes(content.view_of())
-        // Refused at its first byte, not after up to 64 KiB of it has been collected.
-        if c.inbox.view_of()[0] != HS_HELLO_REQUEST { fail Error.Protocol(.UnexpectedMessage) }
-        while message_len(c.inbox.view_of())? is .Some(n) {
-            // Only HelloRequest may arrive now, and it is declined (RFC 5746 §4.2).
-            if n != 4 || c.inbox.view_of()[0] != HS_HELLO_REQUEST { fail Error.Protocol(.UnexpectedMessage) }
-            if c.renegotiations == RENEGOTIATION_LIMIT { fail Error.Protocol(.UnexpectedMessage) }
-            c.renegotiations += 1
-            if !c.closed { c.push_alert(1, 100, mut tx) }
-            c.inbox.consume(n)
-        }
+        let inbox = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+        let n = c.hello_requests(inbox.view_of(), mut tx)?
+        inbox.consume(n)
+        c.inbox = inbox
     } else {
         fail Error.Protocol(.UnexpectedMessage)
     }
+}
+
+/// After Finished, decline HelloRequest even if it shared the Finished record.
+priv fn Client.hello_requests(mut c: Client, messages: [u8], mut tx: std.bytes.Bytes) -> u64 fails { Error } {
+    let at: u64 = 0
+    while at < messages.len {
+        if messages[at] != HS_HELLO_REQUEST { fail Error.Protocol(.UnexpectedMessage) }
+        if messages.len - at < 4 { break }
+        if std.bytes.load_u24_be(messages, at + 1) != 0 { fail Error.Protocol(.Decode) }
+        if c.renegotiations == RENEGOTIATION_LIMIT { fail Error.Protocol(.UnexpectedMessage) }
+        c.renegotiations += 1
+        if !c.closed { c.push_alert(1, 100, mut tx) }
+        at += 4
+    }
+    at
 }
 
 /// The transcript hash so far.

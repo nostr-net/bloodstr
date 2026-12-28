@@ -1,13 +1,28 @@
 namespace nostr
 
-/// Decodes `text` into `out`; `false` unless it is exactly `out.len()` bytes of hex, in either
-/// case. `out` holds garbage on failure.
-priv fn decode_hex(text: [u8], mut out: [u8]) -> bool {
+/// The digits of `std.enc.HEX_VALUES` without `A` to `F`.
+priv const LOWER_HEX_VALUES: [u8; 256] = lower_hex_values()
+
+priv fn lower_hex_values() -> [u8; 256] {
+    let values = std.enc.HEX_VALUES
+    for digit in 65..71 { values[digit] = 0xFF }
+    values
+}
+
+/// Decodes exactly `out.len()` bytes of hex, accepting either case unless `lowercase` is set.
+/// `out` holds garbage on failure.
+priv fn decode_hex(text: [u8], mut out: [u8], lowercase: bool = false) -> bool {
+    if lowercase { decode_digits(LOWER_HEX_VALUES, text, mut out) } else { decode_digits(std.enc.HEX_VALUES, text, mut out) }
+}
+
+/// `values` gives each byte its digit, or 16 or more if it is none.
+@inline
+priv fn decode_digits(values: [u8; 256], text: [u8], mut out: [u8]) -> bool {
     if text.len() != out.len() * 2 { return false }
     let seen: u8 = 0
     for i in 0..out.len() {
-        let high = std.enc.HEX_VALUES[text[2 * i].to_u64()]
-        let low = std.enc.HEX_VALUES[text[2 * i + 1].to_u64()]
+        let high = values[text[2 * i].to_u64()]
+        let low = values[text[2 * i + 1].to_u64()]
         seen |= high | low
         out[i] = (high << 4) | low
     }
@@ -45,7 +60,7 @@ impl std.Json for Sha256Hash {
     fn from_json(bytes: [u8], mut at: u64) -> Sha256Hash fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Sha256Hash fails { std.json.Bad } {
         let digest: [u8; 32] = [0; 32]
-        json_hex(bytes, mut at, mut digest)?
+        json_hex(bytes, mut at, mut digest, false)?
         Sha256Hash { bytes: digest }
     }
     fn absent() -> Sha256Hash fails { std.json.Bad } { fail json_missing("a SHA-256 digest") }
@@ -70,7 +85,7 @@ impl std.Json for Sha1Hash {
     fn from_json(bytes: [u8], mut at: u64) -> Sha1Hash fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
     fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Sha1Hash fails { std.json.Bad } {
         let digest: [u8; 20] = [0; 20]
-        json_hex(bytes, mut at, mut digest)?
+        json_hex(bytes, mut at, mut digest, false)?
         Sha1Hash { bytes: digest }
     }
     fn absent() -> Sha1Hash fails { std.json.Bad } { fail json_missing("a SHA-1 digest") }

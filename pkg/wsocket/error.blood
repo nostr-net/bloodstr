@@ -9,7 +9,7 @@ pub enum Error {
     InvalidUrl,
     /// The host of a `wss://` URL is neither a DNS name nor an IP literal.
     InvalidServerName { host: str },
-    /// A header of [[Config]] would break the upgrade request.
+    /// A header of [[Config]] or of the upgrade response cannot be used.
     InvalidHeader { name: str },
     Resolve { host: str, cause: std.sys.DnsError },
     /// The name resolved to no IP address.
@@ -43,7 +43,7 @@ pub enum Error {
     MissingHeader { name: str },
     /// `Sec-WebSocket-Accept` does not answer the key that was sent.
     AcceptMismatch,
-    /// The server chose a subprotocol that was not offered, or none although one was.
+    /// The server chose more than one subprotocol or one that was not offered.
     Subprotocol,
     /// The client sent bytes before it had the answer to its upgrade request.
     EarlyData,
@@ -52,6 +52,8 @@ pub enum Error {
     /// A frame from a server was masked.
     Masked,
     ReservedBits,
+    /// The frame length was not minimally encoded or used its reserved high bit.
+    InvalidLength,
     UnknownOpcode { opcode: u8 },
     FragmentedControl,
     /// Control frames carry at most 125 bytes.
@@ -60,7 +62,7 @@ pub enum Error {
     ExpectedContinuation,
     /// A text message or a close reason is not UTF-8.
     InvalidUtf8,
-    /// A Close frame with one byte of payload.
+    /// A one-byte Close payload or an invalid status code.
     InvalidClose,
     FrameAfterClose,
     /// The transport ended without the closing handshake.
@@ -78,7 +80,7 @@ impl std.Show for Error {
             .UnsupportedScheme { scheme } => s.push("unsupported URL scheme $scheme"),
             .InvalidUrl => s.push("invalid host or path in the URL"),
             .InvalidServerName { host } => s.push("invalid TLS server name $host"),
-            .InvalidHeader { name } => s.push("invalid request header $name"),
+            .InvalidHeader { name } => s.push("invalid upgrade header $name"),
             .Resolve { host, cause } => s.push("cannot resolve $host: $cause"),
             .NoAddress { host } => s.push("$host has no addresses"),
             .Io { fault } => s.push("I/O error: $fault"),
@@ -104,6 +106,7 @@ impl std.Show for Error {
             .Unmasked => s.push("unmasked frame from the client"),
             .Masked => s.push("masked frame from the server"),
             .ReservedBits => s.push("reserved bits are set"),
+            .InvalidLength => s.push("invalid frame length encoding"),
             .UnknownOpcode { opcode } => s.push("unknown opcode $opcode"),
             .FragmentedControl => s.push("fragmented control frame"),
             .ControlTooLarge { len } => s.push("control frame of $len bytes, the limit is 125"),

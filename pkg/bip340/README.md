@@ -1,6 +1,6 @@
 # bip340
 
-BIP-340 Schnorr signatures over secp256k1, x-only public keys and x-only ECDH, in pure Blood. Signing takes the auxiliary randomness as an argument, so the package needs no capabilities. A `Keypair` holds the one copy of its secret and has to be wiped with `wipe`. It is unaudited.
+BIP-340 Schnorr signatures over secp256k1, x-only public keys and x-only ECDH, in pure Blood. Signing takes the auxiliary randomness as an argument, so the package needs no capabilities. A `Keypair` holds its own copy of the secret. Wipe each keypair with `wipe`; `from_bytes` leaves the caller's input untouched. It is unaudited.
 
 ## Example
 

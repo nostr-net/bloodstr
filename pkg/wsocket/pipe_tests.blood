@@ -22,6 +22,28 @@ test "a piped connection moves whole messages both ways without blocking" {
     }
 }
 
+test "a pipe stops at end and a queued Close is final" {
+    provide { Sim } {
+        let (c, p) = Conn.piped()
+        defer p.release()
+        assert (try c.queue(.Close(.None))) is .Ok
+        assert (try c.send(.Text("late"))) is .Err(.Closed)
+        c.close()
+        assert p.take() == .Some(.Close(.None))
+        assert p.take() is .None
+
+        let (other, host) = Conn.piped()
+        defer host.release()
+        defer other.abort()
+        host.deliver(.Text("first"))
+        host.end(.Reset)
+        host.deliver(.Text("late"))
+        assert (try other.queue(.Text("late"))) is .Err(.Closed)
+        assert other.recv()? == .Text("first")
+        assert (try other.recv()) is .Err(.Reset)
+    }
+}
+
 test "the end of a piped connection is read after what was delivered" {
     provide { Sim } {
         let (conn, pipe) = Conn.piped()

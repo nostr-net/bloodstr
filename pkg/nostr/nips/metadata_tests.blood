@@ -35,6 +35,17 @@ test "a repeated profile field is refused" {
     assert (try profile(r#"{"name":"a","name":"b"}"#)) is .Err(_)
 }
 
+test "the last of a repeated custom profile field counts" {
+    assert std.json.encode(profile(r#"{"bot":false,"\u0062ot":true}"#)?) == r#"{"bot":true}"#
+}
+
+test "custom fields cannot override named profile fields" {
+    let metadata = Metadata { name: .Some("Alice") }
+    metadata.custom.insert("name", .Str("Bob"))
+    metadata.custom.insert("bot", .Bool(true))
+    assert std.json.encode(metadata) == r#"{"name":"Alice","bot":true}"#
+}
+
 test "a profile travels in a kind 0 event" {
     provide { std.sys.Host } {
         let keys = Keys.generate()?

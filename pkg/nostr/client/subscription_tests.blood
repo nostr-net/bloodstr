@@ -1,6 +1,28 @@
 /// Subscriptions: stored and new events, restoration after reconnections, refusals and limits.
 namespace nostr.client
 
+test "a closed request waiting for authentication ignores stale events and EOSE" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let stale = stray(note(keys, "late")?)
+            script(net, A) { mut r =>
+                r.injected = ["[\"CLOSED\",\"SUB\",\"auth-required: log in\"]", stale.clone()]
+            }?
+            run(relays: [A], auth_timeout: seconds(1)) { client =>
+                provide { Live(client) } {
+                    let found = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert found is .Err(.Failed { failures }) && failures[0].refusal is .Rejected { .. }
+                }
+            }?
+        }
+    }
+}
+
 test "a subscription delivers the stored events, then CaughtUp, then new ones" {
     provide { Virtual } {
         set_date()
@@ -42,7 +64,7 @@ test "an event of an ephemeral kind published by another client arrives" {
                     run(relays: [A]) { other =>
                         provide { Live(other) } {
                             let draft = nostr.Draft { kind, content: "gone in a moment" }
-                            assert nostr.Relays.publish(draft.sign(keys)?)?.is_accepted()
+                            nostr.Relays.publish(draft.sign(keys)?)?
                         }
                     }?
                     assert content_of(next_of(mut sub)?) == "gone in a moment"
@@ -181,7 +203,7 @@ test "subscriptions are restored on a new connection, each once, and events sent
                     run_for(client, seconds(1))?
                     assert status_of(client, A)? == .Disconnected
                     // Waits for the connection, after the restored subscription.
-                    assert nostr.Relays.publish(note(keys, "mine")?)?.is_accepted()
+                    nostr.Relays.publish(note(keys, "mine")?)?
                     // The stored events come again; only the missed one is new.
                     assert content_of(next_of(mut sub)?) == "missed"
                     assert content_of(next_of(mut sub)?) == "mine"
@@ -221,6 +243,40 @@ test "reissuing asks for the stored events again on the same connection" {
                 let frames = frames_of(net, A)?
                 let verbs: Vec<str> = [f[0..6].clone() for f in frames]
                 assert verbs == ["[\"REQ\"", "[\"CLOS", "[\"REQ\"", "[\"CLOS"]
+            }?
+        }
+    }
+}
+
+priv layer Transport.Closing(client: Client, id: u64): Transport needs { Transport } {
+    fn turn(timeout: std.time.Duration) {
+        client.hub.with { h => close_subscription(h, id) }
+        Transport.turn(timeout)
+    }
+    ..
+}
+
+test "unsubscribing during receive wakes the reader and closes the request" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    let start = now()
+                    provide { Transport.Closing(client, sub.id()) } {
+                        provide { Live(client) } {
+                            assert next_of(mut sub)? is .None
+                        }
+                    }
+                    assert now() == start
+                    assert (try sub.next(.Some(now()))) is .Err(.Closed)
+                    run_for(client, seconds(1))?
+                    assert count_frames(net, A, "[\"CLOSE\"")? == 1
+                }
             }?
         }
     }
@@ -394,6 +450,35 @@ test "without a filter check the relay is taken at its word" {
             script(net, A) { mut r => r.injected.push(unasked.clone()) }?
             run(relays: [A], filter_check: .Trust) { client =>
                 provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 1 }
+            }?
+        }
+    }
+}
+
+test "each filter limits its stored matches but not live matches" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let stored = note(keys, "stored")?
+            let extra = note(keys, "extra")?
+            let reaction = nostr.Draft { kind: .Reaction, content: "+" }.sign(keys)?
+            keep_event(net, A, stored)?
+            script(net, A) { mut r => r.injected = [stray(extra), stray(reaction)] }?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let one = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
+                    let none = nostr.Filter { kinds: .Some([.Reaction]), limit: .Some(0) }
+                    let sub = nostr.Relays.subscribe([one, none])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "stored"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    announce_event(net, A, reaction)?
+                    assert content_of(next_of(mut sub)?) == "+"
+                }
             }?
         }
     }

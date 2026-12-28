@@ -83,7 +83,8 @@ pub fn Request.to_draft(r: Request) -> nostr.Draft {
 pub fn Request.authorization(r: Request) -> str needs { nostr.Signer } fails { Error } {
     let event = nostr.Signer.sign(r.to_draft()) catch { e => fail Error.Signer { cause: e } }
     let json = std.json.encode(event)
-    let encoded = std.enc.base64_str(std.bytes.of_str(json), .Standard)
+    if json.len() > MAX_EVENT_SIZE { fail .TooLarge }
+    let encoded = std.enc.base64_str(json, .Standard)
     "$SCHEME $encoded"
 }
 
@@ -93,6 +94,8 @@ pub fn Request.verify(r: Request, header: str, now: nostr.Timestamp) -> nostr.Pu
     let event = decode_header(header)?
     if event.kind != .HttpAuth { fail .WrongKind { found: event.kind } }
 
+    // NIP-98 says "exactly the same". Both sides are compared as normalized URLs: clients sign
+    // `https://host` for the request of `https://host/`.
     let url = event.tags.value("u") ?? fail Error.UrlMismatch
     if (try nostr.Url.parse(url.to_owned())) is .Ok(named) && named == r.url {} else { fail .UrlMismatch }
     if (event.tags.value("method") ?? "") != r.method.as_str() { fail .MethodMismatch }
@@ -112,11 +115,17 @@ pub fn Request.verify(r: Request, header: str, now: nostr.Timestamp) -> nostr.Pu
 
 priv fn decode_header(header: str) -> nostr.Event fails { Error } {
     let space = header.find(" ") catch { _ => fail Error.MalformedHeader }
-    let encoded: view str = header[space + 1..]
-    if header[..space] != SCHEME || encoded.is_empty() { fail .MalformedHeader }
+    // RFC 7235: the scheme is case insensitive and followed by one or more spaces.
+    if !std.text.eq_ignore_ascii_case(header[..space], SCHEME) { fail .MalformedHeader }
+    let at = space + 1
+    while at < header.len() && header.byte(at) == ' ' { at += 1 }
+    if at == header.len() { fail .MalformedHeader }
+    let encoded: view str = header[at..]
     // Bound what the sender controls before Base64 allocates its buffer.
     if encoded.len() > MAX_ENCODED_EVENT_SIZE { fail .TooLarge }
-    let decoded = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) catch {
+    // The example in NIP-98 omits the padding.
+    let alphabet: std.enc.Base64 = if encoded.ends_with("=") { .Standard } else { .StandardNoPad }
+    let decoded = std.enc.base64_decode_vec_with(encoded, alphabet, .Strict) catch {
         std.Malformed { at: _ } => fail Error.MalformedHeader
     }
     if decoded.len() > MAX_EVENT_SIZE { fail .TooLarge }

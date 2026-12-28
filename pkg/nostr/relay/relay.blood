@@ -32,8 +32,10 @@ pub fn Relay.clients(r: Relay) -> u64 { r.hub.with { hub => hub.clients.load(.Se
 pub fn Relay.is_running(r: Relay) -> bool { r.hub.with { hub => hub.running.load(.SeqCst) } }
 
 /// Saves `event` in the relay's store and sends what was stored to the subscriptions. Ephemeral
-/// events are sent and answer `.Rejected(.Ephemeral)`. The policy is not asked.
+/// events answer `.Rejected(.Ephemeral)` and are sent unless they are NIP-42 authentication
+/// events. The policy is not asked.
 pub fn Relay.publish(r: Relay, move event: nostr.Event) -> nostr.Store.Outcome fails { Error } {
+    if !r.is_running() { fail .Closed }
     check(event)?
     let replies = std.sync.Channel.new<Result<nostr.Store.Outcome, Error>>(1)
     let reply = replies.sink()
@@ -54,9 +56,11 @@ pub fn Relay.publish(r: Relay, move event: nostr.Event) -> nostr.Store.Outcome f
 }
 
 /// Sends `event` to the matching subscriptions without saving it, for events that reach a shared
-/// store another way.
+/// store another way. NIP-42 authentication events are never forwarded.
 pub fn Relay.broadcast(r: Relay, move event: nostr.Event) needs { std.sys.Net } fails { Error } {
+    if !r.is_running() { fail .Closed }
     check(event)?
+    if event.kind == .Authentication { return }
     let number = r.hub.with { hub => publication_number(hub) }
     let published = publication(number, move event)
     r.hub.with { hub => fan_in(hub, published) }
@@ -67,17 +71,23 @@ priv fn check(event: nostr.Event) fails { Error } {
     if (try event.verify()) is .Err(cause) { fail .InvalidEvent { cause } }
 }
 
-/// Closes the listener and every connection.
+/// Stops accepting work and asks the connection tasks to close the listener and every connection.
 pub fn Relay.shutdown(r: Relay) needs { std.sys.Net } {
-    r.hub.with { hub =>
-        hub.running.store(false, .SeqCst)
-        for i in 0..hub.links.len() { post(hub, i, .Shutdown) }
-    }
+    r.hub.with { hub => shut_down(hub) }
+}
+
+priv fn shut_down(hub: Hub) needs { std.sys.Net } {
+    hub.running.store(false, .SeqCst)
+    for i in 0..hub.links.len() { post(hub, i, .Shutdown) }
 }
 
 /// Serves a socket whose upgrade to WebSocket was done elsewhere, and returns when it ends.
 /// `buffered` holds bytes already read past the request.
 pub fn Relay.serve(r: Relay, move fd: std.os.Fd, peer: std.sys.SocketAddr, buffered: [u8] = "") needs { std.sys.Net } fails { Error } {
+    if !r.is_running() {
+        std.sys.Net.close_quiet(move fd)
+        fail .Closed
+    }
     if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(cause) {
         std.sys.Net.close_quiet(move fd)
         fail .Events { cause }
@@ -298,9 +308,17 @@ priv fn assemble(config: Config, move bound: Bound, launch: Launch) -> Relay nee
     for i in 0..launch.connection_tasks { send_start(starts[i], Start { hub: hub.share(), index: i }) }
     starts.drain_with { move start => start.release() }
     let link = hub.with { h => share_link(h.links[0]) }
-    post_through(link, .Listen(listener))
+    let ready = std.sync.Channel.new<Option<Error>>(1)
+    post_through(link, .Listen { fd: listener, done: .Caller(ready.sink()) })
     release_link(move link)
-    Relay { hub, url, address }
+    let relay = Relay { hub, url, address }
+    let error = ready.recv() ?? .Some(Error.Closed)
+    ready.release()
+    if error is .Some(e) {
+        quit(move relay)
+        fail e
+    }
+    relay
 }
 
 priv fn join_tasks(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
@@ -345,9 +363,6 @@ priv fn handle_job(hub: Hub, task: u64, connection: u64, serial: u64, mut work: 
     let .Some(taken) = std.mem.replace(mut work, .None) else { return }
     let Work { session, message } = move taken
     let session = session
-    // Read before the store is: what was numbered by now is stored, so a subscription made here
-    // has it from the store and must not get it again when its delivery is still under way.
-    session.horizon = hub.published.load(.SeqCst)
     let out: Vec<Output> = []
     let failure: Option<Error> = match try handle_message(hub.rules, hub.url, mut session, move message, size, mut out) {
         .Ok(_) => .None
@@ -360,7 +375,7 @@ priv fn handle_job(hub: Hub, task: u64, connection: u64, serial: u64, mut work: 
 priv fn store_and_send(hub: Hub, move event: nostr.Event) -> Result<nostr.Store.Outcome, Error>
     needs { nostr.Store, std.sys.Net } {
     if event.kind.is_ephemeral() {
-        broadcast(hub, move event)
+        if event.kind != .Authentication { broadcast(hub, move event) }
         return .Ok(.Rejected(.Ephemeral))
     }
     match try nostr.Store.save(event) {

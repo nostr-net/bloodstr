@@ -105,6 +105,7 @@ priv fn Stream.establish(mut s: Stream, roots: tls.TrustStore, deadline: Option<
     }
     s.send_all(deadline)?
     s.client.receive(mut s.rx, mut s.tx, mut s.plain)?
+    if s.client.is_peer_closed() { send_last(s.fd, mut s.tx) }
 }
 
 /// Reads once from the socket into `rx`: `None` when it would block, `Some(0)` at end of stream.
@@ -187,6 +188,10 @@ pub fn Stream.read(mut s: Stream, mut out: std.bytes.Bytes) -> Flow needs { std.
         let .Some(n) = s.receive_more()? else { return .Blocked }
         if n == 0 { fail Error.Truncated }
         s.client.receive(mut s.rx, mut s.tx, mut out)?
+        if s.client.is_peer_closed() {
+            send_last(s.fd, mut s.tx)
+            if out.len() == mark { return .Ended }
+        }
         if out.len() > mark { return .Moved(out.len() - mark) }
     }
     .Blocked

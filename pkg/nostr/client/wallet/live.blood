@@ -172,11 +172,11 @@ priv fn request_wallet<T: std.Json + nostr.nip47.Answer>(
     // Listening before the request goes out: responses are ephemeral.
     let replies = nostr.Relays.subscribe([filter], .Some(uri.relays)) catch { e => fail unavailable(e) }
     defer replies.close()
-    let receipt = nostr.Relays.publish(event, .Some(uri.relays)) catch { e => fail unavailable(e) }
-    if !may_have_arrived(receipt) { fail .Unavailable { reason: "no relay took the request" } }
-    let deadline = std.sys.Clock.now().saturating_add(config.timeout.ns.to_u64())
+    let sent = publish_request(event, uri.relays) catch { e => fail unavailable(e) }
+    if !sent { fail .Unavailable { reason: "no relay took the request" } }
+    let deadline = std.sys.Clock.now().saturating_add(nanoseconds(config.timeout))
     loop {
-        let found = next_event(replies.id(), deadline) catch { e => fail unavailable(e) }
+        let found = next_event(replies.id(), deadline) catch { _ => fail Wallet.Error.TimedOut }
         let .Some(response) = move found else { fail .TimedOut }
         if response.pubkey != uri.wallet || !answers_request(response, event.id, uri.secret.public_key()) { continue }
         let read = nostr.nip47.Response.parse<T>(uri, response, cipher) catch { _ => fail Wallet.Error.BadResponse }

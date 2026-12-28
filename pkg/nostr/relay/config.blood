@@ -10,7 +10,7 @@ pub struct Config {
     pub url: Option<nostr.RelayUrl> = .None
     pub auth: Auth = .OnDemand
     pub gift_wraps: GiftWraps = .Anyone
-    /// Accept only events this key wrote or is tagged in.
+    /// Accept only events this key wrote or is tagged in, apart from NIP-62 requests to this relay.
     pub owner: Option<nostr.PublicKey> = .None
     /// Refused besides the kinds that mean nothing on their own: seals, zap requests and the
     /// authentication events of NIP-42, NIP-98 and Blossom.
@@ -66,7 +66,7 @@ pub struct Limits {
     pub max_subscription_bytes: u64 = 1_048_576
     /// Longest subscription ID in UTF-8 bytes.
     pub max_subscription_id_bytes: u64 = 250
-    /// Filters in one `REQ`.
+    /// Filters in one `REQ` or `COUNT`.
     pub max_filters: u64 = 20
     /// Stored events one filter is answered with.
     pub max_results: u64 = 500
@@ -94,6 +94,7 @@ pub struct Rates {
 /// What the tasks and workers of a running relay read of its [[Config]].
 priv struct Rules {
     auth: Auth
+    challenge_on_connect: bool
     gift_wraps: GiftWraps
     owner: Option<nostr.PublicKey>
     blocked_kinds: Vec<nostr.Kind>
@@ -104,7 +105,9 @@ priv struct Rules {
 }
 
 priv fn rules_of(config: Config) -> Rules {
+    let advertised = config.info.limitation is .Some(limits) && limits.auth_required == .Some(true)
     Rules {
+        challenge_on_connect: config.auth is .ReadAndWrite || advertised,
         auth: config.auth, gift_wraps: config.gift_wraps, owner: config.owner,
         blocked_kinds: config.blocked_kinds.clone(), min_difficulty: config.min_difficulty,
         limits: config.limits.clone(), rates: config.rates.clone(), handshake_delay: config.handshake_delay,

@@ -74,7 +74,7 @@ priv fn probe_key(t: ReadTxn, db: OrderedDb, key: str) fails { Error } {
 /// The handle of the named database, of either kind.
 priv fn any_db(t: ReadTxn, name: str) -> OrderedDb fails { Error } {
     let .Some((slot, tree)) = find_db(t, name)? else { fail .DatabaseNotFound }
-    if (tree.flags & MD_DUPSORT) != 0 { multi(slot, tree)?.ordered() } else { single(slot, tree)?.ordered() }
+    if (tree.flags & MD_DUPSORT) != 0 { multi(t, slot, tree)?.ordered() } else { single(t, slot, tree)?.ordered() }
 }
 
 /// Calls every cursor operation and reads, ignoring which pairs and errors come back.
@@ -241,8 +241,52 @@ priv fn corrupt_cases(path: str, from: u64, to: u64) needs { std.sys.Fs, std.sys
     for seed in from..to { damaged_run(path, clean.view_of(), seed)? }
 }
 
-test "random damage to a data file yields errors, never a trap" {
-    provide { std.sys.Host } { with_dir { path => corrupt_cases(path, 0, 1000)? }? }
+// In parts of a hundred seeds: one test with all of them runs into the time limit on a loaded
+// machine.
+priv fn random_damage(from: u64) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Error }
+{
+    with_dir { path => corrupt_cases(path, from, from + 100)? }?
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 0)" {
+    provide { std.sys.Host } { random_damage(0)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 100)" {
+    provide { std.sys.Host } { random_damage(100)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 200)" {
+    provide { std.sys.Host } { random_damage(200)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 300)" {
+    provide { std.sys.Host } { random_damage(300)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 400)" {
+    provide { std.sys.Host } { random_damage(400)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 500)" {
+    provide { std.sys.Host } { random_damage(500)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 600)" {
+    provide { std.sys.Host } { random_damage(600)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 700)" {
+    provide { std.sys.Host } { random_damage(700)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 800)" {
+    provide { std.sys.Host } { random_damage(800)? }
+}
+
+test "random damage to a data file yields errors, never a trap (seeds from 900)" {
+    provide { std.sys.Host } { random_damage(900)? }
 }
 
 // Deterministic damage: each case patches one field of a healthy file.
@@ -330,6 +374,21 @@ test "a meta page with the largest transaction id is not used" {
     }
 }
 
+priv fn highest_valid_id(mut data: Vec<u8>) {
+    put_u64(mut data, 4096 + 144, MAX_TXNID)
+}
+
+test "a writer cannot commit an unreadable transaction id" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, highest_valid_id) { env =>
+                assert env.info()?.last_txn == MAX_TXNID
+                assert (try put_one(env, "p", "new", "value")) is .Err(.Corrupted)
+            }?
+        }?
+    }
+}
+
 priv fn clear_main(mut w: WriteTxn) {
     let root = w.as_read().main_db()
     assert (try w.clear(root)) is .Err(.Corrupted)
@@ -403,6 +462,24 @@ priv fn wild_leaf2_room(mut data: Vec<u8>) {
     }
 }
 
+priv fn branch_sub_page(mut data: Vec<u8>) {
+    let (at, _) = sub_page_at(data) ?? (0, 0)
+    put_u16(mut data, at + 10, P_BRANCH.to_u64())
+}
+
+test "a duplicate sub-page must be a leaf" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, branch_sub_page) { env =>
+                env.read { t =>
+                    let d = t.open_multi_db("d")?
+                    assert (try read_few(t, d)) is .Err(.Corrupted)
+                }?
+            }?
+        }?
+    }
+}
+
 priv fn delete_fixed(mut w: WriteTxn) fails { Error } {
     let f = w.as_read().open_multi_db("f")?
     for i in 0u64..2000 { assert w.delete_value(f, "many", value8((i * 7) % 2000))? }
@@ -413,6 +490,26 @@ test "a LEAF2 page with impossible free space is still rebalanced" {
     provide { std.sys.Host } {
         with_dir { path =>
             broken(path, wild_leaf2_room) { env => env.write { mut w => delete_fixed(mut w)? }? }?
+        }?
+    }
+}
+
+priv fn erase_dup_root(mut data: Vec<u8>) {
+    let at = record_at(data, "f") ?? 0
+    let (sub, _) = node_at(data, get_u64(data, at + 40), "many") ?? (0, 0)
+    put_u64(mut data, sub + 40, NO_PAGE)
+}
+
+test "adding to a duplicate tree without a root reports corruption" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, erase_dup_root) { env =>
+                let result: Result<(), Error> = try env.write { mut w =>
+                    let f = w.as_read().open_multi_db("f")?
+                    w.put(f, "many", be(2001))?
+                }
+                assert result is .Err(.Corrupted)
+            }?
         }?
     }
 }
@@ -456,6 +553,23 @@ test "a sub-page without values is refused" {
     provide { std.sys.Host } {
         with_dir { path =>
             broken(path, empty_sub_page) { env => env.read { t => expect_empty_values_refused(t)? }? }?
+        }?
+    }
+}
+
+priv fn shorten_run(mut data: Vec<u8>) {
+    for pg in 2..data.len() / 4096 {
+        if page_flags(data[pg * 4096..]) == P_OVERFLOW { patch(mut data, pg * 4096 + 12, 1, 4) }
+    }
+}
+
+test "a value cannot extend past its overflow run" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, shorten_run) { env =>
+                let result: Result<str, Error> = try read_one(env, "p", "big")
+                assert result is .Err(.Corrupted)
+            }?
         }?
     }
 }

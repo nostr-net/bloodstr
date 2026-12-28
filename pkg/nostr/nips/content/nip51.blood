@@ -7,7 +7,7 @@
 namespace nostr.nip51
 
 /// A list or set of any kind. The entries are tags, in the order they were added.
-@derive(Eq, Show)
+@derive(Eq)
 pub struct List {
     pub kind: nostr.Kind
     /// The tags of the event, a set's `d`, `title`, `image` and `description` among them.
@@ -16,24 +16,47 @@ pub struct List {
     pub private: nostr.Tags = nostr.Tags.new()
 }
 
+impl Show for List {
+    fn show(x: List, mut s: str) {
+        s.push("List { kind: ${x.kind}, public: ${x.public}, private: <REDACTED> }")
+    }
+}
+
+priv fn check_identifier(kind: nostr.Kind, tags: nostr.Tags) fails { nostr.Signer.Error } {
+    if !kind.is_addressable() { return }
+    let .Some(identifier) = tags.identifier() else { fail nostr.Signer.Error.Failed { cause: .MissingTag { name: "d" } } }
+    if kind.to_u16() == 30007 && (try nostr.Kind.parse(identifier)).is_err() {
+        fail nostr.Signer.Error.Failed { cause: .InvalidTag { name: "d" } }
+    }
+}
+
 /// Encrypts the private entries with NIP-44; without any, the content stays empty.
 pub fn List.to_draft(list: List) -> nostr.Draft needs { nostr.Signer } fails { nostr.Signer.Error } {
+    check_identifier(list.kind, list.public)?
     let content = ""
     if !list.private.is_empty() {
-        content = nostr.Signer.encrypt(nostr.Signer.public_key()?, std.json.encode(list.private), .Nip44)?
+        let author = nostr.Signer.public_key()?
+        let plaintext = std.json.encode(list.private)
+        defer plaintext.zeroize()
+        content = nostr.Signer.encrypt(author, plaintext, .Nip44)?
     }
     nostr.Draft { kind: list.kind, content, tags: list.public.clone() }
 }
 
-/// Reads a list of the signer's user and decrypts its private entries, NIP-44 or the older NIP-04.
+/// Verifies an encrypted list and its author before decrypting with NIP-44 or the older NIP-04.
 pub fn List.parse(event: nostr.Event) -> List needs { nostr.Signer } fails { nostr.Signer.Error, std.json.Bad } {
-    let list = List { kind: event.kind, public: event.tags.clone() }
+    let private = nostr.Tags.new()
     if !event.content.is_empty() {
+        event.verify() catch { e => fail nostr.Signer.Error.Failed { cause: e } }
+        if event.pubkey != nostr.Signer.public_key()? {
+            fail nostr.Signer.Error.Rejected { reason: "private list belongs to another user" }
+        }
         let cipher: nostr.Cipher = if event.content.contains("?iv=") { .Nip04 } else { .Nip44 }
         let plaintext = nostr.Signer.decrypt(event.pubkey, event.content, cipher)?
-        list.private = std.json.decode<nostr.Tags>(plaintext)?
+        defer plaintext.zeroize()
+        private = std.json.decode<nostr.Tags>(plaintext)?
     }
-    list
+    List { kind: event.kind, public: event.tags.clone(), private }
 }
 
 /// The entries that are no `p`, `e`, `a` or `d` tag of NIP-01.
@@ -69,7 +92,7 @@ impl nostr.ToTag for Tag {
             }
             .Word(word) => {
                 w.push("word")
-                w.push(word)
+                w.push(unicode.lowercase(word))
             }
         }
     }

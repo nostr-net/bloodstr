@@ -113,12 +113,9 @@ pub fn RelayMessage.Prefix.as_str(p: RelayMessage.Prefix) -> view str {
     }
 }
 
-/// Whether the text is not empty and has no ASCII whitespace.
+/// Whether the text is not empty and has no whitespace.
 priv fn is_single_word(word: str) -> bool {
-    for i in 0..word.len() {
-        let c = word.byte(i)
-        if c == ' ' || (c >= 9 && c <= 13 && c != 11) { return false }
-    }
+    for c in word.chars() { if std.text.is_whitespace(c) { return false } }
     !word.is_empty()
 }
 
@@ -131,10 +128,7 @@ priv fn read_count(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
     let first = true
     while json_more(bytes, mut at, '}', first)? {
         first = false
-        let p = json_pull(bytes[at..])
-        let key = p.read_str_raw()?
-        at += p.offset()
-        json_open(bytes, mut at, ':')?
+        let key = json_key(bytes, mut at)?
         if std.json.key_eq(key, "count") {
             if count.is_some() { fail json_duplicate(at, "count") }
             at = std.json.skip_ws(bytes, at)
@@ -143,7 +137,7 @@ priv fn read_count(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
             std.json.skip_value(bytes, mut at)?
         }
     }
-    count ?? fail json_missing("count")
+    count ?? fail json_missing("count", at)
 }
 
 /// Elements after the known ones are ignored when decoding.

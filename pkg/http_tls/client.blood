@@ -9,7 +9,9 @@ namespace http_tls
 
 /// An `http.Client`: TLS 1.3 or 1.2 as the server speaks, server certificates checked against
 /// `roots`, or with `.None` against the system's anchors, loaded at the first `https://` request.
-/// HTTP/1.1 connections are kept per origin for 90 s and reused. It follows no redirects itself:
+/// HTTP/1.1 connections are kept per origin for 90 s and reused by GET, HEAD, OPTIONS and TRACE,
+/// which are sent once more when the server has dropped the connection. Other methods, and requests
+/// with `Connection: close`, get a new connection and are sent once. It follows no redirects itself:
 /// stack `http.Client.Redirects(http.RedirectConfig {})` on it.
 ///
 /// Cleartext `http://` and private addresses are allowed. A request body gets the default

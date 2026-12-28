@@ -15,7 +15,7 @@ pub enum Error {
     NoRelays
     /// More than one `P` tag.
     MultipleSenders { count: u64 }
-    /// A `P` tag that does not name the provider.
+    /// A `P` tag that does not name the provider on a request or the sender on a receipt.
     SenderMismatch
     /// The amount is not the one asked for, in millisatoshis; `found` is `.None` without one.
     AmountMismatch { expected: u64, found: Option<u64> }
@@ -36,7 +36,7 @@ impl Show for Error {
             .MultipleEvents { count } => s.push("$count `e` tags, a zap request has at most one")
             .NoRelays => s.push("the zap request names no relay")
             .MultipleSenders { count } => s.push("$count `P` tags, a zap request has at most one")
-            .SenderMismatch => s.push("the `P` tag does not name the provider")
+            .SenderMismatch => s.push("the `P` tag names the wrong key")
             .AmountMismatch { expected, found } => match found {
                 .Some(amount) => s.push("an amount of $amount msat instead of $expected")
                 .None => s.push("no amount instead of $expected msat")
@@ -79,10 +79,12 @@ impl nostr.ToTag for RelaysTag {
     }
 }
 
-pub fn ZapRequest.to_draft(r: ZapRequest) -> nostr.Draft {
+pub fn ZapRequest.to_draft(r: ZapRequest) -> nostr.Draft fails { nostr.Error, Error } {
+    if r.relays.is_empty() { fail Error.NoRelays }
+    if r.address is .Some(address) && !address.is_valid() { fail nostr.Error.InvalidAddress }
     let tags = nostr.Tags.new()
     tags.push(r.recipient)
-    if !r.relays.is_empty() { tags.push(RelaysTag { relays: r.relays.view_of() }) }
+    tags.push(RelaysTag { relays: r.relays.view_of() })
     if r.event_id is .Some(id) { tags.push(id) }
     if r.address is .Some(address) { tags.push(address) }
     if r.amount is .Some(amount) {
@@ -146,6 +148,16 @@ priv fn count_tags(event: nostr.Event, name: str) -> u64 {
 /// The checks an LNURL server makes before issuing an invoice (Appendix D). `amount` is that of the
 /// callback's `amount` parameter, `provider` the key that will sign the receipt.
 pub fn ZapRequest.check(event: nostr.Event, amount: u64, provider: nostr.PublicKey) -> ZapRequest fails { nostr.Error, Error } {
+    let request = checked_request(event, provider)?
+    if request.relays.is_empty() { fail Error.NoRelays }
+    if request.amount is .Some(tagged) && tagged != amount {
+        fail Error.AmountMismatch { expected: amount, found: .Some(tagged) }
+    }
+    request
+}
+
+/// What has to hold of a request both before it is paid and when its receipt is counted.
+priv fn checked_request(event: nostr.Event, provider: nostr.PublicKey) -> ZapRequest fails { nostr.Error, Error } {
     if event.kind != .ZapRequest { fail nostr.Error.WrongKind { expected: .ZapRequest, found: event.kind } }
     event.verify()?
     let recipients = count_tags(event, "p")
@@ -154,6 +166,9 @@ pub fn ZapRequest.check(event: nostr.Event, amount: u64, provider: nostr.PublicK
     if events > 1 { fail Error.MultipleEvents { count: events } }
     let senders = count_tags(event, "P")
     if senders > 1 { fail Error.MultipleSenders { count: senders } }
+    for name in ["a", "amount", "lnurl"] {
+        if count_tags(event, name) > 1 { fail nostr.Error.InvalidTag { name: name.clone() } }
+    }
     // `parse` skips what it cannot read; here a bad field refuses the request.
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
@@ -162,16 +177,12 @@ pub fn ZapRequest.check(event: nostr.Event, amount: u64, provider: nostr.PublicK
             "e" => { let _ = tag.event_id(1)? }
             "a" => { let _ = tag.address(1)? }
             "P" => if tag.public_key(1)? != provider { fail Error.SenderMismatch }
-            "amount" => {
-                let tagged = tag.number(1)?
-                if tagged != amount { fail Error.AmountMismatch { expected: amount, found: .Some(tagged) } }
-            }
+            "amount" => { let _ = tag.number(1)? }
+            "lnurl" => { let _ = tag.field(1)? }
             _ => {}
         }
     }
-    let request = ZapRequest.parse(event)?
-    if request.relays.is_empty() { fail Error.NoRelays }
-    request
+    ZapRequest.parse(event)?
 }
 
 /// What a wallet's LNURL server publishes (kind 9735) once the invoice of a zap request is paid.
@@ -218,17 +229,25 @@ pub fn ZapReceipt.parse(event: nostr.Event) -> ZapReceipt fails { nostr.Error } 
 /// the `nostrPubkey` of the recipient's LNURL server. Returns the request: its author sent the zap.
 pub fn ZapReceipt.check(event: nostr.Event, provider: nostr.PublicKey, lnurl: Option<str> = .None) -> nostr.Event
     fails { nostr.Error, Error, std.json.Bad } {
-    let receipt = ZapReceipt.parse(event)?
     if event.pubkey != provider { fail Error.WrongProvider }
     event.verify()?
-    let request = receipt.request()?
-    request.verify()?
-    let zap = ZapRequest.parse(request)?
-    if (event.tags.value("p") ?? "") != (request.tags.value("p") ?? "") { fail Error.RecipientMismatch }
-    if zap.amount is .Some(expected) {
-        let found = invoice_amount(receipt.bolt11)?
-        if found != .Some(expected) { fail Error.AmountMismatch { expected, found } }
+    let receipt = ZapReceipt.parse(event)?
+    for name in ["bolt11", "description", "P", "a", "e"] {
+        if count_tags(event, name) > 1 { fail nostr.Error.InvalidTag { name: name.clone() } }
     }
+    let request = receipt.request()?
+    let zap = checked_request(request, provider)?
+    if count_tags(event, "p") != 1 || event.tags.value("p") != request.tags.value("p") { fail Error.RecipientMismatch }
+    // A receipt must not move the zap to another target. Some providers copy no `a` tag, so one
+    // that is missing is no reason to drop the zap.
+    for name in ["e", "a"] {
+        if event.tags.find(name).is_some() && event.tags.value(name) != request.tags.value(name) {
+            fail nostr.Error.InvalidTag { name: name.clone() }
+        }
+    }
+    if event.tags.find("P") is .Some(tag) && tag.public_key(1)? != request.pubkey { fail Error.SenderMismatch }
+    let found = invoice_amount(receipt.bolt11)?
+    if zap.amount is .Some(expected) && found != .Some(expected) { fail Error.AmountMismatch { expected, found } }
     if lnurl is .Some(expected) {
         if zap.lnurl is .Some(made_for) && made_for != expected { fail Error.LnurlMismatch }
     }
@@ -241,35 +260,40 @@ pub fn invoice_amount(bolt11: str) -> Option<u64> fails { Error } {
     let text: [u8] = bolt11
     let separator = text.len()
     while separator > 0 && text[separator - 1] != '1' { separator -= 1 }
-    if separator < 3 || text[0] | 32 != 'l' || text[1] | 32 != 'n' { fail .InvalidInvoice }
+    if separator < 5 || separator == text.len() { fail .InvalidInvoice }
     let end = separator - 1
-    // The currency comes first; the amount starts at the first digit.
-    let at: u64 = 2
-    while at < end && !std.text.is_ascii_digit(text[at]) { at += 1 }
-    if at == end { return .None }
-    let number: u64 = 0
-    while at < end && std.text.is_ascii_digit(text[at]) {
-        let shifted = number.checked_mul(10) catch { _ => fail Error.InvalidInvoice }
-        number = shifted.checked_add((text[at] - '0').to_u64()) catch { _ => fail Error.InvalidInvoice }
-        at += 1
+    let at: u64 = 0
+    while at < end && std.text.is_ascii_alpha(text[at]) { at += 1 }
+    let prefix: view str = bolt11[..at]
+    if !std.text.eq_ignore_ascii_case(prefix, "lnbc") && !std.text.eq_ignore_ascii_case(prefix, "lntb")
+        && !std.text.eq_ignore_ascii_case(prefix, "lntbs") && !std.text.eq_ignore_ascii_case(prefix, "lnbcrt") {
+        fail .InvalidInvoice
     }
+    if at == end { return .None }
+    if !std.text.is_ascii_digit(text[at]) || text[at] == '0' { fail .InvalidInvoice }
     // Millisatoshis per unit of each multiplier; a whole bitcoin without one.
     let unit: u64 = 100_000_000_000
-    if at < end {
-        match text[at] | 32 {
+    if !std.text.is_ascii_digit(text[end - 1]) {
+        end -= 1
+        match text[end] | 32 {
             'm' => unit = 100_000_000
             'u' => unit = 100_000
             'n' => unit = 100
-            // A picobitcoin is a tenth of a millisatoshi.
             'p' => {
-                if at + 1 != end || number % 10 != 0 { fail .InvalidInvoice }
-                return .Some(number / 10)
+                // A picobitcoin is a tenth of a millisatoshi. Divide before parsing to avoid overflow.
+                if text[end - 1] != '0' { fail .InvalidInvoice }
+                end -= 1
+                unit = 1
             }
             _ => fail .InvalidInvoice
         }
-        at += 1
     }
-    if at != end { fail .InvalidInvoice }
+    let number: u64 = 0
+    for i in at..end {
+        if !std.text.is_ascii_digit(text[i]) { fail .InvalidInvoice }
+        let shifted = number.checked_mul(10) catch { _ => fail Error.InvalidInvoice }
+        number = shifted.checked_add((text[i] - '0').to_u64()) catch { _ => fail Error.InvalidInvoice }
+    }
     .Some(number.checked_mul(unit) catch { _ => fail Error.InvalidInvoice })
 }
 

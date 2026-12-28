@@ -12,6 +12,8 @@ priv fn walk(t: lmdb.ReadTxn, db: lmdb.Db, prefix: Prefix, since: u64, until: u6
     let from: Vec<u8> = key.view_of().to_vec()
     start_key(mut key, prefix, since)
     key.resize(key.len() + 32, 0xff)
+    // The upper bound is exclusive. Include even the all-ones ID at `since`.
+    key.push_byte(0)
     let cursor = t.cursor(db, from: .Some(move from), to: .Some(key.into_vec()))
     defer cursor.close()
     while cursor.next(t)? is .Some(entry) {
@@ -22,7 +24,7 @@ priv fn walk(t: lmdb.ReadTxn, db: lmdb.Db, prefix: Prefix, since: u64, until: u6
 /// The stored event with this ID.
 priv fn load(t: lmdb.ReadTxn, dbs: Dbs, id: [u8]) -> Option<EventView> from { t } fails { lmdb.Error } {
     let .Some(bytes) = t.get(dbs.events, id)? else { return .None }
-    .Some(decode_event(bytes)?)
+    .Some(decode_record(bytes, id)?)
 }
 
 /// The event an index entry points at.
@@ -61,12 +63,9 @@ priv fn each_version(t: lmdb.ReadTxn, dbs: Dbs, address: nostr.Address, until: u
 priv struct Hit {
     id: nostr.EventId
     created_at: u64
-    expired: bool
 }
 
-priv fn hit_of(e: EventView, now: u64) -> Hit {
-    Hit { id: event_id_of(e), created_at: e.created_at, expired: now != 0 && expired_at(e, now) }
-}
+priv fn hit_of(e: EventView) -> Hit { Hit { id: event_id_of(e), created_at: e.created_at } }
 
 /// Newest first, then by ID.
 priv fn hit_order(a: Hit, b: Hit) -> std.Ordering {
@@ -78,10 +77,14 @@ priv fn hit_order(a: Hit, b: Hit) -> std.Ordering {
 /// the newest `query.limit`.
 priv struct Search {
     query: Query
-    /// Time before which an event counts as expired; 0 marks none.
+    /// Events that expired before this time are no match; 0 keeps them all.
     now: u64
     since: u64
     out: Vec<Hit>
+}
+
+priv fn is_hit(search: Search, e: EventView) -> bool {
+    matches(search.query, e) && !(search.now != 0 && expired_at(e, search.now))
 }
 
 /// Walks one index for up to `query.limit` matches; `visit` stops early when `one` of them is
@@ -93,9 +96,9 @@ priv fn scan(t: lmdb.ReadTxn, dbs: Dbs, mut search: Search, db: lmdb.Db, prefix:
     walk(t, db, prefix, search.since, search.query.until) { id =>
         let e = indexed(t, dbs, id)?
         if e.created_at < search.since { false }
-        else if !matches(search.query, e) { true }
+        else if !is_hit(search, e) { true }
         else {
-            search.out.push(hit_of(e, search.now))
+            search.out.push(hit_of(e))
             count += 1
             if count >= search.query.limit { search.since = std.num.max(search.since, e.created_at) }
             count < search.query.limit && !one
@@ -104,7 +107,7 @@ priv fn scan(t: lmdb.ReadTxn, dbs: Dbs, mut search: Search, db: lmdb.Db, prefix:
 }
 
 /// The events matching `filter`, newest first then by ID, without duplicates, at most its limit.
-/// Hits older than `now` by their expiration tag are marked.
+/// Events that expired before `now` are left out, before the limit counts.
 priv fn select(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> Vec<Hit> fails { lmdb.Error } {
     let query = compile(filter)
     if matches_nothing(query) { return [] }
@@ -122,7 +125,7 @@ priv fn select(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> Vec
     match (search.query.ids.clone(), search.query.authors.clone(), search.query.kinds.clone()) {
         (.Some(ids), _, _) => {
             for id in ids {
-                if load(t, dbs, id.bytes)? is .Some(e) && matches(search.query, e) { search.out.push(hit_of(e, now)) }
+                if load(t, dbs, id.bytes)? is .Some(e) && is_hit(search, e) { search.out.push(hit_of(e)) }
             }
         }
         (.None, .Some(authors), .Some(kinds)) => {
@@ -210,18 +213,46 @@ priv fn all_replaceable(kinds: [u16]) -> bool {
     true
 }
 
-priv fn count_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter) -> u64 fails { lmdb.Error } {
+/// Whether the record of the event `id` is expired at `now`. Only one that holds the name of the
+/// tag is decoded.
+priv fn expired_record(record: [u8], id: [u8], now: u64) -> bool fails { lmdb.Error } {
+    let at: u64 = 1
+    loop {
+        at = std.bytes.find_byte(record, at, record.len(), 'x')
+        if at + 9 > record.len() { return false }
+        if std.bytes.eq(record[at - 1..at + 9], b"expiration") { break }
+        at += 1
+    }
+    expired_at(decode_record(record, id)?, now)
+}
+
+/// How many stored events are expired at `now`.
+priv fn expired_total(t: lmdb.ReadTxn, dbs: Dbs, now: u64) -> u64 fails { lmdb.Error } {
+    let cursor = t.cursor(dbs.events)
+    defer cursor.close()
+    let count: u64 = 0
+    while cursor.next(t)? is .Some(entry) {
+        // The other keys of the main database are the names of the named ones.
+        if entry.key.len() == 32 && expired_record(entry.value, entry.key, now)? { count += 1 }
+    }
+    count
+}
+
+priv fn count_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> u64 fails { lmdb.Error } {
     let by_time_only = filter.ids is .None && filter.authors is .None && filter.kinds is .None
         && filter.search is .None && filter.tags.is_empty()
-    if !by_time_only { return select(t, dbs, filter, 0)?.len() }
+    if !by_time_only { return select(t, dbs, filter, now)?.len() }
     let limit = filter.limit ?? std.u64.MAX
-    // With no bound at all the size of the index is the answer.
-    if filter.since is .None && filter.until is .None { return std.num.min(t.len(dbs.ci)?, limit) }
+    // With no bound at all it is the size of the index less the expired events.
+    if filter.since is .None && filter.until is .None {
+        return std.num.min(t.len(dbs.ci)? - expired_total(t, dbs, now)?, limit)
+    }
     let query = compile(filter)
     let count: u64 = 0
     if limit > 0 && query.since <= query.until {
-        walk(t, dbs.ci, .Time, query.since, query.until) { _ =>
-            count += 1
+        walk(t, dbs.ci, .Time, query.since, query.until) { id =>
+            let .Some(record) = t.get(dbs.events, id)? else { fail lmdb.Error.Corrupted }
+            if !expired_record(record, id, now)? { count += 1 }
             count < limit
         }?
     }
@@ -234,13 +265,15 @@ priv fn status_of(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId) -> nostr.Store.S
     .Unknown
 }
 
-priv fn event_of(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId) -> Option<nostr.Event> fails { lmdb.Error } {
+/// The stored event with this ID, unless it is expired at `now`.
+priv fn event_of(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId, now: u64) -> Option<nostr.Event> fails { lmdb.Error } {
     let .Some(e) = load(t, dbs, id.bytes)? else { return .None }
+    if expired_at(e, now) { return .None }
     .Some(to_event(e)?)
 }
 
-priv fn events_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter) -> Vec<nostr.Event> fails { lmdb.Error } {
-    let hits = select(t, dbs, filter, 0)?
+priv fn events_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> Vec<nostr.Event> fails { lmdb.Error } {
+    let hits = select(t, dbs, filter, now)?
     let out: Vec<nostr.Event> = Vec.with_capacity(hits.len())
     for hit in hits { out.push(to_event(indexed(t, dbs, hit.id.bytes)?)?) }
     out
@@ -251,5 +284,5 @@ priv fn ids_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: nostr.Times
     fails { lmdb.Error }
 {
     let hits = select(t, dbs, filter, now.secs)?
-    [(hit.id, nostr.Timestamp.from_secs(hit.created_at)) for hit in hits if !hit.expired]
+    [(hit.id, nostr.Timestamp.from_secs(hit.created_at)) for hit in hits]
 }

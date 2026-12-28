@@ -21,17 +21,27 @@ priv enum Reply {
     Lead
 }
 
+priv struct Waiter {
+    ticket: u64
+    sink: std.sync.Sink<Reply>
+}
+
+priv fn release_waiter(move waiter: Waiter) {
+    let Waiter { ticket: _, sink } = move waiter
+    sink.release()
+}
+
 /// Writes waiting for the current commit to end. `ops` and `replies` run in parallel.
 priv struct Queue {
     /// Whether some caller is committing or about to.
     busy: bool
     ops: Vec<Op>
-    replies: Vec<std.sync.Sink<Reply>>
+    replies: Vec<Waiter>
 }
 
 priv fn drop_queue(move q: Queue) {
     let Queue { busy: _, ops: _, replies } = move q
-    replies.drain_with { move sink => sink.release() }
+    replies.drain_with { move waiter => release_waiter(move waiter) }
 }
 
 /// What a caller gets when the task committing for it went away.
@@ -115,7 +125,7 @@ priv fn commit(store: State, ops: [Op]) -> Vec<Done> needs { std.sys.Fs } {
 }
 
 /// Queues an operation; true when no one is committing, so the caller has to.
-priv fn join_queue(mut q: Queue, mut op: Vec<Op>, mut reply: Vec<std.sync.Sink<Reply>>) -> bool {
+priv fn join_queue(mut q: Queue, mut op: Vec<Op>, mut reply: Vec<Waiter>) -> bool {
     q.ops.append_move(std.mem.take(mut op))
     if (try reply.pop_linear()) is .Ok(sink) { q.replies.push_linear(sink) }
     let lead = !q.busy
@@ -126,7 +136,7 @@ priv fn join_queue(mut q: Queue, mut op: Vec<Op>, mut reply: Vec<std.sync.Sink<R
 /// Passes the queue to the first caller waiting in it, if any.
 priv fn hand_over(mut q: Queue) {
     if q.replies.len() > 0 {
-        let _ = q.replies[0].send(.Lead)
+        let _ = q.replies[0].sink.try_send(.Lead)
     } else {
         q.busy = false
     }
@@ -135,7 +145,7 @@ priv fn hand_over(mut q: Queue) {
 /// Commits everything queued, the caller's operation first, and answers that one's result.
 priv fn lead(store: State) -> Done needs { std.sys.Fs } {
     let ops: Vec<Op> = []
-    let replies: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
+    let replies: Vec<Waiter> = Vec.new_linear()
     std.sync.Mutex.with(store.queue) { mut q =>
         std.mem.swap(mut q.ops, mut ops)
         std.mem.swap(mut q.replies, mut replies)
@@ -144,14 +154,38 @@ priv fn lead(store: State) -> Done needs { std.sys.Fs } {
     // Both are popped from the end; what is left at the end is the caller's own.
     while done.len() > 1 {
         let result: Done = done.pop() catch { std.NotFound { .. } => abandoned() }
-        if (try replies.pop_linear()) is .Ok(sink) {
-            let _ = sink.send(.Done(result))
-            sink.release()
+        if (try replies.pop_linear()) is .Ok(waiter) {
+            let _ = waiter.sink.try_send(.Done(result))
+            release_waiter(move waiter)
         }
     }
-    replies.drain_with { move sink => sink.release() }
+    replies.drain_with { move waiter => release_waiter(move waiter) }
     std.sync.Mutex.with(store.queue) { mut q => hand_over(mut q) }
     done.pop() catch { std.NotFound { .. } => abandoned() }
+}
+
+/// Cancellation races with handover and with the leader taking the batch. Under the queue
+/// lock, accept a pending handover or withdraw the operation before anyone can take it.
+priv fn withdraw(mut q: Queue, ticket: u64, channel: std.sync.Channel<Reply>) -> Option<Reply> {
+    if channel.try_recv() is .Ok(reply) { return .Some(reply) }
+    for i in 0..q.replies.len() {
+        if q.replies[i].ticket != ticket { continue }
+        let _ = q.ops.try_remove(i)
+        if q.replies.try_remove(i) is .Some(waiter) { release_waiter(move waiter) }
+        return .Some(.Done(abandoned()))
+    }
+    .None
+}
+
+priv fn cancelled(store: State, ticket: u64, channel: std.sync.Channel<Reply>) -> Reply {
+    let pending = std.sync.Mutex.with(store.queue) { mut q => withdraw(mut q, ticket, channel) }
+    if pending is .Some(reply) { return reply }
+    // The operation is already committing. A deferred receive waits through cancellation.
+    let result: Reply = .Done(abandoned())
+    {
+        defer { result = channel.recv() catch { std.sync.ChannelClosed { .. } => .Done(abandoned()) } }
+    }
+    result
 }
 
 /// Queues `op` and waits until it is committed, by this call or by another one.
@@ -159,12 +193,13 @@ priv fn submit(store: State, move op: Op) -> Done needs { std.sys.Fs } {
     let channel: std.sync.Channel<Reply> = std.sync.Channel.new(1)
     defer std.sync.Channel.release(move channel)
     let held: Vec<Op> = [move op]
-    let reply: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
-    reply.push_linear(channel.sink())
+    let reply: Vec<Waiter> = Vec.new_linear()
+    let ticket = std.sync.next_unique_id()
+    reply.push_linear(Waiter { ticket, sink: channel.sink() })
     let first = std.sync.Mutex.with(store.queue) { mut q => join_queue(mut q, mut held, mut reply) }
-    reply.drain_with { move sink => sink.release() }
+    reply.drain_with { move waiter => release_waiter(move waiter) }
     if first { return lead(store) }
-    let told: Reply = channel.recv() catch { std.sync.ChannelClosed { .. } => .Done(abandoned()) }
+    let told: Reply = channel.recv() catch { std.sync.ChannelClosed { .. } => cancelled(store, ticket, channel) }
     match move told {
         .Done(done) => done
         .Lead => lead(store)

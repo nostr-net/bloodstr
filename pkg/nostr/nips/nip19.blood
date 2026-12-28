@@ -50,8 +50,6 @@ pub enum Entity {
 /// Decodes any entity by its prefix.
 pub fn decode(text: str) -> Entity fails { nostr.Error } {
     let decoded = read_bech32(text)?
-    // Prefixes are matched as written, so an all-uppercase string is refused here.
-    if decoded.uppercase { fail nostr.Error.WrongPrefix { prefix: text_prefix(text) } }
     match decoded.hrp {
         "npub" => .PublicKey(nostr.PublicKey.from_bytes(decoded.data)?)
         "nprofile" => .Profile(read_profile(decoded.data)?)
@@ -136,8 +134,8 @@ pub fn nostr.Address.to_bech32(a: nostr.Address) -> str fails { nostr.Error } { 
 
 /// Decodes an `nsec`.
 pub fn nostr.Keys.from_bech32(text: str) -> nostr.Keys fails { nostr.Error } {
-    let data = decode_as(text, "nsec")?
-    nostr.Keys.from_secret(mut data.items.slice_mut(0, data.len()))?
+    let decoded = read_bech32(text, true)?
+    nostr.Keys.from_secret(mut decoded.data.items.slice_mut(0, decoded.data.len()))?
 }
 
 /// The `nsec` text, which gives away the secret key.
@@ -149,8 +147,13 @@ pub fn nostr.Keys.to_bech32(k: nostr.Keys) -> std.crypto.Secret<Vec<u8>> {
     secret
 }
 
-priv fn read_bech32(text: str) -> bech32.Decoded fails { nostr.Error } {
-    bech32.decode(text) catch { e => fail nostr.Error.Bech32 { cause: e } }
+priv fn read_bech32(text: str, secret: bool = false) -> bech32.Decoded fails { nostr.Error } {
+    let decoded = bech32.decode_bytes(text) catch { e => fail nostr.Error.Bech32 { cause: e } }
+    if (decoded.hrp == "nsec") != secret {
+        decoded.data.zeroize()
+        fail nostr.Error.WrongPrefix { prefix: move decoded.hrp }
+    }
+    decoded
 }
 
 /// The data of a bech32 string with the prefix `prefix`.
@@ -166,15 +169,6 @@ priv fn write_bech32(prefix: str, data: [u8]) -> str fails { nostr.Error } {
 
 /// Encodes the 32 bytes of a key or ID, which always fit.
 priv fn encode_32(prefix: str, data: [u8]) -> str { bech32.encode(prefix, data) ?? "" }
-
-/// What precedes the last `1`.
-priv fn text_prefix(text: str) -> str {
-    let at = text.len()
-    while at > 0 && text.byte(at - 1) != '1' { at -= 1 }
-    if at == 0 { return "" }
-    let prefix: view str = text[..at - 1]
-    prefix.to_owned()
-}
 
 priv fn push_tlv(mut out: Vec<u8>, kind: u8, value: [u8]) fails { nostr.Error } {
     if value.len() > 255 { fail nostr.Error.TlvTooLong { len: value.len() } }
@@ -213,6 +207,7 @@ priv fn read_kind(value: [u8]) -> nostr.Kind fails { nostr.Error } {
 
 /// Appends the relay in `value`; an invalid one is ignored, as NIP-19 asks of hints.
 priv fn read_relay(value: [u8], mut relays: Vec<nostr.RelayUrl>) {
+    if !std.bytes.is_ascii(value) { return }
     let relay = try nostr.RelayUrl.parse(std.text.from_utf8_lossy(value))
     if move relay is .Ok(url) { relays.push(url) }
 }
@@ -262,7 +257,10 @@ priv fn read_address(data: [u8]) -> Address fails { nostr.Error } {
     let relays: Vec<nostr.RelayUrl> = []
     let at: u64 = 0
     while next_tlv(data, mut at)? is .Some((record, value)) {
-        if record == SPECIAL && identifier.is_none() { identifier = .Some(std.text.from_utf8_lossy(value)) }
+        if record == SPECIAL && identifier.is_none() {
+            let text = std.text.from_utf8_slice(value) catch { _ => fail nostr.Error.InvalidTlv }
+            identifier = .Some(text)
+        }
         if record == RELAY { read_relay(value, mut relays) }
         if record == AUTHOR && pubkey.is_none() { pubkey = .Some(nostr.PublicKey.from_bytes(value)?) }
         if record == KIND && kind.is_none() { kind = .Some(read_kind(value)?) }

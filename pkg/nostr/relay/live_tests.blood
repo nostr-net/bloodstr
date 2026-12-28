@@ -79,6 +79,23 @@ test "clients and the program publish to subscribers" {
     }
 }
 
+@tag("live")
+test "NIP-42 challenges on connect when NIP-11 advertises required authentication" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Defaults } {
+        run(auth: .ReadAndWrite) { relay =>
+            let c = connected(relay.url())?
+            defer c.abort()
+            let frame = match c.recv(.Some(std.time.seconds(5)))? { .Text(text) => text.clone(), _ => "" }
+            let challenge = challenge_of(frame)?
+            assert !challenge.is_empty()
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            send_text(mut c, auth_frame(keys, relay.url().as_str(), challenge)?)?
+            assert next_text(mut c).ends_with(",true,\"\"]")
+        }?
+    }
+}
+
 /// Holds queries for exactly seven events until `release` is closed.
 priv fn drop_gate(move gate: std.sync.Shared<std.sync.Channel<u8>>) { gate.release_with { move ch => ch.release() } }
 
@@ -143,6 +160,16 @@ test "a slow policy holds up neither other connections nor new ones, and answers
     defer drop_gate(move release)
     provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, Held(release.share()), std.Log.Null } {
         run() { relay => others_are_served(relay, release, 6)? }?
+    }
+}
+
+@tag("live")
+test "a listener watch failure fails run before its body" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Defaults, RefuseWatch } {
+        let entered = false
+        let result: Result<(), Error> = try { run() { _relay => entered = true }? }
+        assert result is .Err(.Events { .. })
+        assert !entered
     }
 }
 
@@ -234,6 +261,20 @@ test "leaving run ends every connection and frees the port" {
             }
             .Err(_) => (),
         }
+    }
+}
+
+@tag("live")
+test "shutdown refuses to save subsequent events" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Defaults } {
+        run() { relay =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let event = note(keys, "after shutdown")?
+            relay.shutdown()
+            assert (try relay.publish(event.clone())) is .Err(.Closed)
+            assert nostr.Store.status(event.id)? == .Unknown
+        }?
     }
 }
 

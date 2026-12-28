@@ -7,7 +7,7 @@ namespace nostr.nip22
 /// only the first of a pointer is written.
 @derive(Eq, Show)
 pub enum Target {
-    /// `e`. A missing kind writes no `k` tag, though NIP-22 asks for one.
+    /// `e`. Its kind is required to publish a comment.
     Event(nostr.nip19.Event)
     /// `a`: the latest event at an address.
     Address(nostr.nip19.Address)
@@ -34,9 +34,9 @@ pub struct Comment {
     pub parent: Option<Target> = .None
 }
 
-pub fn Comment.to_draft(c: Comment) -> nostr.Draft {
+pub fn Comment.to_draft(c: Comment) -> nostr.Draft fails { nostr.Error } {
     let draft = nostr.Draft { kind: .Comment, content: c.content.clone() }
-    push_targets(mut draft.tags, c.root, c.parent)
+    push_targets(mut draft.tags, c.root, c.parent)?
     draft
 }
 
@@ -48,7 +48,9 @@ pub fn Comment.parse(event: nostr.Event) -> Comment fails { nostr.Error } {
 
 /// Appends the tags of a NIP-22 thread: uppercase ones for the root, then lowercase ones for the
 /// parent, which is the root itself when absent. For the other events threaded this way.
-pub fn push_targets(mut tags: nostr.Tags, root: Target, parent: Option<Target>) {
+pub fn push_targets(mut tags: nostr.Tags, root: Target, parent: Option<Target>) fails { nostr.Error } {
+    check_target(root, ROOT)?
+    if parent is .Some(answered) { check_target(answered, PARENT)? }
     push_target(mut tags, root, ROOT)
     match parent {
         .Some(answered) => push_target(mut tags, answered, PARENT)
@@ -63,8 +65,34 @@ pub fn push_targets(mut tags: nostr.Tags, root: Target, parent: Option<Target>) 
 pub fn parse_targets(tags: nostr.Tags) -> (Target, Option<Target>) fails { nostr.Error } {
     let .Some(root) = target_of(tags, ROOT)? else { fail nostr.Error.MissingTag { name: "E" } }
     let parent = target_of(tags, PARENT)?
-    if parent is .Some(answered) && answered == root { return (root, .None) }
+    if parent is .Some(answered) && same_item(root, answered) { return (root, .None) }
     (root, parent)
+}
+
+priv fn check_target(target: Target, names: Names) fails { nostr.Error } {
+    if target is .Event(e) && e.kind.is_none() { fail nostr.Error.MissingTag { name: names.kind.clone() } }
+    if target is .Address(a) && !a.address.is_valid() { fail nostr.Error.InvalidAddress }
+}
+
+/// The key of the only `name` tag. Further ones may be mentions, so then none is taken for the author.
+priv fn only_author(tags: nostr.Tags, name: str) -> Option<nostr.PublicKey> {
+    let found: Option<nostr.PublicKey> = .None
+    let count: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        if tag.name() != name { continue }
+        count += 1
+        found = nostr.internal.pubkey_hint(tag, 1)
+    }
+    if count == 1 { found } else { .None }
+}
+
+priv fn same_item(root: Target, parent: Target) -> bool {
+    match root {
+        .Event(e) => parent is .Event(p) && e.id == p.id
+        .Address(a) => parent is .Address(p) && a.address == p.address
+        .External { id, .. } => parent is .External { id: other, .. } && id == other
+    }
 }
 
 /// The tag names of one of the two places a thread points at.
@@ -135,7 +163,7 @@ priv fn target_of(tags: nostr.Tags, names: Names) -> Option<Target> fails { nost
                 .Err(_) => broken = .Some(names.event.clone())
             }
         } else if name == names.external {
-            let parsed = try nostr.nip73.ExternalId.parse(tag.value() ?? "")
+            let parsed = try nostr.nip73.ExternalId.parse((tag.value() ?? "").to_owned())
             match move parsed {
                 .Ok(id) => {
                     if external.is_none() {
@@ -164,6 +192,7 @@ priv fn target_of(tags: nostr.Tags, names: Names) -> Option<Target> fails { nost
         return .Some(.Address(at))
     }
     if move event is .Some(found) {
+        if found.author.is_none() { found.author = only_author(tags, names.author) }
         found.kind = kind
         return .Some(.Event(found))
     }

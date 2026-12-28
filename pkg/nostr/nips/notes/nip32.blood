@@ -26,7 +26,7 @@ impl nostr.ToTag for Label {
     }
 }
 
-/// The valid `l` tags, in order.
+/// The valid `l` tags, in order. A mark without an `L` tag of its own is read too.
 pub fn labels(tags: nostr.Tags) -> Vec<Label> {
     let out: Vec<Label> = []
     for i in 0..tags.len() {
@@ -47,13 +47,43 @@ pub struct Labeling {
 }
 
 /// Writes an `L` tag for each mark, the labels, then the targets.
-pub fn Labeling.to_draft(l: Labeling) -> nostr.Draft {
+pub fn Labeling.to_draft(l: Labeling) -> nostr.Draft fails { nostr.Error } {
+    if l.labels.is_empty() { fail nostr.Error.MissingTag { name: "l" } }
+    if l.targets.is_empty() { fail nostr.Error.MissingTag { name: "e" } }
     let draft = nostr.Draft { kind: .Label, content: l.content.clone() }
     let marks: std.BTreeSet<str> = std.BTreeSet.new()
     for label in l.labels { if marks.insert(label.mark.clone()) { draft.tags.push_row(["L", label.mark]) } }
     for label in l.labels { draft.tags.push(label) }
-    for i in 0..l.targets.len() { draft.tags.push(l.targets.at(i)) }
+    for i in 0..l.targets.len() {
+        let tag = l.targets.at(i)
+        if !is_target(tag) { fail nostr.Error.InvalidTag { name: tag.name().to_owned() } }
+        push_canonical(mut draft.tags, tag)?
+    }
     draft
+}
+
+/// Appends a target with its reference or topic in lowercase, the only spelling filters match.
+priv fn push_canonical(mut tags: nostr.Tags, tag: nostr.Tag) fails { nostr.Error } {
+    let value = match tag.name() {
+        "e" => tag.event_id(1)?.to_hex()
+        "p" => tag.public_key(1)?.to_hex()
+        "a" => "${tag.address(1)?}"
+        "t" => unicode.lowercase(tag.field(1)?)
+        _ => tag.field(1)?.to_owned()
+    }
+    let row: Vec<view str> = [tag.name(), value]
+    for i in 2..tag.len() { row.push(tag.get(i) ?? "") }
+    tags.push_row(row)
+}
+
+priv fn is_target(tag: nostr.Tag) -> bool {
+    match tag.name() {
+        "e" => (try tag.event_id(1)).is_ok()
+        "p" => (try tag.public_key(1)).is_ok()
+        "a" => (try tag.address(1)).is_ok()
+        "r" | "t" => tag.optional(1).is_some()
+        _ => false
+    }
 }
 
 pub fn Labeling.parse(event: nostr.Event) -> Labeling fails { nostr.Error } {
@@ -63,8 +93,7 @@ pub fn Labeling.parse(event: nostr.Event) -> Labeling fails { nostr.Error } {
     let targets = nostr.Tags.new()
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
-        let name = tag.name()
-        if name == "e" || name == "p" || name == "a" || name == "r" || name == "t" { targets.push(tag) }
+        if is_target(tag) { targets.push(tag) }
     }
     Labeling { labels: found, targets, content: event.content.clone() }
 }

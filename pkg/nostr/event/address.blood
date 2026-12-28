@@ -14,7 +14,18 @@ pub struct Address {
 /// identifier may itself contain colons.
 pub fn Address.parse(text: str) -> Address fails { Error } {
     if is_bech32_of(text, "naddr", "NADDR") { return Address.from_bech32(text)? }
-    if text.starts_with("nostr:") { return Address.from_nostr_uri(text)? }
+    if has_nostr_scheme(text) { return Address.from_nostr_uri(text)? }
+    coordinate(text)?
+}
+
+/// Tags contain coordinates, not NIP-19 display strings or NIP-21 URIs.
+priv fn tag_address(text: str) -> Address from {} fails { Error } {
+    let address = coordinate(text)?
+    if !address.is_valid() { fail .InvalidAddress }
+    address
+}
+
+priv fn coordinate(text: str) -> Address from {} fails { Error } {
     let first = text.find(":") catch { _ => fail .InvalidAddress }
     let second = text.find_from(":", first + 1) catch { _ => fail .InvalidAddress }
     let identifier: view str = text[second + 1..]

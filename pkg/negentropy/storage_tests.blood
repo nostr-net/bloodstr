@@ -69,6 +69,6 @@ test "var ints are big-endian base 128" {
     let want: Vec<u8> = [0x00, 0x7f, 0x81, 0x00, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
     assert out == want
     let at: u64 = 4
-    assert read_var_int(out, mut at) == std.u64.MAX
+    assert read_var_int(out, mut at)? == std.u64.MAX
     assert at == out.len()
 }

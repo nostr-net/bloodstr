@@ -24,6 +24,21 @@ priv fn answered(id: u64, patience: u64) -> Option<nostr.EventId> needs { nostr.
     if named.is_empty() { .None } else { .Some(named[0]) }
 }
 
+test "a held request that aged out before its turn is discarded" {
+    provide { Sim } {
+        set_date()
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let start = nostr.Timestamp.now()
+        let inbox = open_inbox(1, nostr.Filter {}, [], .None, start)
+        defer close_inbox(move inbox)
+        let held = nostr.Draft { kind: .TextNote, content: "held", created_at: .Some(start.add_secs(1)) }.sign(keys)?
+        assert !admit(mut inbox, held)
+        std.sim.ClockCtrl.advance((REQUEST_WINDOW_SECS + 2) * SIM_SECOND)
+        assert take_due(mut inbox) is .None
+    }
+}
+
 test "a request dated ahead waits for its time and is not carried out again after a restart" {
     provide { Sim } {
         std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
@@ -41,16 +56,17 @@ test "a request dated ahead waits for its time and is not carried out again afte
             serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
                 let far = dated(uri, app, 120)?
                 let near = dated(uri, app, 30)?
-                assert nostr.Relays.publish(far)?.is_accepted() && nostr.Relays.publish(near)?.is_accepted()
+                nostr.Relays.publish(far)?
+                nostr.Relays.publish(near)?
                 assert answered(answers.id(), SIM_SECOND / 5)? == .None
                 std.sim.ClockCtrl.advance(31 * SIM_SECOND)
                 assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(near.id)
                 kept.push(near.clone())
             }?
             serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
-                assert nostr.Relays.publish(kept[0])?.is_accepted()
+                nostr.Relays.publish(kept[0])?
                 let fresh = dated(uri, app, 0)?
-                assert nostr.Relays.publish(fresh)?.is_accepted()
+                nostr.Relays.publish(fresh)?
                 assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(fresh.id)
             }?
         }
@@ -72,16 +88,17 @@ test "a clock set back does not let a forgotten request in again" {
         provide { Wallet.Fake } {
             serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
                 let first = dated(uri, app, 0)?
-                assert nostr.Relays.publish(first)?.is_accepted()
+                nostr.Relays.publish(first)?
                 assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(first.id)
                 std.sim.ClockCtrl.advance(400 * SIM_SECOND)
                 // Dated after the step back below, as far as the server has seen.
                 let second = dated(uri, app, 0)?
                 let third = dated(uri, app, 0)?
-                assert nostr.Relays.publish(second)?.is_accepted()
+                nostr.Relays.publish(second)?
                 assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(second.id)
                 std.sim.ClockCtrl.set_wall_skew(-400_000_000_000)
-                assert nostr.Relays.publish(first)?.is_accepted() && nostr.Relays.publish(third)?.is_accepted()
+                nostr.Relays.publish(first)?
+                nostr.Relays.publish(third)?
                 assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(third.id)
             }?
         }

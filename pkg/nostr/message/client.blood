@@ -7,8 +7,8 @@ pub enum ClientMessage {
     Event(Event)
     /// `["REQ", <subscription_id>, <filter>, ..]`
     Req { subscription_id: SubscriptionId, filters: Vec<Filter> }
-    /// `["COUNT", <subscription_id>, <filter>]` (NIP-45)
-    Count { subscription_id: SubscriptionId, filter: Filter }
+    /// `["COUNT", <subscription_id>, <filter>, ..]` (NIP-45)
+    Count { subscription_id: SubscriptionId, filters: Vec<Filter> }
     /// `["CLOSE", <subscription_id>]`
     Close(SubscriptionId)
     /// `["AUTH", <event>]` (NIP-42)
@@ -34,10 +34,10 @@ impl std.Json for ClientMessage {
                 put_next(mut out, mut at, subscription_id)
                 for filter in filters { put_next(mut out, mut at, filter) }
             }
-            .Count { subscription_id, filter } => {
+            .Count { subscription_id, filters } => {
                 put_bytes(mut out, mut at, b"[\"COUNT\"")
                 put_next(mut out, mut at, subscription_id)
-                put_next(mut out, mut at, filter)
+                for filter in filters { put_next(mut out, mut at, filter) }
             }
             .Close(subscription_id) => {
                 put_bytes(mut out, mut at, b"[\"CLOSE\"")
@@ -70,17 +70,21 @@ impl std.Json for ClientMessage {
         let name = message_name(bytes, mut at)?
         let message: ClientMessage = match name {
             "EVENT" => .Event(next_element(bytes, mut at)?)
-            "REQ" => {
+            "REQ" | "COUNT" => {
                 let subscription_id: SubscriptionId = next_element(bytes, mut at)?
-                let filters: Vec<Filter> = []
+                let filters: Vec<Filter> = [next_element(bytes, mut at)?]
                 while json_more(bytes, mut at, ']', false)? {
                     at = std.json.skip_ws(bytes, at)
+                    if name == "COUNT" && at < bytes.len() && bytes[at] != '{' {
+                        std.json.skip_value(bytes, mut at)?
+                        skip_rest(bytes, mut at)?
+                        break
+                    }
                     filters.push(json_value<Filter>(bytes, mut at)?)
                 }
-                if filters.is_empty() { fail json_expected(at, "at least one filter") }
+                if name == "COUNT" { return .Count { subscription_id, filters } }
                 return .Req { subscription_id, filters }
             }
-            "COUNT" => .Count { subscription_id: next_element(bytes, mut at)?, filter: next_element(bytes, mut at)? }
             "CLOSE" => .Close(next_element(bytes, mut at)?)
             "AUTH" => .Auth(next_element(bytes, mut at)?)
             "NEG-OPEN" => .NegOpen { subscription_id: next_element(bytes, mut at)?, filter: next_element(bytes, mut at)?, initial_message: next_string(bytes, mut at)? }

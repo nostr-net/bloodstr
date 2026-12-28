@@ -1,0 +1,18 @@
+namespace examples.serve_signer
+
+priv layer InputReady: std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        std.sys.test_poll_ready(mut p, 0, std.sys.ReadySet.of(.Readable))?
+        std.sys.Poll.wait(mut p, mut out, timeout_ns)?
+    }
+    ..
+}
+
+test "each request takes one line, and only y approves" {
+    provide { std.sys.Stdio.Capture, std.sys.Poll.Test, InputReady, Confirm } {
+        std.sys.Stdio.Capture.feed_text("yesterday\ny\r\n\nn\ny\ny")
+        for approved in [false, true, false, false, true, false] {
+            assert nostr.client.Approval.approves(nostr.PublicKey { bytes: [1; 32] }, .Ping) == approved
+        }
+    }
+}

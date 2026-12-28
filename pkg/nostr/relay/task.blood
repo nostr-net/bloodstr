@@ -59,7 +59,7 @@ priv fn close_poller(move queue: std.sys.Poller) needs { std.sys.Poll } {
 /// Takes every waiting connection and hands each to a task in turn.
 priv fn accept(hub: Hub, mut task: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Peers, std.Log } {
     let .Some(listener) = std.mem.replace(mut task.listener, .None) else { return }
-    loop {
+    while hub.running.load(.SeqCst) {
         match move try std.sys.Net.accept_nonblocking(listener) {
             .Ok(fd) => {
                 if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
@@ -117,13 +117,14 @@ priv fn stop(hub: Hub, mut task: Task) needs { std.sys.Net, std.sys.Poll, std.Lo
 priv fn run_command(hub: Hub, mut task: Task, move command: Command)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
     match move command {
-        .Listen(fd) => {
-            if task.stopped { return std.sys.Net.close_quiet(move fd) }
+        .Listen { fd, done } => {
+            if task.stopped { return discard(.Listen { fd, done }) }
             if (try watch(mut task.poller, fd.borrow().raw_fd(), LISTENER_TOKEN, readable())) is .Err(cause) {
-                log(.Error, "${Error.Events { cause }}")
-                return std.sys.Net.close_quiet(move fd)
+                std.sys.Net.close_quiet(move fd)
+                return finish(move done, .Some(.Events { cause }))
             }
             keep_listener(mut task, move fd)
+            finish(move done, .None)
         }
         .Accept { fd, peer } => {
             if task.stopped {
@@ -195,11 +196,16 @@ priv fn expire(hub: Hub, mut task: Task) -> Option<u64>
                 let raw = listener.borrow().raw_fd()
                 if (try watch(mut task.poller, raw, LISTENER_TOKEN, readable())) is .Err(cause) {
                     log(.Error, "${Error.Events { cause }}")
+                    shut_down(hub)
+                    return .None
                 }
             }
         }
     }
-    for i in 0..task.pending.len() {
+    let slot: u64 = 0
+    while slot < task.pending.len() {
+        let i = slot
+        slot += 1
         let at: u64 = match task.pending[i] {
             .Some(.Delayed { until, .. }) => until,
             .Some(.Securing { deadline, .. }) => deadline,
@@ -216,6 +222,8 @@ priv fn expire(hub: Hub, mut task: Task) -> Option<u64>
             .Delayed { fd, buffered, peer, until: _, done } => {
                 task.free_pending.push(i)
                 admit(hub, mut task, move fd, move buffered, peer, move done)
+                // A newly started handshake reuses this slot. Include its deadline in this wait.
+                slot = i
             }
             .Securing { handshake, raw, peer, deadline } =>
                 time_out(hub, mut task, i, .Securing { handshake, raw, peer, deadline }),
@@ -257,9 +265,13 @@ priv fn step(
         }
     }
     events.clear()
-    match try std.sys.Poll.wait(mut task.poller, mut events, timeout) {
-        // A wait cut short only brings the next round earlier.
-        .Ok(_) | .Err(_) => (),
+    // Interruptions return no events. An error means the queue can no longer serve its sockets.
+    if (try std.sys.Poll.wait(mut task.poller, mut events, timeout)) is .Err(cause) {
+        log(.Error, "${Error.Events { cause }}")
+        shut_down(hub)
+        stop(hub, mut task)
+        task.quit = true
+        return
     }
     let scheduled = std.mem.replace(mut task.ready, [])
     let stirred = std.mem.replace(mut task.stirred, [])

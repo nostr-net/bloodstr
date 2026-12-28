@@ -26,6 +26,7 @@ test *args:
 check-wasm:
     @node tools/wasm/check.mjs
     @bun tools/wasm/signer.mjs
+    @bun test ./tools/wasm/sdk.test.mjs ./pkg/nostr/browser/glue.test.mjs
     @bun tools/wasm/sdk.mjs
 
 # Check the packages as dependencies of a program outside this repository

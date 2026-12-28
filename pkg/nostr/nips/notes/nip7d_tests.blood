@@ -11,9 +11,20 @@ test "a thread has its title in a title tag" {
 
 test "a reply to a thread is a comment that names it as root" {
     let thread = nostr.internal.event_of(Thread { content: "content" }.to_draft())
-    let draft = reply(thread, "reply")
+    let draft = reply(thread, "reply")?
     assert draft.kind == nostr.Kind.Comment
-    assert draft.tags == nostr.Tags.from_rows([["E", thread.id.to_hex(), "", nostr.internal.ALICE.clone()], ["K", "11"]])?
+    assert draft.tags == nostr.Tags.from_rows([
+        ["E", thread.id.to_hex(), "", nostr.internal.ALICE.clone()], ["P", nostr.internal.ALICE.clone()], ["K", "11"],
+        ["e", thread.id.to_hex(), "", nostr.internal.ALICE.clone()], ["p", nostr.internal.ALICE.clone()], ["k", "11"],
+    ])?
+}
+
+test "a forum reply names the thread as parent and notifies its author" {
+    let thread = nostr.internal.event_of(Thread { content: "topic" }.to_draft())
+    let draft = reply(thread, "comment")?
+    assert (try reply(nostr.internal.event_of(draft), "nested")) is .Err(.WrongKind { .. })
+    assert draft.tags.event_ids() == [thread.id]
+    assert draft.tags.public_keys() == [thread.pubkey]
 }
 
 test "every thread reads back" {

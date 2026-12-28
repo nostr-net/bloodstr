@@ -47,7 +47,10 @@ pub struct Proxy {
 
 pub fn Proxy.parse(tag: nostr.Tag) -> Proxy fails { nostr.Error } {
     if tag.name() != "proxy" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
-    Proxy { id: tag.field(1)?.to_owned(), protocol: Protocol.parse(tag.field(2)?) }
+    let id = tag.field(1)?
+    let protocol = tag.field(2)?
+    if id.is_empty() || protocol.is_empty() { fail nostr.Error.InvalidTag { name: "proxy" } }
+    Proxy { id: id.to_owned(), protocol: Protocol.parse(protocol) }
 }
 
 impl nostr.ToTag for Proxy {

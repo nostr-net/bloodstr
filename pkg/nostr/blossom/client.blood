@@ -40,7 +40,7 @@ pub fn upload(server: nostr.Url, move data: Vec<u8>, options: Options = .{}) -> 
     let size = data.len()
     let req = blob_request(server, "/upload", move data, sha256, options)?
     let event = authorize(mut req, .Upload, "Blossom upload authorization", [sha256], [], options)?
-    let descriptor = store(mut req, event)?
+    let descriptor = store(mut req, event, options.payment.is_some())?
     check_stored(descriptor, sha256, size)?
     descriptor
 }
@@ -51,7 +51,9 @@ pub fn upload_media(server: nostr.Url, move data: Vec<u8>, options: Options = .{
     let sha256 = nostr.Sha256Hash.digest(data.view_of())
     let req = blob_request(server, "/media", move data, sha256, options)?
     let _ = authorize(mut req, .Media, "Blossom media authorization", [sha256], [], options)?
-    request_descriptor(req)?
+    let descriptor = request_descriptor(req)?
+    check_url(descriptor)?
+    descriptor
 }
 
 /// Has the server copy a blob that another one stores (BUD-04).
@@ -67,7 +69,7 @@ pub fn mirror(server: nostr.Url, blob: Descriptor, options: Options = .{}) -> De
     set_header(mut req, "X-Content-Type", blob.mime_type)?
     add_payment(mut req, options.payment)?
     let event = authorize(mut req, .Upload, "Blossom mirror authorization", [blob.sha256], [], options)?
-    let descriptor = store(mut req, event)?
+    let descriptor = store(mut req, event, options.payment.is_some())?
     check_stored(descriptor, blob.sha256, blob.size)?
     descriptor
 }
@@ -138,7 +140,8 @@ pub fn contains(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = 
     let path = "/${sha256.to_hex()}"
     let req = request(.Head, server, path, options)?
     let _ = authorize(mut req, .Get, "Blossom get authorization", [sha256], [], options)?
-    let (status, headers): (u16, http.ClientHeaders) = exchange(req)?
+    let (status, headers, body) = send_blob(mut req, sha256, server, .None)?
+    http.Client.close_body_quiet(move body)
     match status {
         200 => true
         404 => false
@@ -159,7 +162,15 @@ pub fn delete(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{
 /// Reports blobs to the server with a signed NIP-56 event that names them in `x` tags (BUD-09).
 pub fn report(server: nostr.Url, event: nostr.Event, options: Options = .{})
     needs { http.Client } fails { Error } {
-    if event.kind != .Reporting || event.tags.value("x").is_none() { fail .NotAReport }
+    if event.kind != .Reporting { fail .NotAReport }
+    let named = false
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "x" { continue }
+        if (try nostr.Sha256Hash.from_hex(tag.value() ?? "")).is_err() { fail .NotAReport }
+        named = true
+    }
+    if !named || (try event.verify()).is_err() { fail .NotAReport }
     let req = request(.Put, server, "/report", options)?
     req.body = .Json { data: std.json.encode(event) }
     set_header(mut req, "Content-Type", "application/json")?
@@ -225,6 +236,8 @@ priv fn add_payment(mut req: http.ClientRequest, payment: Option<PaymentProof>) 
     if !proof.is_valid() { fail .InvalidPaymentProof { method: proof.method.clone() } }
     let name = "X-${proof.method}"
     set_header(mut req, name, proof.proof)?
+    // A proof must not leave twice, and a transport may repeat what it sends on a kept connection.
+    set_header(mut req, "Connection", "close")?
 }
 
 /// Adds `Authorization` if the ambient [[Authorizer]] gives an event, and returns that event's JSON.
@@ -337,10 +350,11 @@ priv fn request_descriptor(req: http.ClientRequest) -> Descriptor needs { http.C
 
 /// Sends an upload or mirror request. Some deployed servers do not read BUD-11's Base64url, so a
 /// signed request they answer with 400, 401 or 404 is sent once more, with the same event in
-/// padded Base64.
-priv fn store(mut req: http.ClientRequest, event: Option<str>) -> Descriptor needs { http.Client } fails { Error } {
+/// padded Base64. A request with a payment proof (`paid`) is never sent twice: the server may
+/// have redeemed the proof before refusing.
+priv fn store(mut req: http.ClientRequest, event: Option<str>, paid: bool) -> Descriptor needs { http.Client } fails { Error } {
     let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
-    if status == 400 || status == 401 || status == 404 {
+    if !paid && (status == 400 || status == 401 || status == 404) {
         if event is .Some(json) {
             // The two encodings of some events are the same text.
             if std.enc.base64_str(json, .Standard) != std.enc.base64_str(json, .UrlNoPad) {
@@ -360,6 +374,11 @@ priv fn check_stored(descriptor: Descriptor, sha256: nostr.Sha256Hash, size: u64
     if descriptor.sha256 != sha256 || descriptor.size != size {
         fail .DescriptorMismatch { sha256: descriptor.sha256, size: descriptor.size }
     }
+    check_url(descriptor)?
+}
+
+priv fn check_url(descriptor: Descriptor) fails { Error } {
+    let sha256 = descriptor.sha256
     let url: view std.url.Url = descriptor.url.parts
     let path: view str = url.path
     let name_at = path.len()

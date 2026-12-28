@@ -82,6 +82,17 @@ test "raw and typed tags can be mixed" {
     assert tags.len() == 1 && tags.hashtags() == ["bitcoin"]
 }
 
+test "clearing tags keeps the space for their text" {
+    let tags = Tags.new()
+    let value = "雪".repeat(64)
+    tags.push_row(["t", value])
+    tags.clear()
+    let before = std.perf.heap_allocs()
+    tags.push_row(["t", value])
+    assert std.perf.heap_allocs() == before
+    assert tags.at(0).value() == .Some(value)
+}
+
 test "push and pop" {
     let tags = Tags.new()
     tags.push_row(["t", "nostrdevkit"])

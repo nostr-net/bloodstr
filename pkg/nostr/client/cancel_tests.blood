@@ -26,6 +26,7 @@ priv fn next_verb(heard: std.sync.Channel<str>) -> str {
     text
 }
 
+@tag("live")
 test "a cancelled publish, fetch, subscription wait and sync take back what they asked" {
     provide { Sockets } {
         let keys = nostr.Keys.generate()?
@@ -73,7 +74,7 @@ test "a cancelled publish, fetch, subscription wait and sync take back what they
 
                             // The client goes on working.
                             let _ = client.add_relay(relay.url())?
-                            assert nostr.Relays.publish(event, .Some([relay.url()]))?.is_accepted()
+                            nostr.Relays.publish(event, .Some([relay.url()]))?
                             assert nostr.Relays.fetch([kind_filter(.TextNote)], .Some([relay.url()]))?.len() == 1
                         }
                     }?
@@ -83,6 +84,7 @@ test "a cancelled publish, fetch, subscription wait and sync take back what they
     }
 }
 
+@tag("live")
 test "giving up a thousand waits uses up nothing" {
     provide { Sockets } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -108,6 +110,7 @@ test "giving up a thousand waits uses up nothing" {
     }
 }
 
+@tag("live")
 test "an event whose publication was cancelled before the connection is not sent later" {
     provide { Sockets } {
         let keys = nostr.Keys.generate()?
@@ -127,6 +130,7 @@ test "an event whose publication was cancelled before the connection is not sent
     }
 }
 
+@tag("live")
 test "a cancelled publication does not read as unsent" {
     provide { Sockets } {
         let keys = nostr.Keys.generate()?
@@ -148,7 +152,7 @@ test "a cancelled publication does not read as unsent" {
                     let event = note(keys, "did it arrive?")?
                     let given_up = false
                     with_timeout(std.time.millis(200)) {
-                        if (try nostr.Relays.publish(event)) is .Ok(receipt) {
+                        if (try nostr.Relays.publish_to(event, .None)) is .Ok(receipt) {
                             for failure in receipt.refused { let _ = outcome.try_send("${failure.refusal}") }
                         }
                     } catch { std.tasks.Timeout => { given_up = true } }

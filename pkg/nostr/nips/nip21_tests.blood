@@ -34,6 +34,17 @@ test "a secret key is not a nostr URI entity" {
     assert (try parse("nostr:nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")) is .Err(.WrongPrefix { .. })
 }
 
+test "the nostr scheme is case insensitive" {
+    let uri = NPUB_URI.replace("nostr:", "NoStR:")
+    assert parse(uri)? == nostr.nip19.Entity.PublicKey(pubkey()?)
+    assert nostr.PublicKey.from_nostr_uri(uri)? == pubkey()?
+    let id = nostr.EventId { bytes: [3; 32] }
+    assert nostr.EventId.parse("NOSTR:${id.to_bech32()}")? == id
+    let address = nostr.Address { kind: .LongFormTextNote, pubkey: pubkey()? }
+    assert nostr.Address.parse("Nostr:${address.to_bech32()?}")? == address
+    assert (try parse("nostré")) is .Err(_)
+}
+
 test "another scheme is refused" {
     assert (try parse("https://example.com")) is .Err(e) && e == .UnsupportedScheme { scheme: "https" }
 }

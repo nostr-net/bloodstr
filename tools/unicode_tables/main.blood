@@ -6,6 +6,8 @@ namespace unicode_tables
 pub enum Error {
     /// A line of a database file does not have the fields it should.
     BadLine { file: str, line: str }
+    /// A property file that does not list the property, so not the file it should be.
+    Missing { what: str }
     /// The data no longer fits the field widths of the table layout.
     TooLarge { what: str }
 }
@@ -14,6 +16,7 @@ impl std.Show for Error {
     fn show(x: Self, mut out: str) {
         match x {
             .BadLine { file, line } => out.push("unexpected line in $file: $line")
+            .Missing { what } => out.push("missing $what")
             .TooLarge { what } => out.push("$what does not fit the table layout")
         }
     }
@@ -117,6 +120,7 @@ priv fn normalization_tables(data: Characters, excluded: std.Set<u32>) -> str fa
     let _ = record_ids.insert(0, 0)
     let values: std.Map<u32, u64> = std.Map.new()
     let characters = sorted_keys(data)
+    if characters.is_empty() { fail .Missing { what: "characters in UnicodeData.txt" } }
     for c in characters {
         let record = (data.classes.get(c) ?? 0).to_u64()
         if data.canonical.get_view(c) is .Some(_) {
@@ -200,15 +204,18 @@ priv fn normalization_tables(data: Characters, excluded: std.Set<u32>) -> str fa
 /// The code points `DerivedCoreProperties.txt` gives `property`, one `true` per code point.
 priv fn read_property(text: str, property: str) -> Vec<bool> fails { Error, std.Malformed, std.Overflow } {
     let has = Vec.filled<bool>(0x110000, false)
+    let found = false
     for line in text.lines() {
         let fields = line.split("#")[0].split(";")
         if fields.len() < 2 || fields[1].trim() != property { continue }
+        found = true
         let bounds = fields[0].trim().split("..")
         let first = hex(bounds[0])?
         let last = hex(bounds[bounds.len() - 1])?
         if first > last || last >= 0x110000 { fail .BadLine { file: "DerivedCoreProperties.txt", line: line.clone() } }
         for c in first..last + 1 { has[c.to_u64()] = true }
     }
+    if !found { fail .Missing { what: property.clone() } }
     has
 }
 
@@ -245,9 +252,24 @@ priv fn case_tables(properties: str) -> str fails { Error, std.Malformed, std.Ov
 priv fn generate(from: str, to: str) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.Overflow } {
     let data = read_characters(std.sys.Fs.read_text(std.path.join(from, "UnicodeData.txt"))?)?
     let excluded = read_exclusions(std.sys.Fs.read_text(std.path.join(from, "CompositionExclusions.txt"))?)?
-    std.sys.write_text(std.path.join(to, "tables.blood"), normalization_tables(data, excluded)?)?
     let properties = std.sys.Fs.read_text(std.path.join(from, "DerivedCoreProperties.txt"))?
-    std.sys.write_text(std.path.join(to, "case_tables.blood"), case_tables(properties)?)?
+    // Both are built before either is written, so that a wrong file leaves the package as it was.
+    let normalization = normalization_tables(data, excluded)?
+    let cases = case_tables(properties)?
+    std.sys.write_text(std.path.join(to, "tables.blood"), normalization)?
+    std.sys.write_text(std.path.join(to, "case_tables.blood"), cases)?
+}
+
+test "a property file without the case properties is refused" {
+    let text: Option<str> = try case_tables("0041..005A ; Cased")
+    assert text.is_none()
+}
+
+test "a character file with nothing to normalize is refused" {
+    let text: Option<str> = try {
+        normalization_tables(read_characters("0041;LATIN CAPITAL LETTER A;Lu;0;L;;;;;N;;;;0061;")?, read_exclusions("")?)?
+    }
+    assert text.is_none()
 }
 
 pub fn main() -> u8 {
@@ -262,6 +284,7 @@ pub fn main() -> u8 {
             0
         } catch {
             Error.BadLine { file, line } => { std.sys.Stdio.eprintln("unexpected line in $file: $line"); 1 }
+            Error.Missing { what } => { std.sys.Stdio.eprintln("missing $what"); 1 }
             Error.TooLarge { what } => { std.sys.Stdio.eprintln("$what does not fit the table layout"); 1 }
             std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
             std.Malformed { .. } => { std.sys.Stdio.eprintln("a database file is not valid text"); 1 }

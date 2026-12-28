@@ -14,7 +14,7 @@ priv fn open_machine(config: Config) -> Relay needs { std.Log } fails { nostr.Er
 
 priv fn sent(mut r: Relay) -> Vec<str> {
     let out: Vec<str> = []
-    while move r.frames.pop_front() is .Some(frame) { out.push(frame) }
+    while move take_frame(mut r) is .Some(frame) { out.push(frame) }
     out
 }
 
@@ -47,6 +47,19 @@ priv fn open_count(mut r: Relay) needs { std.Log } {
 }
 
 bundle Machine = { Admission.All, nostr.Outbox.None, std.Log.Null }
+
+test "an authenticated retry has a fresh fetch deadline regardless of reply order" {
+    provide { Machine } {
+        let r = open_machine(Config { ping_interval: .None, fetch_timeout: .Some(std.time.seconds(10)) })?
+        open_count(mut r)
+        r.authenticated = true
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"auth-required: log in\"]")?
+        tick(mut r, 11 * SECOND, 0)
+        assert told(mut r).is_empty()
+        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":42}]")?
+        assert told(mut r) == ["count 42"]
+    }
+}
 
 test "only the matching COUNT answers a count" {
     provide { Machine } {
@@ -90,6 +103,44 @@ test "events under the number of a count or a reconciliation are not taken" {
     }
 }
 
+test "a relay may end a reconciliation with CLOSED" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "sync", filters: [nostr.Filter {}],
+            mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+        hear(mut r, "[\"CLOSED\",\"sync\",\"blocked: no reads\"]")?
+        assert told(mut r) == ["ended: the relay refused: blocked: no reads"]
+    }
+}
+
+test "a reconciliation refused with auth-required is opened again once authenticated" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "sync", filters: [nostr.Filter {}],
+            mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+        let _ = sent(mut r)
+        hear(mut r, "[\"CLOSED\",\"sync\",\"auth-required: log in\"]")?
+        assert told(mut r).is_empty()
+        resend_waiting(mut r, 2 * SECOND)
+        let again = sent(mut r)
+        assert again.len() == 1 && again[0].starts_with("[\"NEG-OPEN\",\"sync\"")
+    }
+}
+
+test "a withdrawn connection waiter gets no reply when a shared dial finishes" {
+    provide { Machine } {
+        let r = new_relay(1, url(A)?, settings_of(Config { connect_timeout: .None }, false))
+        apply(mut r, .Connect, 0)
+        let _ = dial_started(mut r, 0)
+        for id in 1..=2 {
+            apply(mut r, .TryConnect { ticket: Ticket { id }, deadline: id * SECOND }, 0)
+        }
+        apply(mut r, .Withdraw { ticket: Ticket { id: 1 } }, SECOND)
+        connected(mut r, SECOND, nostr.Timestamp.from_secs(1))
+        assert [answer.0.id for answer in r.replies] == [2]
+    }
+}
+
 test "a reconciliation takes one NEG-MSG for every frame it was sent" {
     provide { Machine } {
         let r = open_machine(Config {})?
@@ -97,7 +148,7 @@ test "a reconciliation takes one NEG-MSG for every frame it was sent" {
         apply(mut r, .Open { ticket, id: "sync-1", filters: [nostr.Filter {}], mode: .Sync { message: "61", patience: SECOND } }, SECOND)
         for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6100\"]")? }
         assert told(mut r) == ["negentropy 6100"]
-        apply(mut r, .Send { frame: "[\"NEG-MSG\",\"sync-1\",\"6101\"]" }, SECOND)
+        apply(mut r, .Send { id: "sync-1", message: "6101" }, SECOND)
         for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6102\"]")? }
         assert told(mut r) == ["negentropy 6102"]
     }
@@ -125,6 +176,7 @@ test "an OK goes to a publication that waits for one, not to one that waits for 
         let id = nostr.EventId { bytes: [7; 32] }
         publication(mut r, 1, id)
         publication(mut r, 2, id)
+        assert sent(mut r).len() == 2
         refuse_auth_required(mut r, id)?
         refuse_auth_required(mut r, id)?
         // Both wait for the authentication; neither has failed.
@@ -138,6 +190,7 @@ test "while an authentication is waited for, only its deadline wakes the machine
         let r = open_machine(Config { publish_timeout: .Some(std.time.seconds(1)), auth_timeout: std.time.seconds(30) })?
         let id = nostr.EventId { bytes: [7; 32] }
         publication(mut r, 1, id)
+        assert sent(mut r).len() == 1
         refuse_auth_required(mut r, id)?
         // Past the publication's own deadline there is nothing to do until the other one.
         let later = 10 * SECOND
@@ -147,15 +200,14 @@ test "while an authentication is waited for, only its deadline wakes the machine
     }
 }
 
-test "a mailbox keeps one end of stored events for each relay and a few notices" {
+test "a mailbox keeps one end of stored events for each relay" {
     let mail = Mail { id: 1, bell: std.sync.Shared.new(std.sync.Channel.new(1)), limit: 0 }
     for _ in 0..1000 {
         deposit(mut mail, .Eose { from: 1 })
         deposit(mut mail, .Unavailable { from: 1 })
         deposit(mut mail, .Eose { from: 2 })
-        deposit(mut mail, .Notice { from: 1, message: "again" })
     }
-    assert mail.replies.len() == 2 + MAX_NOTICES
+    assert mail.replies.len() == 2
     drop_mail(move mail)
 }
 
@@ -169,6 +221,20 @@ test "what ends a request is never refused by a full queue" {
         assert tell_shared(link, .Disconnect)
         assert tell_shared(link, .Signed { epoch: 1, event: .None })
         release_link(move link)
+    }
+}
+
+test "a late signer cannot answer a newer helper's challenge" {
+    provide { std.sys.Host, Admission.All } {
+        let link = new_link(1, url(A)?, .Direct)
+        defer release_link(move link)
+        link.with { l =>
+            l.signing.with { mut asked => asked = (2, "new") }
+            let _ = sign_and_report(l, 1, 1)
+            assert l.commands.try_recv() is .Err(.Empty)
+            let _ = sign_and_report(l, 2, 2)
+            assert l.commands.try_recv() is .Ok(.Signed { epoch: 2, .. })
+        }
     }
 }
 
@@ -209,7 +275,7 @@ priv fn ping_round(mut r: Relay, at: u64, latency: u64) needs { std.Log } {
     r.ping_due = .None
     let payload = std.bytes.Bytes.new()
     payload.push_u64_be(nonce)
-    pong(mut r, payload.into_vec().view_of(), at + latency, 0)
+    pong(mut r, payload, at + latency)
 }
 
 test "the latency is known after three answered pings and can put a relay out of use" {
@@ -226,17 +292,24 @@ test "the latency is known after three answered pings and can put a relay out of
     }
 }
 
-test "an unanswered or wrongly answered ping drops the connection" {
+test "an unsolicited pong does not answer or interrupt a ping" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        tick(mut r, 2 * SECOND, 5)
+        pong(mut r, [1, 2, 3], 3 * SECOND)
+        assert r.status == .Connected
+        tick(mut r, 57 * SECOND, 6)
+        assert r.status == .Disconnected
+    }
+}
+
+test "an unanswered ping drops the connection" {
     provide { Machine } {
         let silent = open_machine(Config {})?
         tick(mut silent, 2 * SECOND, 5)
         assert silent.status == .Connected
         tick(mut silent, 57 * SECOND, 6)
         assert silent.status == .Disconnected && silent.failure == "the relay did not answer a ping"
-        let wrong = open_machine(Config {})?
-        tick(mut wrong, 2 * SECOND, 5)
-        pong(mut wrong, [1, 2, 3], 3 * SECOND, 0)
-        assert wrong.status == .Disconnected
     }
 }
 
@@ -254,4 +327,60 @@ test "a hosted connection sends no pings" {
 test "a set of roles holds what was put into it" {
     assert Roles.READ_WRITE.contains(Roles.READ) && !Roles.READ.contains(Roles.WRITE)
     assert Roles.NONE.with(Roles.WRITE) == Roles.WRITE
+}
+
+/// A frame with a note of `keys` for the subscription `id`.
+priv fn note_frame(id: str, keys: nostr.Keys, content: str) -> str needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let event = nostr.Draft { kind: .TextNote, content: content.clone() }.sign(keys)?
+    std.json.encode(nostr.RelayMessage.Event { subscription_id: nostr.SubscriptionId.new(id), event })
+}
+
+test "an event that two filters match does not use up the window of either" {
+    provide { std.sys.Host, Machine } {
+        let mine = nostr.Keys.generate()?
+        defer mine.wipe()
+        let theirs = nostr.Keys.generate()?
+        defer theirs.wipe()
+        let r = open_machine(Config { filter_check: .Ban })?
+        let newest = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
+        let own = nostr.Filter { authors: .Some([mine.public_key()]), limit: .Some(1) }
+        apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "two", filters: [newest, own], mode: .Live }, SECOND)
+        hear(mut r, note_frame("two", mine, "in the second window")?)?
+        hear(mut r, note_frame("two", theirs, "in the first")?)?
+        assert told(mut r).len() == 2
+        assert r.status == .Connected
+        hear(mut r, note_frame("two", theirs, "in neither")?)?
+        assert r.status == .Banned
+    }
+}
+
+test "a written publication keeps its place in the order of answers when nobody waits for it" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        let id = nostr.EventId { bytes: [7; 32] }
+        publication(mut r, 1, id)
+        publication(mut r, 2, id)
+        let _ = sent(mut r)
+        apply(mut r, .Withdraw { ticket: Ticket { id: 1 } }, 3 * SECOND)
+        // The answer to the withdrawn one.
+        hear(mut r, "[\"OK\",\"$id\",true,\"\"]")?
+        assert told(mut r).is_empty()
+        hear(mut r, "[\"OK\",\"$id\",false,\"blocked: twice\"]")?
+        assert told(mut r) == ["refused: the relay refused: blocked: twice"]
+        assert r.publishing.len() == 0
+    }
+}
+
+test "a stored event does not fit in the windows of filters it does not match" {
+    provide { std.sys.Host, Machine } {
+        let mine = nostr.Keys.generate()?
+        defer mine.wipe()
+        let r = open_machine(Config { filter_check: .Ban })?
+        let notes = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(0) }
+        let own = nostr.Filter { authors: .Some([mine.public_key()]), limit: .Some(0) }
+        let reactions = nostr.Filter { kinds: .Some([.Reaction]), limit: .Some(1) }
+        apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "three", filters: [notes, own, reactions], mode: .Live }, SECOND)
+        hear(mut r, note_frame("three", mine, "no window takes it")?)?
+        assert r.status == .Banned
+    }
 }

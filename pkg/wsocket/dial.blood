@@ -283,10 +283,12 @@ priv fn open_link(target: Target, proxy: Option<std.sys.SocketAddr>, roots: Root
     let server = "${target.host}:${target.port}"
     let known = speaks_tls12(roots, server)
     if !known {
-        let seed = random_seed()?
-        let fd = open_stream(target, proxy, mut slot, deadline)?
-        let hs = tls_handshake(name.clone(), roots, move fd, seed)
-        std.mem.volatile_zero(mut seed)
+        let hs = {
+            let seed = random_seed()?
+            defer std.mem.volatile_zero(mut seed)
+            let fd = open_stream(target, proxy, mut slot, deadline)?
+            tls_handshake(name.clone(), roots, move fd, seed)
+        }
         match move finish_tls(move hs, mut slot, deadline)? {
             .Ok(stream) => return .Tls { stream },
             .Err(e) => if !tls12.is_version_refusal(e) { fail tls_error(e) },
@@ -353,10 +355,26 @@ priv fn client_handshake(mut link: Link, mut slot: std.sync.IoSlot, target: Targ
 /// Performs the server side of the upgrade.
 priv fn server_handshake(mut link: Link, mut slot: std.sync.IoSlot, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
     let input = std.bytes.Bytes.new()
-    let end = read_head(mut link, mut slot, mut input, deadline)?
-    let response = server_response(input.view_of()[..end])?
-    if input.len() > end { fail .EarlyData }
     let out = std.bytes.Bytes.new()
-    out.push_str(response)
+    try {
+        let end = read_head(mut link, mut slot, mut input, deadline)?
+        let response = server_response(input.view_of()[..end])?
+        if input.len() > end { fail .EarlyData }
+        out.push_str(response)
+    } catch {
+        e => {
+            if e is .MalformedHead | .HttpVersion | .Method | .MissingHeader { .. } | .HeadTooLarge | .TooManyHeaders | .EarlyData {
+                out.push_str("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n")
+                if e is .MissingHeader("Sec-WebSocket-Version") { out.push_str("Sec-WebSocket-Version: 13\r\n") }
+                out.push_str("\r\n")
+                // Preserve the refusal even if the peer has already gone away.
+                match try write_all(mut link, mut slot, mut out, deadline) {
+                    .Err(.Cancelled) => fail .Cancelled,
+                    .Ok(_) | .Err(_) => fail e,
+                }
+            }
+            fail e
+        }
+    }
     write_all(mut link, mut slot, mut out, deadline)?
 }

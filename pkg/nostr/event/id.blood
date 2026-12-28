@@ -18,6 +18,9 @@ pub fn EventId.compute(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tag
     }
 }
 
+// NIP-01 names seven escapes for the content and would have every other character verbatim,
+// which for a control character is not JSON. Like other implementations, this one writes
+// those as `\u00XX`, as `JSON.stringify` does.
 priv fn put_preimage(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tags: Tags, content: str, mut out: [u8], mut at: u64) {
     put_bytes(mut out, mut at, b"[0,")
     put_hex(mut out, mut at, pubkey.bytes)
@@ -35,7 +38,7 @@ priv fn put_preimage(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tags:
 /// Parses hex, NIP-19 `note` or `nevent`, or a NIP-21 `nostr:` URI.
 pub fn EventId.parse(text: str) -> EventId fails { Error } {
     if is_bech32_of(text, "note", "NOTE") || is_bech32_of(text, "nevent", "NEVENT") { return EventId.from_bech32(text)? }
-    if text.starts_with("nostr:") { return EventId.from_nostr_uri(text)? }
+    if has_nostr_scheme(text) { return EventId.from_nostr_uri(text)? }
     EventId.from_hex(text)?
 }
 

@@ -288,6 +288,25 @@ test "an unresponsive relay can be disconnected while it connects" {
     }
 }
 
+test "a status stream ends when run leaves even without a final status" {
+    provide { Virtual } {
+        let net = new_net([])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let streams: Vec<StatusStream> = Vec.new_linear()
+            let outcome: Result<(), Error> = try { run { client => streams.push_linear(client.status_changes()?) }? }
+            streams.drain_with { move stream =>
+                let changes = stream
+                defer changes.close()
+                let start = now()
+                assert changes.next(.Some(start + SECOND)) is .None
+                assert now() == start
+            }
+            outcome?
+        }
+    }
+}
+
 test "a connection that takes too long is given up and retried" {
     provide { Virtual } {
         set_date()
@@ -303,6 +322,25 @@ test "a connection that takes too long is given up and retried" {
                 script(net, A) { mut r => r.slow = false }?
                 run_for(client, seconds(20))?
                 assert status_of(client, A)? == .Connected
+            }?
+        }
+    }
+}
+
+test "a refused try_connect leaves no phantom connection attempt" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run { client =>
+                let at = url(A)?
+                let _ = client.add_relay(at, connect: false)?
+                clog(client)
+                assert (try { client.try_connect(at)? }) is .Err(.Busy)
+                assert status_of(client, A)? == .Initialized
+                let start = now()
+                assert client.wait_connected(seconds(1))? == 0
+                assert now() == start
             }?
         }
     }
@@ -374,6 +412,24 @@ test "waiting for connections ends when every relay is settled" {
                 let again = now()
                 assert client.wait_connected(seconds(30))? == 1
                 assert now() == again
+            }?
+        }
+    }
+}
+
+test "reissue reports a full command queue" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    clog(client)
+                    assert (try { client.reissue(sub)? }) is .Err(.Busy)
+                }
             }?
         }
     }

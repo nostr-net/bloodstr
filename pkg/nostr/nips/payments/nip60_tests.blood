@@ -2,7 +2,7 @@ namespace nostr.nip60
 
 priv fn url(text: str) -> nostr.Url fails { nostr.Error } { nostr.Url.parse(text)? }
 
-priv fn proof(id: str, secret: str, c: str) -> Proof { Proof { id: id.clone(), amount: 100, secret: secret.clone(), c: c.clone() } }
+priv fn proof(id: str, secret: str, c: str) -> Proof { Proof.new(id.clone(), 100, secret.clone(), c.clone()) }
 
 priv fn id(last: u8) -> nostr.EventId {
     let bytes: [u8; 32] = [0; 32]
@@ -82,6 +82,30 @@ test "a wallet needs one private key and a mint" {
     }
 }
 
+test "a wallet cannot reuse its owner's Nostr key" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(wallet_key()?) } {
+            let rows = r#"[["privkey","71a8c14c1407c113601079c4302dab36460f0ccd0ad506f1f2dc73b5100e4f3c"],["mint","https://mint.example"]]"#
+            assert wallet_refusal(sealed(.CashuWallet, rows, [])?)? == "accepted"
+            let wallet = Wallet.new(wallet_key()?, [url("https://mint.example")?])
+            defer wallet.wipe()
+            let draft: Option<nostr.Draft> = try { wallet.to_draft()? }
+            assert draft.is_none()
+        }
+    }
+}
+
+test "a wallet cannot be written without mints" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let wallet = Wallet.new(wallet_key()?, [])
+            defer wallet.wipe()
+            let draft: Option<nostr.Draft> = try { wallet.to_draft()? }
+            assert draft.is_none()
+        }
+    }
+}
+
 test "a wallet event must be the signer's own, of its kind and signed" {
     provide { std.sys.Host } {
         let foreign = provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
@@ -101,21 +125,56 @@ test "a wallet event must be the signer's own, of its kind and signed" {
 
 test "a proof keeps the Cashu field names" {
     let json = r#"{"id":"005c2502034d4f12","amount":1,"secret":"z+zyxAVLRqN9lEjxuNPSyRJzEstbl69Jc1vtimvtkPg=","C":"0241d98a8197ef238a192d47edf191a9de78b657308937b4f7dd0aa53beae72c46"}"#
-    assert std.json.encode(std.json.decode<Proof>(json)?) == json
-    assert std.json.decode<Proof>(r#"{"id":"i","amount":1,"secret":"s","c":"x","dleq":{}}"#)?.c == "x"
+    assert std.json.encode(std.json.decode<WireProof>(json)?) == json
+    assert std.json.decode<WireProof>(r#"{"id":"i","amount":1,"secret":"s","c":"x","dleq":{}}"#)?.c == "x"
+}
+
+test "a token keeps the proof witness and DLEQ data" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let json = r#"{"mint":"https://mint.example/","proofs":[{"id":"i","amount":1,"secret":"cash","C":"c","witness":"w","dleq":{"e":"a","s":"b","r":"c"}}],"del":[]}"#
+            let token = Token.parse(sealed(.CashuWalletUnspentProof, json, [])?)?
+            defer token.wipe()
+            assert opened(sign(token.to_draft()?)?)? == json
+        }
+    }
+}
+
+test "a token is read as other clients leave it" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let json = r#"{"mint":"https://mint.example/","proofs":[{"id":"i","amount":1,"secret":"s","C":"c","witness":{"signatures":["ab"]}}],"del":["token-event-id-1"]}"#
+            let token = Token.parse(sealed(.CashuWalletUnspentProof, json, [])?)?
+            defer token.wipe()
+            assert token.del.is_empty()
+            assert token.proofs[0].witness == .Some(r#"{"signatures":["ab"]}"#)
+            let spent = Token.parse(sealed(.CashuWalletUnspentProof, r#"{"mint":"https://mint.example/","proofs":[],"del":[]}"#, [])?)?
+            defer spent.wipe()
+            assert spent.proofs.is_empty()
+            let draft: Option<nostr.Draft> = try { spent.to_draft()? }
+            assert draft.is_none()
+        }
+    }
 }
 
 test "a token is stored encrypted as an object" {
     provide { std.sys.Host } {
         provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
-            let token = Token { mint: url("https://mint.example.com")?, proofs: [proof("i", "s", "c")], del: ["old"] }
+            let token = Token.new(url("https://mint.example.com")?, [proof("i", "s", "c")], .None, [id(1)])
+            defer token.wipe()
             let event = sign(token.to_draft()?)?
             assert event.kind == .CashuWalletUnspentProof
-            assert opened(event)? == r#"{"mint":"https://mint.example.com/","proofs":[{"id":"i","amount":100,"secret":"s","C":"c"}],"del":["old"]}"#
-            assert Token.parse(event)? == token
+            assert opened(event)? == "{\"mint\":\"https://mint.example.com/\",\"proofs\":[{\"id\":\"i\",\"amount\":100,\"secret\":\"s\",\"C\":\"c\"}],\"del\":[\"${id(1)}\"]}"
+            let back = Token.parse(event)?
+            defer back.wipe()
+            assert back.del == [id(1)]
+            assert back.proofs[0].amount == 100
+            assert std.crypto.ct_eq(back.proofs[0].secret, "s")
 
-            let minimal = sealed(.CashuWalletUnspentProof, r#"{"mint":"https://mint.example.com","unit":"usd","proofs":[]}"#, [])?
-            assert Token.parse(minimal)? == Token { mint: url("https://mint.example.com")?, unit: .Some("usd"), proofs: [] }
+            let minimal = sealed(.CashuWalletUnspentProof, r#"{"mint":"https://mint.example.com","unit":"usd","proofs":[{"id":"i","amount":1,"secret":"s","c":"c"}]}"#, [])?
+            let parsed = Token.parse(minimal)?
+            defer parsed.wipe()
+            assert parsed.unit == .Some("usd") && parsed.del.is_empty()
         }
     }
 }
@@ -129,6 +188,17 @@ test "a history keeps redeemed references public and the rest encrypted" {
             assert event.tags == nostr.Tags.from_rows([["e", id(3).to_hex(), "", "redeemed"]])?
             assert opened(event)? == "[[\"direction\",\"out\"],[\"amount\",\"7\"],[\"unit\",\"sat\"],[\"e\",\"${id(1)}\",\"\",\"created\"],[\"e\",\"${id(2)}\",\"\",\"destroyed\"]]"
             assert History.parse(event)? == history
+        }
+    }
+}
+
+test "history fields can be public or encrypted" {
+    provide { std.sys.Host } {
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let event = sealed(.CashuWalletSpendingHistory, "[]", [["direction", "in"], ["amount", "9"], ["unit", "usd"]])?
+            assert History.parse(event)? == History { direction: .In, amount: 9, unit: .Some("usd") }
+            let bare = sign(nostr.Draft { kind: .CashuWalletSpendingHistory, tags: event.tags.clone() })?
+            assert History.parse(bare)? == History { direction: .In, amount: 9, unit: .Some("usd") }
         }
     }
 }
@@ -158,18 +228,18 @@ test "a history needs a direction and an amount" {
 test "a quote is encrypted, its mint and expiration are not" {
     provide { std.sys.Host } {
         provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
-            let quote = Quote {
-                id: "quote-id",
-                mint: url("https://mint.example.com")?,
-                expiration: .Some(nostr.Timestamp.from_secs(1_700_000_000)),
-            }
+            let quote = Quote.new("quote-id", url("https://mint.example.com")?, .Some(nostr.Timestamp.from_secs(1_700_000_000)))
+            defer quote.wipe()
             let event = sign(quote.to_draft()?)?
             assert event.kind == .CashuWalletQuote
             assert event.tags == nostr.Tags.from_rows([["mint", "https://mint.example.com/"], ["expiration", "1700000000"]])?
             assert opened(event)? == "quote-id"
-            assert Quote.parse(event)? == quote
+            let back = Quote.parse(event)?
+            defer back.wipe()
+            assert back == quote
 
-            let lasting = Quote { id: "quote-id", mint: quote.mint.clone() }
+            let lasting = Quote.new("quote-id", quote.mint.clone())
+            defer lasting.wipe()
             let draft = lasting.to_draft()?
             let expiration = draft.tags.expiration() ?? nostr.Timestamp.from_secs(0)
             let now = nostr.Timestamp.now()
@@ -182,7 +252,9 @@ test "shown records hide their secrets" {
     let wallet = Wallet { key: wallet_key()?, mints: [url("https://example.com")?] }
     defer wallet.wipe()
     let secret = proof("proof-id", "cashu-bearer-secret", "proof-signature")
-    let quote = Quote { id: "quote-capability", mint: url("https://example.com")? }
+    defer secret.wipe()
+    let quote = Quote.new("quote-capability", url("https://example.com")?)
+    defer quote.wipe()
     let shown = "$wallet $secret $quote"
     assert shown.contains("<REDACTED>")
     assert !shown.contains("71a8c14c")
@@ -196,28 +268,22 @@ priv fn some_ids(mut t: std.Tape) -> Vec<nostr.EventId> {
     out
 }
 
-priv fn some_texts(mut t: std.Tape) -> Vec<str> {
-    let out: Vec<str> = []
-    for _ in 0..t.uint_span(0, 3) { out.push(t.utf8(8)) }
-    out
-}
-
 test "any token and history survive the round trip" {
     provide { std.sys.Host } {
         provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
             let mint = url("https://mint.example.com")?
             verify.property(name: "nip60_round_trip", trials: 50) { mut tape =>
                 let proofs: Vec<Proof> = []
-                for _ in 0..tape.uint_span(0, 4) {
-                    proofs.push(Proof { id: tape.utf8(8), amount: tape.uint_span(0, std.u64.MAX), secret: tape.utf8(20), c: tape.utf8(8) })
+                for _ in 0..tape.uint_span(1, 4) {
+                    proofs.push(Proof.new(tape.utf8(8), tape.uint_span(0, std.u64.MAX), tape.utf8(20), tape.utf8(8)))
                 }
-                let token = Token {
-                    mint: mint.clone(),
-                    unit: if tape.bool() { .Some(tape.utf8(4)) } else { .None },
-                    proofs: move proofs,
-                    del: some_texts(mut tape),
-                }
-                let token_back = Token.parse(sign(token.to_draft()?)?)? == token
+                let unit: Option<str> = if tape.bool() { .Some(tape.utf8(4)) } else { .None }
+                let token = Token.new(mint.clone(), move proofs, move unit, some_ids(mut tape))
+                defer token.wipe()
+                let event = sign(token.to_draft()?)?
+                let back = Token.parse(event)?
+                defer back.wipe()
+                let token_back = opened(sign(back.to_draft()?)?)? == opened(event)?
                 let history = History {
                     direction: if tape.bool() { .In } else { .Out },
                     amount: tape.uint_span(0, std.u64.MAX),

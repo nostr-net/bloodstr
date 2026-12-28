@@ -9,7 +9,7 @@ pub struct Store.Config {
     pub relay_url: Option<RelayUrl> = .None
     /// Whether deletion requests delete (NIP-09).
     pub apply_deletions: bool = true
-    /// Whether requests to vanish delete and ban their author (NIP-62).
+    /// Whether requests to vanish remove events through the request time (NIP-62).
     pub apply_vanish_requests: bool = true
 }
 
@@ -22,9 +22,18 @@ pub layer Store.Memory: Store needs { std.sys.Clock } {
         index.with_mutex { mut s => s.save(event, now) }
     }
     fn status(id: EventId) -> Store.Status { index.with_mutex { mut s => s.status(id) } }
-    fn event(id: EventId) -> Option<Event> { index.with_mutex { mut s => s.event(id) } }
-    fn query(filter: Filter) -> Vec<Event> { index.with_mutex { mut s => s.query(filter) } }
-    fn count(filter: Filter) -> u64 { index.with_mutex { mut s => s.count(filter) } }
+    fn event(id: EventId) -> Option<Event> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.event(id, now) }
+    }
+    fn query(filter: Filter) -> Vec<Event> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.query(filter, now) }
+    }
+    fn count(filter: Filter) -> u64 {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.count(filter, now) }
+    }
     fn ids(filter: Filter) -> Vec<(EventId, Timestamp)> {
         let now = Timestamp.now()
         index.with_mutex { mut s => s.ids(filter, now) }
@@ -42,9 +51,18 @@ pub layer Store.MemoryWith(move config: Store.Config): Store needs { std.sys.Clo
         index.with_mutex { mut s => s.save(event, now) }
     }
     fn status(id: EventId) -> Store.Status { index.with_mutex { mut s => s.status(id) } }
-    fn event(id: EventId) -> Option<Event> { index.with_mutex { mut s => s.event(id) } }
-    fn query(filter: Filter) -> Vec<Event> { index.with_mutex { mut s => s.query(filter) } }
-    fn count(filter: Filter) -> u64 { index.with_mutex { mut s => s.count(filter) } }
+    fn event(id: EventId) -> Option<Event> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.event(id, now) }
+    }
+    fn query(filter: Filter) -> Vec<Event> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.query(filter, now) }
+    }
+    fn count(filter: Filter) -> u64 {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.count(filter, now) }
+    }
     fn ids(filter: Filter) -> Vec<(EventId, Timestamp)> {
         let now = Timestamp.now()
         index.with_mutex { mut s => s.ids(filter, now) }
@@ -85,12 +103,16 @@ priv struct StoreIndex {
     order: std.BTreeSet<Store.Position> = std.BTreeSet.new()
     by_author: std.BTreeSet<Store.ByAuthor> = std.BTreeSet.new()
     by_kind: std.BTreeSet<Store.ByKind> = std.BTreeSet.new()
+    /// The events with a NIP-40 `expiration`, by its time: what a count of everything leaves out.
+    expiring: std.BTreeSet<(Timestamp, Store.Position)> = std.BTreeSet.new()
     /// The one stored event of each replaceable or addressable address.
     latest: std.BTreeMap<Address, Store.Position> = std.BTreeMap.new()
     deleted_ids: std.BTreeSet<EventId> = std.BTreeSet.new()
+    /// The author of an unseen target is not known until it arrives.
+    pending: std.BTreeSet<(EventId, PublicKey)> = std.BTreeSet.new()
     /// Up to which time the versions of an address are deleted.
     deleted_addresses: std.BTreeMap<Address, Timestamp> = std.BTreeMap.new()
-    vanished: std.BTreeSet<PublicKey> = std.BTreeSet.new()
+    vanished: std.BTreeMap<PublicKey, Timestamp> = std.BTreeMap.new()
 }
 
 priv fn StoreIndex.shared(move config: Store.Config) -> std.sync.Shared<std.sync.Mutex<StoreIndex>> {
@@ -106,7 +128,16 @@ fn StoreIndex.save(mut s: StoreIndex, event: Event, now: Timestamp) -> Store.Out
     if kind.is_ephemeral() { return .Rejected(.Ephemeral) }
     if s.ages.contains(event.id) { return .Rejected(.Duplicate) }
     if s.deleted_ids.contains(event.id) { return .Rejected(.Deleted) }
-    if s.vanished.contains(event.pubkey) { return .Rejected(.Vanished) }
+    if kind != .Deletion && kind != .RequestToVanish && s.pending.remove((event.id, event.pubkey)) {
+        let _ = s.deleted_ids.insert(event.id)
+        return .Rejected(.Deleted)
+    }
+    if s.vanished.get_cloned(event.pubkey) is .Some(until) && event.created_at <= until { return .Rejected(.Vanished) }
+    if kind == .GiftWrap && !s.vanished.is_empty() {
+        for recipient in event.tags.public_keys() {
+            if s.vanished.get_cloned(recipient) is .Some(until) && event.created_at <= until { return .Rejected(.Vanished) }
+        }
+    }
     let address = event.address()
     if address is .Some(a) {
         if s.deleted_addresses.get_cloned(a) is .Some(until) && event.created_at <= until { return .Rejected(.Deleted) }
@@ -130,7 +161,7 @@ fn StoreIndex.save(mut s: StoreIndex, event: Event, now: Timestamp) -> Store.Out
         if !s.apply_deletion(event) { return .Rejected(.ForeignDeletion) }
     } else if s.config.apply_vanish_requests && kind == .RequestToVanish
         && nostr.nip62.applies_to(event.tags, s.config.relay_url) {
-        s.vanish(event.pubkey)
+        s.vanish(event.pubkey, event.created_at)
     }
 
     if replaced is .Some(old) { s.remove(old) }
@@ -157,17 +188,18 @@ priv fn StoreIndex.apply_deletion(mut s: StoreIndex, request: Event) -> bool {
     }
 
     for id in ids {
-        let .Some(position) = s.position(id) else { continue }
-        // NIP-09: deleting a deletion request has no effect.
-        let is_request = match s.events.get_view(position) { .Some(target) => target.kind == .Deletion, .None => false }
-        if is_request { continue }
+        let .Some(position) = s.position(id) else {
+            if !s.deleted_ids.contains(id) { let _ = s.pending.insert((id, author)) }
+            continue
+        }
+        // NIP-09 and NIP-62: neither request can be undone by a deletion.
+        if s.events.get_view(position) is .Some(target) && (target.kind == .Deletion || target.kind == .RequestToVanish) { continue }
         s.remove(position)
         let _ = s.deleted_ids.insert(id)
     }
     for address in addresses {
         // NIP-01: a replaceable address has no identifier, so one with it names nothing.
-        let named = address.kind.is_addressable() || (address.kind.is_replaceable() && address.identifier.is_empty())
-        if !named { continue }
+        if !address.is_valid() { continue }
         if s.latest.get_cloned(address) is .Some(position) && position.time() <= request.created_at {
             s.remove(position)
         }
@@ -180,13 +212,18 @@ priv fn StoreIndex.apply_deletion(mut s: StoreIndex, request: Event) -> bool {
     true
 }
 
-/// Bans the author and removes their events and the gift wraps sent to them (NIP-62).
-priv fn StoreIndex.vanish(mut s: StoreIndex, author: PublicKey) {
-    let _ = s.vanished.insert(author)
-    let _ = s.delete(Filter { authors: .Some([author]) })
-    let wraps = Filter { kinds: .Some([.GiftWrap]) }
-    wraps.insert_tag(TagLetter.P, author.to_hex())
-    let _ = s.delete(wraps)
+/// NIP-62 covers events through the request time, not subsequent use of the key.
+priv fn StoreIndex.vanish(mut s: StoreIndex, author: PublicKey, until: Timestamp) {
+    let _ = s.vanished.replace(author, until)
+    let _ = s.delete(Filter { authors: .Some([author]), until: .Some(until) })
+    // The recipient is the key a `p` tag decodes to, in whatever case it is spelled.
+    for position in s.select(Filter { kinds: .Some([.GiftWrap]), until: .Some(until) }) {
+        let named = match s.events.get_view(position) {
+            .Some(wrap) => wrap.tags.public_keys().any { key => key == author }
+            .None => false
+        }
+        if named { s.remove(position) }
+    }
 }
 
 priv fn StoreIndex.insert(mut s: StoreIndex, event: Event, position: Store.Position, move address: Option<Address>) {
@@ -194,6 +231,7 @@ priv fn StoreIndex.insert(mut s: StoreIndex, event: Event, position: Store.Posit
     let _ = s.by_author.insert(Store.ByAuthor { author: event.pubkey, position })
     let _ = s.by_kind.insert(Store.ByKind { author: event.pubkey, kind: event.kind.to_u16(), position })
     if move address is .Some(a) { let _ = s.latest.replace(move a, position) }
+    if event.tags.expiration() is .Some(at) { let _ = s.expiring.insert((at, position)) }
     s.ages.insert(event.id, position.age)
     s.events.insert(position, event.clone())
 }
@@ -204,6 +242,7 @@ priv fn StoreIndex.remove(mut s: StoreIndex, position: Store.Position) {
     let _ = s.order.remove(position)
     let _ = s.by_author.remove(Store.ByAuthor { author: event.pubkey, position })
     let _ = s.by_kind.remove(Store.ByKind { author: event.pubkey, kind: event.kind.to_u16(), position })
+    if event.tags.expiration() is .Some(at) { let _ = s.expiring.remove((at, position)) }
     if event.address() is .Some(address) {
         if s.latest.get_cloned(address) == .Some(position) { let _ = s.latest.remove(address) }
     }
@@ -220,34 +259,35 @@ priv fn StoreIndex.status(s: StoreIndex, id: EventId) -> Store.Status {
     if s.deleted_ids.contains(id) { .Deleted } else if s.ages.contains(id) { .Stored } else { .Unknown }
 }
 
-fn StoreIndex.event(s: StoreIndex, id: EventId) -> Option<Event> {
-    match s.position(id) {
-        .Some(position) => s.events.get_cloned(position)
-        .None => .None
+/// Reads leave out what is expired at `now`; before limits count, too.
+fn StoreIndex.event(s: StoreIndex, id: EventId, now: Timestamp) -> Option<Event> {
+    let .Some(position) = s.position(id) else { return .None }
+    match s.events.get_view(position) {
+        .Some(event) if !event.is_expired(now) => .Some(event.to_owned())
+        _ => .None
     }
 }
 
-fn StoreIndex.query(s: StoreIndex, filter: Filter) -> Vec<Event> {
-    let positions = s.select(filter)
+fn StoreIndex.query(s: StoreIndex, filter: Filter, now: Timestamp) -> Vec<Event> {
+    let positions = s.select(filter, .Some(now))
     let out: Vec<Event> = Vec.with_capacity(positions.len())
     for position in positions { if s.events.get_cloned(position) is .Some(event) { out.push(event) } }
     out
 }
 
-priv fn StoreIndex.count(s: StoreIndex, filter: Filter) -> u64 {
+priv fn StoreIndex.count(s: StoreIndex, filter: Filter, now: Timestamp) -> u64 {
     let everything = filter.ids is .None && filter.authors is .None && filter.kinds is .None && filter.tags.is_empty()
         && filter.since is .None && filter.until is .None && filter.search is .None && filter.limit is .None
-    if everything { s.events.len() } else { s.select(filter).len() }
+    if !everything { return s.select(filter, .Some(now)).len() }
+    let expired: u64 = 0
+    let first = (Timestamp.from_secs(0), Store.Position { age: 0, id: EventId { bytes: [0; 32] } })
+    let last = (now, Store.Position { age: std.u64.MAX, id: EventId { bytes: [255; 32] } })
+    s.expiring.for_each_range(.Included(first), .Included(last)) { _ => expired += 1 }
+    s.events.len() - expired
 }
 
 fn StoreIndex.ids(s: StoreIndex, filter: Filter, now: Timestamp) -> Vec<(EventId, Timestamp)> {
-    let out: Vec<(EventId, Timestamp)> = []
-    for position in s.select(filter) {
-        if s.events.get_view(position) is .Some(event) && !event.is_expired(now) {
-            out.push((event.id, event.created_at))
-        }
-    }
-    out
+    [(position.id, position.time()) for position in s.select(filter, .Some(now))]
 }
 
 priv fn StoreIndex.delete(mut s: StoreIndex, filter: Filter) -> u64 {
@@ -262,10 +302,23 @@ priv fn StoreIndex.clear(mut s: StoreIndex) {
     s.order.clear()
     s.by_author.clear()
     s.by_kind.clear()
+    s.expiring.clear()
     s.latest.clear()
     s.deleted_ids.clear()
+    s.pending.clear()
     s.deleted_addresses.clear()
     s.vanished.clear()
+}
+
+/// Reads skip expired events before counting toward a limit; `delete` takes them too.
+priv struct Store.Match {
+    filter: Filter.Matcher
+    now: Option<Timestamp>
+}
+
+priv fn Store.Match.matches(m: Store.Match, event: Event) -> bool {
+    if !m.filter.matches(event) { return false }
+    match m.now { .Some(at) => !event.is_expired(at), .None => true }
 }
 
 /// Ends an index walk once it has enough.
@@ -275,7 +328,7 @@ priv struct Store.Enough {}
 /// The positions of the events the filter selects, in result order and at most its limit. Uses the
 /// ID or author index when the filter names them, few enough authors, and scans the time span
 /// otherwise.
-priv fn StoreIndex.select(s: StoreIndex, filter: Filter) -> Vec<Store.Position> {
+fn StoreIndex.select(s: StoreIndex, filter: Filter, now: Option<Timestamp> = .None) -> Vec<Store.Position> {
     // Each value is walked once, however often the filter repeats it.
     let once = filter.deduped()
     let out: Vec<Store.Position> = []
@@ -285,7 +338,7 @@ priv fn StoreIndex.select(s: StoreIndex, filter: Filter) -> Vec<Store.Position> 
     if limit == 0 || newest > oldest { return out }
     let first = Store.Position { age: newest, id: EventId { bytes: [0; 32] } }
     let last = Store.Position { age: oldest, id: EventId { bytes: [255; 32] } }
-    let matcher = once.matcher()
+    let matcher = Store.Match { filter: once.matcher(), now }
 
     if once.ids is .Some(ids) {
         for id in ids {
@@ -323,7 +376,7 @@ priv fn StoreIndex.walk<K: Ord>(
     move from: K,
     move to: K,
     position: K -> Store.Position,
-    matcher: Filter.Matcher,
+    matcher: Store.Match,
     limit: u64,
     move out: Vec<Store.Position>,
 ) -> Vec<Store.Position> {
@@ -340,7 +393,7 @@ priv fn StoreIndex.walk<K: Ord>(
     out
 }
 
-priv fn StoreIndex.scan(s: StoreIndex, first: Store.Position, last: Store.Position, matcher: Filter.Matcher, limit: u64)
+priv fn StoreIndex.scan(s: StoreIndex, first: Store.Position, last: Store.Position, matcher: Store.Match, limit: u64)
     -> Vec<Store.Position>
 {
     let out: Vec<Store.Position> = []

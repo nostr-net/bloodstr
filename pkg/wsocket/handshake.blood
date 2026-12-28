@@ -24,11 +24,24 @@ priv fn header_value(headers: [(str, str)], name: str) -> Option<str> {
     .None
 }
 
-/// Whether a comma or space separated header value lists `token`, ignoring ASCII case.
-priv fn has_token(value: str, token: str) -> bool {
-    for part in value.split(",") {
-        for word in part.split(" ") {
-            if word.eq_ignore_ascii_case(token) { return true }
+/// A field that must occur exactly once.
+priv fn single_header(headers: [(str, str)], name: str) -> Option<view str> from { headers } {
+    let found: Option<view str> = .None
+    for h in headers {
+        if h.0.eq_ignore_ascii_case(name) {
+            if found.is_some() { return .None }
+            found = .Some(h.1)
+        }
+    }
+    found
+}
+
+/// Whether a `Connection` field lists `Upgrade`. Its other options are none of our business.
+priv fn connection_upgrade(headers: [(str, str)]) -> bool {
+    for h in headers {
+        if !h.0.eq_ignore_ascii_case("connection") { continue }
+        for part in h.1.split(",") {
+            if part.trim_view().eq_ignore_ascii_case("upgrade") { return true }
         }
     }
     false
@@ -37,17 +50,25 @@ priv fn has_token(value: str, token: str) -> bool {
 /// Why a request cannot be upgraded, or `.None` when it can.
 priv fn upgrade_refusal(method: str, headers: [(str, str)]) -> Option<Error> {
     if method != "GET" { return .Some(.Method) }
-    if !has_token(header_value(headers, "connection") ?? "", "upgrade") {
-        return .Some(.MissingHeader { name: "Connection" })
+    let .Some(host) = single_header(headers, "host") else { return .Some(.MissingHeader("Host")) }
+    if host.is_empty() || !is_visible(host) || host.contains(",") { return .Some(.MissingHeader("Host")) }
+    if !connection_upgrade(headers) { return .Some(.MissingHeader("Connection")) }
+    let websocket = false
+    for h in headers {
+        if h.0.eq_ignore_ascii_case("upgrade") {
+            for part in h.1.split(",") {
+                if part.trim_view().eq_ignore_ascii_case("websocket") { websocket = true }
+            }
+        }
     }
-    if !(header_value(headers, "upgrade") ?? "").eq_ignore_ascii_case("websocket") {
-        return .Some(.MissingHeader { name: "Upgrade" })
+    if !websocket { return .Some(.MissingHeader("Upgrade")) }
+    if !(single_header(headers, "sec-websocket-version") is .Some("13")) {
+        return .Some(.MissingHeader("Sec-WebSocket-Version"))
     }
-    if (header_value(headers, "sec-websocket-version") ?? "") != "13" {
-        return .Some(.MissingHeader { name: "Sec-WebSocket-Version" })
-    }
-    if header_value(headers, "sec-websocket-key") is .None {
-        return .Some(.MissingHeader { name: "Sec-WebSocket-Key" })
+    let .Some(key) = single_header(headers, "sec-websocket-key") else { return .Some(.MissingHeader("Sec-WebSocket-Key")) }
+    let nonce: [u8; 16] = [0; 16]
+    if (std.enc.base64_decode_into(key, .Standard, mut nonce) ?? 0) != 16 {
+        return .Some(.MissingHeader("Sec-WebSocket-Key"))
     }
     .None
 }
@@ -58,10 +79,11 @@ pub fn is_upgrade_request(method: str, headers: [(str, str)]) -> bool {
     upgrade_refusal(method, headers) is .None
 }
 
-/// The offset just past the first `\r\n\r\n`, searching from `from`.
+/// The terminator must fit inside the head limit. Later bytes may be frames.
 priv fn head_end(data: [u8], from: u64) -> Option<u64> {
     let i = from
-    while i + 4 <= data.len() {
+    let limit = std.num.min(data.len(), MAX_HEAD)
+    while i < limit && limit - i >= 4 {
         if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' {
             return .Some(i + 4)
         }
@@ -102,8 +124,22 @@ pub fn RequestHead.header(h: RequestHead, name: str) -> Option<str> {
 priv fn parse_request(head: [u8]) -> RequestHead fails { Error } {
     let parsed = parse_head(head)?
     let parts = parsed.first.split(" ")
-    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") { fail .MalformedHead }
+    if parts.len() != 3 || !is_token(parts[0]) || parts[1].is_empty() || !is_visible(parts[1]) || !http_version(parts[2]) {
+        fail .MalformedHead
+    }
     RequestHead { method: parts[0].clone(), target: parts[1].clone(), version: parts[2].clone(), headers: parsed.headers }
+}
+
+priv fn http_version(s: str) -> bool {
+    s.len() == 8 && s.starts_with("HTTP/1.") && s.byte(7) >= '0' && s.byte(7) <= '9'
+}
+
+priv fn field_value(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b < ' ' && b != '\t') || b == 127 { return false }
+    }
+    true
 }
 
 priv fn parse_head(head: [u8]) -> Head fails { Error } {
@@ -111,6 +147,7 @@ priv fn parse_head(head: [u8]) -> Head fails { Error } {
         std.Malformed { .. } => fail .MalformedHead,
     }
     let lines = text.split("\r\n")
+    if !field_value(lines[0]) { fail .MalformedHead }
     let headers: Vec<(str, str)> = []
     for i in 1..lines.len() {
         let line = lines[i]
@@ -119,6 +156,7 @@ priv fn parse_head(head: [u8]) -> Head fails { Error } {
         let name: view str = line[..colon]
         if !is_token(name) { fail .MalformedHead }
         let value: view str = line[colon + 1..]
+        if !field_value(value) { fail .MalformedHead }
         if headers.len() == MAX_HEADERS { fail .TooManyHeaders }
         headers.push((name.to_owned(), value.trim()))
     }
@@ -145,7 +183,7 @@ priv fn is_delimiter(c: u8) -> bool {
 priv struct Request {
     priv bytes: std.bytes.Bytes,
     priv accept: str,
-    priv protocols: Option<str>,
+    priv protocols: Vec<str>,
 }
 
 /// Whether `s` can stand in a request line or `Host` header without ending it.
@@ -159,8 +197,17 @@ priv fn is_visible(s: str) -> bool {
 
 priv fn build_request(host: str, target: str, key: str, extra: [(str, str)]) -> Request fails { Error } {
     if !is_visible(host) || !is_visible(target) { fail .InvalidUrl }
+    let protocols: Vec<str> = []
     for h in extra {
-        if !is_token(h.0) || h.1.contains("\r") || h.1.contains("\n") { fail .InvalidHeader { name: h.0.clone() } }
+        if !is_token(h.0) || !field_value(h.1) { fail .InvalidHeader { name: h.0.clone() } }
+        if h.0.eq_ignore_ascii_case("sec-websocket-extensions") { fail .InvalidHeader { name: h.0.clone() } }
+        if h.0.eq_ignore_ascii_case("sec-websocket-protocol") {
+            for part in h.1.split(",") {
+                let protocol = part.trim()
+                if !is_token(protocol) || protocols.contains(protocol) { fail .InvalidHeader { name: h.0.clone() } }
+                protocols.push(protocol)
+            }
+        }
     }
     let out = std.bytes.Bytes.new()
     out.push_str("GET ")
@@ -192,7 +239,7 @@ priv fn build_request(host: str, target: str, key: str, extra: [(str, str)]) -> 
         }
     }
     out.push_str("\r\n")
-    Request { bytes: out, accept: accept_key(sent_key), protocols: header_value(extra, "sec-websocket-protocol") }
+    Request { bytes: out, accept: accept_key(sent_key), protocols }
 }
 
 priv fn put_header(mut out: std.bytes.Bytes, name: str, value: str) {
@@ -205,30 +252,35 @@ priv fn put_header(mut out: std.bytes.Bytes, name: str, value: str) {
 priv fn check_response(head: [u8], request: Request) fails { Error } {
     let parsed = parse_head(head)?
     let parts = parsed.first.split(" ")
-    if parts.len() < 2 || !parts[0].starts_with("HTTP/1.") { fail .MalformedHead }
+    // The space after the status code is required, but some servers leave it out.
+    if parts.len() < 2 || !http_version(parts[0]) || parts[1].len() != 3 { fail .MalformedHead }
     if parts[0] == "HTTP/1.0" { fail .HttpVersion }
-    let status: u64 = try { std.num.parse_u64(parts[1])? } catch { _ => fail .MalformedHead }
-    if status != 101 {
-        if status > 999 { fail .MalformedHead }
-        fail .Status { status: status.to_u16() }
+    let status: u16 = 0
+    for i in 0..3 {
+        let d = parts[1].byte(i)
+        if d < '0' || d > '9' { fail .MalformedHead }
+        status = status * 10 + (d - '0').to_u16()
     }
-    if !(header_value(parsed.headers, "upgrade") ?? "").eq_ignore_ascii_case("websocket") {
-        fail .MissingHeader { name: "Upgrade" }
+    if status < 100 { fail .MalformedHead }
+    if status != 101 { fail .Status(status) }
+    // A proxy may repeat the server's `Upgrade`; every copy has to agree.
+    let upgraded = false
+    for h in parsed.headers {
+        if !h.0.eq_ignore_ascii_case("upgrade") { continue }
+        if !h.1.eq_ignore_ascii_case("websocket") { fail .MissingHeader { name: "Upgrade" } }
+        upgraded = true
     }
-    if !(header_value(parsed.headers, "connection") ?? "").eq_ignore_ascii_case("upgrade") {
-        fail .MissingHeader { name: "Connection" }
-    }
-    if (header_value(parsed.headers, "sec-websocket-accept") ?? "") != request.accept { fail .AcceptMismatch }
-    match header_value(parsed.headers, "sec-websocket-protocol") {
-        .Some(chosen) => {
-            let offered = request.protocols ?? fail .Subprotocol
-            let known = false
-            for p in offered.split(",") {
-                if p.trim() == chosen { known = true }
-            }
-            if !known { fail .Subprotocol }
+    if !upgraded { fail .MissingHeader { name: "Upgrade" } }
+    if !connection_upgrade(parsed.headers) { fail .MissingHeader { name: "Connection" } }
+    let .Some(accept) = single_header(parsed.headers, "sec-websocket-accept") else { fail .AcceptMismatch }
+    if accept != request.accept { fail .AcceptMismatch }
+    let selected = false
+    for h in parsed.headers {
+        if h.0.eq_ignore_ascii_case("sec-websocket-extensions") { fail .InvalidHeader { name: h.0.clone() } }
+        if h.0.eq_ignore_ascii_case("sec-websocket-protocol") {
+            if selected || !request.protocols.contains(h.1) { fail .Subprotocol }
+            selected = true
         }
-        .None => if request.protocols is .Some { fail .Subprotocol },
     }
 }
 

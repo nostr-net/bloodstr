@@ -56,7 +56,7 @@ test "every field of a relay document is read" {
     let doc = parse(DOCUMENT)?
     assert doc.name == .Some("Test Relay")
     assert doc.description == .Some("A test relay for unit testing")
-    assert doc.self_pubkey == .Some(nostr.PublicKey.from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?)
+    assert doc.self_pubkey == .Some("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
     assert doc.supported_nips == .Some([1, 9, 11])
     let .Some(limitation) = doc.limitation else { assert false }
     assert limitation.max_subid_length == .Some(71) && limitation.created_at_lower_limit == .Some(94608000)
@@ -124,4 +124,10 @@ test "any limitation survives the round trip" {
         }
         (try std.json.decode<Document>(std.json.encode(doc))) is .Ok(back) && back == doc
     }
+}
+
+test "what a relay sends in place of a key or URL costs only that field" {
+    let doc = parse(r#"{"name":"n","pubkey":"npub1xtscya34g58tk0z605fvr788k263gsu6cy9x0mhnm87echrgufzsevkk5s","software":"NFDB"}"#)?
+    assert doc.name == .Some("n") && doc.software == .Some("NFDB")
+    assert doc.pubkey is .Some(_)
 }

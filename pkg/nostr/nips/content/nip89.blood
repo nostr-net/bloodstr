@@ -23,7 +23,7 @@ pub fn Client.parse(tag: nostr.Tag) -> Client fails { nostr.Error } {
     if tag.name() != "client" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
     let client = Client { name: tag.field(1)?.to_owned() }
     if tag.get(2) is .Some(text) {
-        if (try nostr.Address.parse(text.to_owned())) is .Ok(address) {
+        if (try nostr.Address.parse(text.to_owned())) is .Ok(address) && address.kind.to_u16() == 31990 {
             let relay: Option<nostr.RelayUrl> = (try tag.relay_url(3)).ok()
             client.handler = .Some(Client.Handler { address: address.clone(), relay })
         }
@@ -35,7 +35,7 @@ impl nostr.ToTag for Client {
     fn write_tag(x: Client, mut w: nostr.Tag.Writer) {
         w.push("client")
         w.push(x.name)
-        if x.handler is .Some(handler) {
+        if x.handler is .Some(handler) && handler.address.kind.to_u16() == 31990 {
             w.push("${handler.address}")
             if handler.relay is .Some(relay) { w.push(relay.as_str()) }
         }

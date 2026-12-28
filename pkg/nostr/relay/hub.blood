@@ -5,11 +5,12 @@ namespace nostr.relay
 priv struct Published {
     /// Its place among the relay's publications, taken after the event was stored.
     number: u64
+    expiration: Option<nostr.Timestamp>
     event: nostr.Event
     json: str
 }
 
-/// Who to tell how a served connection ended.
+/// Who to tell how a listener registration or served connection ended.
 priv linear enum Done {
     Nobody
     Caller(std.sync.Sink<Option<Error>>)
@@ -18,7 +19,7 @@ priv linear enum Done {
 /// Work for one connection task.
 priv linear enum Command {
     /// Accept connections from this listener.
-    Listen(std.os.Fd)
+    Listen { fd: std.os.Fd, done: Done }
     /// A TCP connection that has not sent its request yet.
     Accept { fd: std.os.Fd, peer: std.sys.SocketAddr }
     /// A WebSocket stream of [[Relay.serve]].
@@ -115,14 +116,19 @@ priv struct Link {
 priv fn share_link(link: Link) -> Link { Link { commands: link.commands.share(), waker: link.waker.share() } }
 
 /// Queues `command`; a task that has ended drops it.
-priv fn post_through(link: Link, move command: Command) needs { std.sys.Net } {
+priv fn enqueue(link: Link, move command: Command) needs { std.sys.Net } {
     match move link.commands.try_send(command) {
-        .Ok(_) => link.waker.wake(),
+        .Ok(_) => (),
         .Err(e) => match move e {
             .Full { item } => discard(move item),
             .Closed { item } => discard(move item),
         }
     }
+}
+
+priv fn post_through(link: Link, move command: Command) needs { std.sys.Net } {
+    enqueue(link, move command)
+    link.waker.wake()
 }
 
 priv fn release_link(move link: Link) {
@@ -160,7 +166,10 @@ priv struct Hub {
 /// Drops `command` without doing it: closes its socket and tells whoever waits.
 priv fn discard(move command: Command) needs { std.sys.Net } {
     match move command {
-        .Listen(fd) => std.sys.Net.close_quiet(move fd),
+        .Listen { fd, done } => {
+            std.sys.Net.close_quiet(move fd)
+            finish(move done, .Some(.Closed))
+        }
         .Accept { fd, peer: _ } => std.sys.Net.close_quiet(move fd),
         .Upgraded { fd, buffered: _, peer: _, done } => {
             std.sys.Net.close_quiet(move fd)
@@ -195,14 +204,16 @@ priv fn publication_number(hub: Hub) -> u64 { hub.published.fetch_add(1, .SeqCst
 
 priv fn publication(number: u64, move event: nostr.Event) -> std.sync.Shared<Published> {
     let json = std.json.encode(event)
-    std.sync.Shared.new(Published { number, event, json })
+    std.sync.Shared.new(Published { number, expiration: event.tags.expiration(), event, json })
 }
 
 /// Queues `published` for the subscriptions of every task.
 priv fn fan_in(hub: Hub, published: std.sync.Shared<Published>) needs { std.sys.Net } {
     hub.order.with { mut _turn =>
-        for i in 0..hub.links.len() { post(hub, i, .Publish(published.share())) }
+        for link in hub.links { enqueue(link, .Publish(published.share())) }
     }
+    // Wakers must run outside the lock. Only the order of enqueueing matters.
+    for link in hub.links { link.waker.wake() }
 }
 
 /// [[fan_in]] for an event a worker or a task holds.

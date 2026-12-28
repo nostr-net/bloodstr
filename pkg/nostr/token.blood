@@ -162,7 +162,7 @@ priv fn find_match(mut it: Tokens) -> Option<Tokens.Match> {
         if it.options.hashtags && first == '#' {
             if hashtag_end(it.text, start) is .Some(end) { return matched(mut it, .Hashtag, start, end) }
         }
-        if it.options.nostr_uris && first == 'n' {
+        if it.options.nostr_uris && (first == 'n' || first == 'N') {
             if nostr_uri_end(it.text, start) is .Some(end) { return matched(mut it, .NostrUri, start, end) }
         }
         if it.options.urls && start >= it.no_scheme_before && std.text.is_ascii_alpha(first) {
@@ -190,20 +190,25 @@ priv fn hashtag_end(text: str, start: u64) -> Option<u64> {
     if end == start + 1 { .None } else { .Some(end) }
 }
 
+priv fn has_prefix(text: str, prefix: str) -> bool {
+    text.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(text, 0, prefix.len(), prefix)
+}
+
 /// The end of the `nostr:` URI starting at `start`.
 priv fn nostr_uri_end(text: str, start: u64) -> Option<u64> {
     let rest: view str = text[start..]
-    if !rest.starts_with("nostr:") { return .None }
+    if !has_nostr_scheme(rest) { return .None }
     let entity: view str = rest[6..]
-    let prefix: u64 = if entity.starts_with("nsec") || entity.starts_with("npub") || entity.starts_with("note") {
+    // Bech32 may be written all uppercase; the decoder refuses a mixture.
+    let prefix: u64 = if has_prefix(entity, "nsec") || has_prefix(entity, "npub") || has_prefix(entity, "note") {
         4
-    } else if entity.starts_with("ncryptsec") {
+    } else if has_prefix(entity, "ncryptsec") {
         9
-    } else if entity.starts_with("nprofile") {
+    } else if has_prefix(entity, "nprofile") {
         8
-    } else if entity.starts_with("nevent") {
+    } else if has_prefix(entity, "nevent") {
         6
-    } else if entity.starts_with("naddr") {
+    } else if has_prefix(entity, "naddr") {
         5
     } else {
         return .None
@@ -226,9 +231,27 @@ priv fn url_end(mut it: Tokens, start: u64) -> Option<u64> {
     }
     let after_scheme = at + 3
     let end = after_scheme
-    while end < len && is_allowed_url_byte(it.text.byte(end)) { end += 1 }
-    while end > after_scheme && is_url_trailing_punctuation(it.text.byte(end - 1)) { end -= 1 }
-    // A `)` is punctuation, so none is left at the end to balance against the `(` of the URL.
+    let round: u64 = 0
+    let square: u64 = 0
+    let pos = after_scheme
+    while pos < len {
+        let b = it.text.byte(pos)
+        if b >= 0x80 {
+            let next = std.text.decode_char(it.text, pos)
+            if !continues_url(next.c, it.text.byte(pos - 1)) { break }
+            pos += next.len
+            end = pos
+            continue
+        }
+        if !is_allowed_url_byte(b) { break }
+        pos += 1
+        if b == '(' { round += 1 }
+        else if b == '[' { square += 1 }
+        else if b == ')' && round > 0 { round -= 1 }
+        else if b == ']' && square > 0 { square -= 1 }
+        else if is_url_trailing_punctuation(b) { continue }
+        end = pos
+    }
     if end == after_scheme {
         // No later letter of this scheme does better: do not rescan the run for each of them.
         it.no_scheme_before = at
@@ -266,6 +289,16 @@ priv fn is_allowed_url_byte(b: u8) -> bool {
         '*' | '+' | ',' | ';' | '=' | '%' => true
         _ => false
     }
+}
+
+/// Whether a character beyond ASCII, after the byte `prev`, is still part of a link. Scripts
+/// written with spaces (Latin, Greek, Cyrillic) always are. Chinese, Japanese and others follow
+/// a link without one, so they are only where a part of the URL starts, or go on.
+priv fn continues_url(c: std.text.Char, prev: u8) -> bool {
+    // Punctuation and spaces.
+    if c < 0xC0 || (c >= 0x2000 && c <= 0x206F) || (c >= 0x3000 && c <= 0x303F) { return false }
+    if (c >= 0xFF00 && c <= 0xFF0F) || (c >= 0xFF1A && c <= 0xFF20) { return false }
+    c < 0x530 || prev >= 0x80 || prev == '/' || prev == '.' || prev == '-' || prev == '_' || prev == '=' || prev == '#'
 }
 
 priv fn is_url_trailing_punctuation(b: u8) -> bool {

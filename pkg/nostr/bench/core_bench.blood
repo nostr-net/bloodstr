@@ -19,8 +19,8 @@ priv fn sample_rows() -> Vec<Vec<str>> {
 }
 
 priv fn parse_event() -> nostr.Event {
-    let parsed: Option<nostr.Event> = try std.json.decode(EVENT)
-    match move parsed { .Some(event) => event, .None => parse_event() }
+    let assert .Ok(event) = try std.json.decode<nostr.Event>(EVENT)
+    event
 }
 
 /// The `i`th of the made-up 32-byte values.
@@ -64,7 +64,10 @@ pub fn bench_event_as_json(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_event_verify(mut b: std.perf.Bencher) -> u64 {
     let event = parse_event()
     let total: u64 = 0
-    while b.step() { if (try event.verify()) is .Ok(_) { total += 1 } }
+    while b.step() {
+        let assert .Ok(_) = try event.verify()
+        total += 1
+    }
     total
 }
 
@@ -85,19 +88,29 @@ pub fn bench_tags_parse(mut b: std.perf.Bencher) -> u64 {
     let raw = sample_rows()
     let total: u64 = 0
     while b.step() {
-        let tags: Option<nostr.Tags> = try nostr.Tags.from_rows(raw.view_of())
-        total += (move tags ?? nostr.Tags.new()).len()
+        let assert .Ok(tags) = try nostr.Tags.from_rows(raw.view_of())
+        total += tags.len()
     }
     total
 }
 
 pub fn bench_tags_from_json(mut b: std.perf.Bencher) -> u64 {
-    let parsed: Option<nostr.Tags> = try nostr.Tags.from_rows(sample_rows().view_of())
-    let text = std.json.encode(parsed ?? nostr.Tags.new())
+    let assert .Ok(parsed) = try nostr.Tags.from_rows(sample_rows().view_of())
+    let text = std.json.encode(parsed)
     let total: u64 = 0
     while b.step() {
-        let tags: Option<nostr.Tags> = try std.json.decode(text)
-        total += (move tags ?? nostr.Tags.new()).len()
+        let assert .Ok(tags) = try std.json.decode<nostr.Tags>(text)
+        total += tags.len()
     }
     total
+}
+
+test "the benchmark event verifies and matches only the hit filters" {
+    let event = parse_event()
+    event.verify()?
+    let counts: [u64; 2] = [1, 1000]
+    for count in counts {
+        assert filter_of(event, count, true).matcher().matches(event)
+        assert !filter_of(event, count, false).matcher().matches(event)
+    }
 }

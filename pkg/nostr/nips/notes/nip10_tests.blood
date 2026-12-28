@@ -50,7 +50,7 @@ priv fn note(content: str, pubkey: str, tags: nostr.Tags) -> nostr.Event fails {
 
 test "a reply to the first note of a thread marks it root" {
     let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
-    let draft = Reply.from_event(first, "reply").to_draft()
+    let draft = Reply.from_event(first, "reply").to_draft()?
     assert draft.kind == nostr.Kind.TextNote
     assert draft.content == "reply"
     assert draft.tags == nostr.Tags.from_rows([["e", first.id.to_hex(), "", "root", nostr.internal.BOB.clone()], ["p", nostr.internal.BOB.clone()]])?
@@ -58,23 +58,35 @@ test "a reply to the first note of a thread marks it root" {
 
 test "a nested reply marks the parent and the root and notifies both authors" {
     let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
-    let second = note("reply", nostr.internal.ALICE, Reply.from_event(first, "reply").to_draft().tags)?
+    let second = note("reply", nostr.internal.ALICE, Reply.from_event(first, "reply").to_draft()?.tags)?
     let reply = Reply.from_event(second, "nested reply")
-    let draft = reply.to_draft()
+    let draft = reply.to_draft()?
     assert draft.tags == nostr.Tags.from_rows([
-        ["e", second.id.to_hex(), "", "reply", nostr.internal.ALICE.clone()], ["p", nostr.internal.ALICE.clone()],
         ["e", first.id.to_hex(), "", "root", nostr.internal.BOB.clone()], ["p", nostr.internal.BOB.clone()],
+        ["e", second.id.to_hex(), "", "reply", nostr.internal.ALICE.clone()], ["p", nostr.internal.ALICE.clone()],
     ])?
     let read = Reply.parse(nostr.internal.event_of(draft))?
     assert read.parent.id == second.id
     assert read.root is .Some(found) && found.id == first.id
 }
 
+test "a shared root and parent author is notified once" {
+    let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
+    let second = note("reply", nostr.internal.BOB, Reply.from_event(first, "reply").to_draft()?.tags)?
+    assert Reply.from_event(second, "nested").to_draft()?.tags.public_keys() == [bob()?]
+}
+
+test "a reply cannot target a non-note" {
+    let article = nostr.internal.event_of(nostr.Draft { kind: .LongFormTextNote })
+    let reply = Reply.from_event(article, "reply")
+    assert (try reply.to_draft()) is .Err(.WrongKind { .. })
+}
+
 test "a reply notifies everybody the parent names" {
     let carol = "0000000000000000000000000000000000000000000000000000000000000003"
     let parent = note("root", nostr.internal.BOB, nostr.internal.row(["p", carol]))?
     let reply = Reply.from_event(parent, "reply")
-    assert reply.to_draft().tags.public_keys() == [parent.pubkey, nostr.PublicKey.from_hex(carol)?]
+    assert reply.to_draft()?.tags.public_keys() == [parent.pubkey, nostr.PublicKey.from_hex(carol)?]
 }
 
 test "a thread joined through a reply marker keeps its root" {
@@ -99,7 +111,8 @@ test "every reply reads back" {
         let parent = draw_note(mut t)
         let root: Option<nostr.nip19.Event> = if t.bool() { .Some(draw_note(mut t)) } else { .None }
         let reply = Reply { content: t.utf8(16), parent, root, mentions: t.vec(3, nostr.internal.draw_pubkey) }
-        let back = try Reply.parse(nostr.internal.event_of(reply.to_draft()))
+        let .Ok(draft) = move (try reply.to_draft()) else { return false }
+        let back = try Reply.parse(nostr.internal.event_of(draft))
         back is .Ok(read) && read == reply
     }
 }

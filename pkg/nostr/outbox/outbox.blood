@@ -125,7 +125,9 @@ pub struct Outbox.Facts {
 
 pub fn Outbox.Facts.from_event(event: Event, relay: Option<RelayUrl>) -> Outbox.Facts {
     let facts = Outbox.Facts {}
-    match event.kind {
+    // A list dated past what a file holds would never be replaced: it is not taken.
+    let kind: Kind = if event.created_at.secs > std.i64.MAX.to_u64() { .TextNote } else { Kind.from_u16(event.kind.to_u16()) }
+    match kind {
         .RelayList => {
             facts.list = .Some(.ReadWrite)
             if (try nostr.nip65.RelayList.parse(event)) is .Ok(list) {

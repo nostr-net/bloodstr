@@ -12,11 +12,11 @@ test "a label without a mark is user generated" {
 }
 
 test "a label event names the namespace before the label" {
-    let labeling = Labeling { labels: [Label { value: "value", mark: "namespace" }] }
-    let draft = labeling.to_draft()
+    let labeling = Labeling { labels: [Label { value: "value", mark: "namespace" }], targets: nostr.internal.row(["t", "topic"]) }
+    let draft = labeling.to_draft()?
     assert draft.kind == nostr.Kind.Label
     assert draft.content.is_empty()
-    assert draft.tags == nostr.Tags.from_rows([["L", "namespace"], ["l", "value", "namespace"]])?
+    assert draft.tags == nostr.Tags.from_rows([["L", "namespace"], ["l", "value", "namespace"], ["t", "topic"]])?
 }
 
 test "a label event names each namespace once and keeps its targets" {
@@ -27,12 +27,26 @@ test "a label event names each namespace once and keeps its targets" {
         labels: [Label { value: "en", mark: "ISO-639-1" }, Label { value: "fr", mark: "ISO-639-1" }],
         targets,
     }
-    let draft = labeling.to_draft()
+    let draft = labeling.to_draft()?
     assert draft.tags == nostr.Tags.from_rows([
         ["L", "ISO-639-1"], ["l", "en", "ISO-639-1"], ["l", "fr", "ISO-639-1"],
         ["p", nostr.internal.BOB.clone()], ["r", nostr.internal.RELAY.clone()],
     ])?
     assert Labeling.parse(nostr.internal.event_of(draft))? == labeling
+}
+
+test "a label event is not published without a target" {
+    assert (try Labeling { labels: [Label { value: "spam" }] }.to_draft()) is .Err(.MissingTag { .. })
+}
+
+test "a label outside the declared namespaces is still read" {
+    let tags = nostr.Tags.from_rows([["L", "language"], ["l", "en"]])?
+    let read = Labeling.parse(nostr.internal.event_of(nostr.Draft { kind: .Label, tags }))?
+    assert read.labels == [Label { value: "en" }]
+}
+
+test "an empty mark is user generated" {
+    assert Label.parse(nostr.internal.row(["l", "spam", ""]).at(0))? == Label { value: "spam" }
 }
 
 priv fn draw_label(mut t: std.Tape) -> Label {
@@ -44,9 +58,25 @@ test "every label event reads back" {
         let labels = t.vec(3, draw_label)
         labels.push(draw_label(mut t))
         let targets = nostr.Tags.new()
-        for _ in 0..t.pick(3) { targets.push(nostr.internal.draw_id(mut t)) }
+        for _ in 0..=t.pick(3) { targets.push(nostr.internal.draw_id(mut t)) }
         let labeling = Labeling { labels, targets, content: t.utf8(16) }
-        let back = try Labeling.parse(nostr.internal.event_of(labeling.to_draft()))
+        let .Ok(draft) = move (try labeling.to_draft()) else { return false }
+        let back = try Labeling.parse(nostr.internal.event_of(draft))
         back is .Ok(read) && read == labeling
     }
+}
+
+test "a label event writes its targets in lowercase" {
+    let upper = std.text.ascii_upper_str(nostr.internal.BOB)
+    let address = "30023:$upper:Title"
+    let targets = nostr.Tags.from_rows([
+        ["e", upper.clone(), "wss://Relay.example.com"], ["p", upper.clone()], ["a", address], ["t", "Permies"],
+        ["r", "https://example.com/A"],
+    ])?
+    let draft = Labeling { labels: [Label { value: "x" }], targets }.to_draft()?
+    assert draft.tags == nostr.Tags.from_rows([
+        ["L", "ugc"], ["l", "x", "ugc"], ["e", nostr.internal.BOB.clone(), "wss://Relay.example.com"],
+        ["p", nostr.internal.BOB.clone()], ["a", "30023:${nostr.internal.BOB}:Title"], ["t", "permies"],
+        ["r", "https://example.com/A"],
+    ])?
 }

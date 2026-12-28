@@ -48,7 +48,7 @@ priv fn example(directory: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clo
 | `Cursor.next_key` / `prev_key` / `first_value` / `last_value` / `next_value` / `prev_value` / `seek_value` / `find_value` / `value_count` | multi-values |
 | `Cursor.delete` / `delete_key` / `close` | |
 
-Keys are 1 to 511 bytes (`MAX_KEY_LEN`), as are the values of a `MultiDb`; other values are up to 4 GiB. `map_size` bounds the data file and `max_dbs` the named databases, both defaulting as in C.
+Keys are 1 to 511 bytes (`MAX_KEY_LEN`), and so are the values of a `MultiDb`. Other values are at most 4 GiB minus one byte. `map_size` bounds the data file and `max_dbs` the named databases, both defaulting as in C.
 
 ## Tests
 

@@ -24,6 +24,12 @@ priv fn is_authentic(verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Sig
     true
 }
 
+/// A request retained for authentication or reconnection is not open on the wire.
+priv fn active_request(r: Relay, id: str) -> Option<u64> {
+    let i = find_request(r, id)?
+    if r.requests[i].sent { .Some(i) } else { .None }
+}
+
 /// One text message of the relay.
 priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>)
     needs { Admission, nostr.Outbox, std.Log } {
@@ -47,12 +53,19 @@ priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, verifie
         .Ok { event_id, accepted, message } => on_ok(mut r, event_id, accepted, message, now)
         .Closed { subscription_id, message } => on_closed(mut r, subscription_id.as_str(), message, now)
         .Auth { challenge } => {
+            // Relays such as strfry and khatru repeat the connection's challenge with every
+            // refusal. Answering it twice is refused; only an unanswered question is reopened.
+            if !r.anonymous && r.known_challenge == .Some(challenge.clone()) { return }
+            r.known_challenge = .Some(challenge.clone())
             // A new challenge replaces the previous one and reopens the question (NIP-42).
             r.challenge = .Some(challenge.clone())
+            r.awaiting = .None
+            // Until the new one is answered, a refusal waits for it.
+            r.authenticated = false
             r.anonymous = false
         }
         .Count { subscription_id, count } => {
-            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Count {
+            if active_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Count {
                 let key = r.key
                 reply(mut r, r.requests[i].ticket, .Count { from: key, count })
                 queue_frame(mut r, close_frame(r.requests[i]))
@@ -60,24 +73,35 @@ priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, verifie
             }
         }
         .NegMsg { subscription_id, message } => {
-            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. }
-                && r.requests[i].expected > 0 {
-                r.requests[i].expected -= 1
+            if active_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. }
+                && r.requests[i].expected != .None {
+                r.requests[i].expected = .None
                 let key = r.key
                 reply(mut r, r.requests[i].ticket, .Negentropy { from: key, message: message.clone() })
             }
         }
         .NegErr { subscription_id, message } => {
-            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. } {
-                end_request(mut r, i, .Some(nostr.Relays.Refusal.rejected(message)))
+            if active_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. } {
+                // In answer to `NEG-OPEN` it means what `CLOSED` does, `auth-required` included.
+                if r.requests[i].expected == .First {
+                    on_closed(mut r, subscription_id.as_str(), message, now)
+                } else {
+                    end_request(mut r, i, .Some(nostr.Relays.Refusal.rejected(message)))
+                }
             }
         }
         .Notice(notice) => {
             log_relay(.Warn, r.url, "Notice from the relay.", notice)
-            // A relay without NIP-77 answers `NEG-OPEN` with a notice.
-            let key = r.key
-            for i in 0..r.requests.len() {
-                if r.requests[i].mode is .Sync { .. } { reply(mut r, r.requests[i].ticket, .Notice { from: key, message: notice.clone() }) }
+            // Check once, before copying anything into the replies of concurrent syncs.
+            if !unsupported_notice(notice) { return }
+            let detail: view str = notice[..notice.floor_char_boundary(std.num.min(notice.len(), 512))]
+            let i: u64 = 0
+            while i < r.requests.len() {
+                if r.requests[i].expected != .First {
+                    i += 1
+                    continue
+                }
+                end_request(mut r, i, .Some(.Rejected { prefix: .Some(.Unsupported), message: "negentropy not supported: $detail" }))
             }
         }
     }
@@ -90,26 +114,56 @@ priv fn too_large(limits: Limits, event: nostr.Event) -> bool {
     false
 }
 
-/// Whether the event answers the request: it matches a filter and, until `EOSE`, stays within the
-/// limit of a single filter.
+/// Whether the event answers the request: it matches a filter and, until `EOSE`, can belong to
+/// the stored results, which are the union of each filter's newest `limit` matches. An event that
+/// several filters match may be in the window of any of them, and relays send it in any order: it
+/// is refused only when those windows together cannot hold what only they can hold.
 priv fn fits(mut q: Request, event: nostr.Event) -> bool {
-    if !q.eose && q.filters.len() == 1 && q.filters[0].limit is .Some(limit) && q.received > limit { return false }
-    for matcher in q.matchers {
-        if matcher.matches(event) { return true }
+    // The filters that match and can hold a stored event, a bit each.
+    let within: u64 = 0
+    let room: u64 = 0
+    let matched = false
+    let unlimited = false
+    for i in 0..q.matchers.len() {
+        if !q.matchers[i].matches(event) { continue }
+        matched = true
+        match q.filters[i].limit {
+            .None => unlimited = true
+            .Some(limit) => if limit > 0 && i < 64 {
+                within |= 1 << i
+                room = room.saturating_add(limit)
+            }
+        }
     }
-    false
+    if !matched { return false }
+    // With more filters than bits the limits are left to the relay.
+    if q.eose || unlimited || q.matchers.len() > 64 { return true }
+    if within == 0 { return false }
+    let held: u64 = 0
+    let same: Option<u64> = .None
+    for i in 0..q.windows.len() {
+        let (filters, count) = q.windows[i]
+        if filters & within == filters { held += count }
+        if filters == within { same = .Some(i) }
+    }
+    if held >= room { return false }
+    match same {
+        .Some(i) => q.windows[i] = (within, q.windows[i].1 + 1)
+        .None => q.windows.push((within, 1))
+    }
+    true
 }
 
 priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Timestamp,
     verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>) needs { Admission, nostr.Outbox, std.Log } {
-    let .Some(i) = find_request(r, id) else { return }
+    let .Some(i) = active_request(r, id) else { return }
     // A count or a reconciliation is no subscription: nothing was asked for that could answer it.
     if !(r.requests[i].mode is .Live | .Stored { .. }) { return }
     if too_large(r.settings.limits, event) {
         log_relay(.Error, r.url, "Dropped an event that is too large.")
         return
     }
-    r.requests[i].received += 1
+    if r.requests[i].mode is .Stored { .. } && r.requests[i].accepted.contains(event.id) { return }
     if r.settings.filter_check != .Trust {
         if !fits(mut r.requests[i], event) {
             log_relay(.Warn, r.url, "The relay sent an event its subscription did not ask for.")
@@ -124,7 +178,6 @@ priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Times
     if !Admission.event(r.url, event) { return }
     // A fetch takes each event once, however often the relay sends it.
     if r.requests[i].mode is .Stored { .. } {
-        if r.requests[i].accepted.contains(event.id) { return }
         r.requests[i].accepted.insert(event.id, ())
     }
     if (try nostr.Outbox.learn(event, .Some(r.url.clone()))) is .Err(e) && std.Log.enabled(.Error, LOG) {
@@ -140,7 +193,7 @@ priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Times
 }
 
 priv fn on_eose(mut r: Relay, id: str) {
-    let .Some(i) = find_request(r, id) else { return }
+    let .Some(i) = active_request(r, id) else { return }
     match r.requests[i].mode {
         .Live => {
             r.requests[i].eose = true
@@ -169,12 +222,15 @@ priv fn on_ok(mut r: Relay, event_id: nostr.EventId, accepted: bool, message: st
     }
     let found: Option<u64> = publishing_of(r, event_id)
     let .Some(i) = found else { return }
+    if r.publishing[i].abandoned {
+        let .Ok(_) = try r.publishing.remove(i) else { return }
+        return
+    }
     if accepted {
         end_publishing(mut r, i, .None)
     } else if nostr.RelayMessage.Prefix.parse(message) is .Some(.AuthRequired) && r.publishing[i].retry is .First && !r.anonymous {
         if r.authenticated {
-            r.publishing[i].retry = .Retried
-            send_publishing(mut r, i)
+            retry_publication(mut r, i, now)
         } else {
             r.publishing[i].retry = .Waiting { until: now.saturating_add(r.settings.auth_timeout), message: message.clone() }
             r.publishing[i].sent = false
@@ -194,15 +250,14 @@ priv fn publishing_of(r: Relay, event_id: nostr.EventId) -> Option<u64> {
 }
 
 priv fn on_closed(mut r: Relay, id: str, message: str, now: u64) needs { std.Log } {
-    let .Some(i) = find_request(r, id) else { return }
+    let .Some(i) = active_request(r, id) else { return }
     let prefix = nostr.RelayMessage.Prefix.parse(message)
     let live = r.requests[i].mode is .Live
     match prefix {
         .Some(.AuthRequired) if r.requests[i].retry is .First && !r.anonymous => {
             r.requests[i].sent = false
             if r.authenticated {
-                r.requests[i].retry = .Retried
-                send_request(mut r, i)
+                retry_request(mut r, i, now)
             } else {
                 r.requests[i].retry = .Waiting { until: now.saturating_add(r.settings.auth_timeout), message: message.clone() }
             }
@@ -214,8 +269,8 @@ priv fn on_closed(mut r: Relay, id: str, message: str, now: u64) needs { std.Log
             reply(mut r, r.requests[i].ticket, .Unavailable { from: key })
         }
         _ => {
-            // Without a prefix it is no error: the relay has nothing more for a finite request.
-            let done = prefix is .None && r.requests[i].mode is .Stored { .. }
+            // Some relays end a finite request with an empty CLOSED instead of EOSE.
+            let done = message.is_empty() && r.requests[i].mode is .Stored { .. }
             let refusal: Option<nostr.Relays.Refusal> = if done { .None } else { .Some(nostr.Relays.Refusal.rejected(message)) }
             log_relay(.Debug, r.url, "The relay closed a subscription.", message)
             end_request(mut r, i, move refusal)
@@ -223,20 +278,34 @@ priv fn on_closed(mut r: Relay, id: str, message: str, now: u64) needs { std.Log
     }
 }
 
+/// OK names only the event. Keep the publications in write order, including retries.
+priv fn retry_publication(mut r: Relay, i: u64, now: u64) {
+    let .Ok(p) = move try r.publishing.remove(i) else { return }
+    p.retry = .Retried
+    p.deadline = deadline_after(now, r.settings.publish_timeout)
+    r.publishing.push(move p)
+    send_publishing(mut r, r.publishing.len() - 1)
+}
+
+priv fn retry_request(mut r: Relay, i: u64, now: u64) {
+    r.requests[i].retry = .Retried
+    if r.requests[i].mode is .Stored { .. } | .Count { r.requests[i].deadline = deadline_after(now, r.settings.fetch_timeout) }
+    send_request(mut r, i)
+}
+
 /// Sends again what was refused as `auth-required`.
 priv fn resend_waiting(mut r: Relay, now: u64) {
     for i in 0..r.requests.len() {
         if r.requests[i].retry is .Waiting { .. } {
-            r.requests[i].retry = .Retried
-            if r.requests[i].mode is .Stored { .. } | .Count { r.requests[i].deadline = deadline_after(now, r.settings.fetch_timeout) }
-            send_request(mut r, i)
+            retry_request(mut r, i, now)
         }
     }
-    for i in 0..r.publishing.len() {
+    let i: u64 = 0
+    while i < r.publishing.len() {
         if r.publishing[i].retry is .Waiting { .. } {
-            r.publishing[i].retry = .Retried
-            r.publishing[i].deadline = deadline_after(now, r.settings.publish_timeout)
-            send_publishing(mut r, i)
+            retry_publication(mut r, i, now)
+        } else {
+            i += 1
         }
     }
 }
@@ -272,7 +341,7 @@ priv fn signed(mut r: Relay, move event: Option<nostr.Event>, now: u64) needs { 
     match move event {
         .None => authentication_failed(mut r, "no authentication for this relay")
         .Some(answer) => {
-            if !nostr.nip42.answers(answer, r.url, challenge) {
+            if !nostr.nip42.answers(answer, r.url, challenge) || (try answer.verify()) is .Err(_) {
                 authentication_failed(mut r, "the signed event does not answer the challenge")
                 return
             }

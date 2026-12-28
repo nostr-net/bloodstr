@@ -24,11 +24,9 @@ pub fn Thread.parse(event: nostr.Event) -> Thread fails { nostr.Error } {
 
 /// A reply to `thread`: a NIP-22 comment that names it as the root, as NIP-7D shows it. Replies go
 /// to the thread, not to other replies. `nostr.nip22.Comment.parse` reads them.
-pub fn reply(thread: nostr.Event, content: str, relay: Option<nostr.RelayUrl> = .None) -> nostr.Draft {
+pub fn reply(thread: nostr.Event, content: str, relay: Option<nostr.RelayUrl> = .None) -> nostr.Draft fails { nostr.Error } {
+    if thread.kind != .Thread { fail nostr.Error.WrongKind { expected: .Thread, found: thread.kind } }
     let draft = nostr.Draft { kind: .Comment, content: content.clone() }
-    let hint: view str = match relay { .Some(url) => url.as_str(), .None => "" }
-    draft.tags.push_row(["E", thread.id.to_hex(), hint, thread.pubkey.to_hex()])
-    let number = "${thread.kind}"
-    draft.tags.push_row(["K", number])
+    nostr.nip22.push_targets(mut draft.tags, nostr.nip22.Target.from_event(thread, relay), .None)?
     draft
 }

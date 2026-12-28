@@ -32,6 +32,8 @@ priv fn open(event: nostr.Event, kind: nostr.Kind) -> str
     if event.pubkey != own { fail Error.WrongAuthor }
     if event.kind != kind { fail nostr.Error.WrongKind { expected: kind, found: event.kind } }
     event.verify()?
+    // A history may have all its fields in public tags and nothing to decrypt.
+    if event.content.is_empty() && kind == .CashuWalletSpendingHistory { return "[]" }
     nostr.Signer.decrypt(own, event.content, .Nip44)?
 }
 
@@ -45,17 +47,22 @@ pub linear struct Wallet {
 
 pub fn Wallet.new(move key: nostr.Keys, move mints: Vec<nostr.Url>) -> Wallet { Wallet { key: move key, mints: move mints } }
 
-pub fn Wallet.to_draft(w: Wallet) -> nostr.Draft needs { nostr.Signer } fails { nostr.Signer.Error } {
+pub fn Wallet.to_draft(w: Wallet) -> nostr.Draft needs { nostr.Signer } fails { nostr.Error, nostr.Signer.Error } {
+    if w.mints.is_empty() { fail nostr.Error.MissingTag { name: "mint" } }
+    let owner = nostr.Signer.public_key()?
+    if w.key.public_key() == owner { fail nostr.Error.InvalidTag { name: "privkey" } }
     let rows: Vec<Vec<str>> = [["privkey", std.enc.hex_str(w.key.expose_secret())]]
     for mint in w.mints { rows.push(["mint", mint.as_str().to_owned()]) }
     let plaintext = std.json.encode(rows)
     std.text.zeroize(mut rows[0][1])
-    let sealed = try seal(plaintext)
+    let sealed = try nostr.Signer.encrypt(owner, plaintext, .Nip44)
     std.text.zeroize(mut plaintext)
     nostr.Draft { kind: .CashuWallet, content: sealed? }
 }
 
 /// Needs one private key and at least one mint; unknown fields and mints that are no URL are skipped.
+/// A wallet that another client keyed with the owner's own key is read, to not hide its funds;
+/// [[Wallet.to_draft]] refuses to write one.
 pub fn Wallet.parse(event: nostr.Event) -> Wallet
     needs { nostr.Signer }
     fails { nostr.Error, nostr.Signer.Error, Error, std.json.Bad } {
@@ -109,40 +116,133 @@ impl Show for Wallet {
 }
 
 /// An unspent Cashu proof. It is bearer money: whoever knows `secret` can spend it.
-@derive(Eq, std.Json)
-pub struct Proof {
+pub linear struct Proof {
     /// Keyset ID.
     pub id: str
     /// In the token's unit.
     pub amount: u64
     pub secret: str
     /// The mint's signature.
-    @std.Json(rename: "C", alias: "c") pub c: str
+    pub c: str
+    pub witness: Option<str> = .None
+    pub dleq: Option<std.json.Value> = .None
+    pub spend_info: Option<std.json.Value> = .None
+}
+
+pub fn Proof.new(move id: str, amount: u64, move secret: str, move c: str, move witness: Option<str> = .None,
+    move dleq: Option<std.json.Value> = .None, move spend_info: Option<std.json.Value> = .None) -> Proof {
+    Proof { id: move id, amount, secret: move secret, c: move c, witness: move witness, dleq: move dleq, spend_info: move spend_info }
 }
 
 impl Show for Proof {
-    fn show(x: Proof, mut s: str) { s.push("Proof { id: ${x.id}, amount: ${x.amount}, secret: <REDACTED>, c: ${x.c} }") }
+    fn show(x: Proof, mut s: str) { s.push("Proof { id: ${x.id}, amount: ${x.amount}, secret: <REDACTED> }") }
 }
 
 /// Unspent proofs of one mint (kind 7375).
-@derive(Eq, Show, std.Json)
-pub struct Token {
+pub linear struct Token {
     pub mint: nostr.Url
     /// Unit of the amounts; absent means `sat`.
-    @std.Json(omit_empty: true) pub unit: Option<str> = .None
+    pub unit: Option<str> = .None
     pub proofs: Vec<Proof>
     /// IDs of the token events that this one replaces.
-    pub del: Vec<str> = []
+    pub del: Vec<nostr.EventId> = []
 }
 
-pub fn Token.to_draft(t: Token) -> nostr.Draft needs { nostr.Signer } fails { nostr.Signer.Error } {
-    nostr.Draft { kind: .CashuWalletUnspentProof, content: seal(std.json.encode(t))? }
+pub fn Token.new(move mint: nostr.Url, move proofs: Vec<Proof>, move unit: Option<str> = .None, move del: Vec<nostr.EventId> = []) -> Token {
+    Token { mint: move mint, proofs: move proofs, unit: move unit, del: move del }
 }
 
+impl Show for Token {
+    fn show(x: Token, mut s: str) { s.push("Token { mint: ${x.mint}, proofs: <REDACTED> }") }
+}
+
+// Only the private wire records can be serialized. Move the proofs into and out of them.
+@derive(std.Json)
+priv struct WireProof {
+    id: str
+    amount: u64
+    secret: str
+    @std.Json(rename: "C", alias: "c") c: str
+    /// A string by NUT-00; cashu-ts also stores the object itself.
+    @std.Json(omit_empty: true) witness: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) dleq: Option<std.json.Value> = .None
+    @std.Json(omit_empty: true) spend_info: Option<std.json.Value> = .None
+}
+
+@derive(std.Json)
+priv struct WireToken {
+    mint: nostr.Url
+    @std.Json(omit_empty: true) unit: Option<str> = .None
+    proofs: Vec<WireProof>
+    del: Vec<str> = []
+}
+
+pub fn Proof.wipe(move p: Proof) {
+    let Proof { id: _, amount: _, secret, c: _, witness, dleq: _, spend_info: _ } = move p
+    std.text.zeroize(mut secret)
+    if move witness is .Some(text) { std.text.zeroize(mut text) }
+}
+
+pub fn Token.wipe(move t: Token) {
+    let Token { mint: _, proofs, unit: _, del: _ } = move t
+    proofs.drain_with { move proof => proof.wipe() }
+}
+
+priv fn to_wire(p: Proof) -> WireProof {
+    let witness: Option<std.json.Value> = match p.witness { .Some(text) => .Some(.Str(text.clone())), .None => .None }
+    WireProof {
+        id: p.id.clone(),
+        amount: p.amount,
+        secret: p.secret.clone(),
+        c: p.c.clone(),
+        witness: move witness,
+        dleq: p.dleq.clone(),
+        spend_info: p.spend_info.clone(),
+    }
+}
+
+priv fn from_wire(move p: WireProof) -> Proof {
+    let witness: Option<str> = match move p.witness {
+        .Some(.Str(text)) => .Some(move text)
+        .Some(other) => .Some(std.json.encode(other))
+        .None => .None
+    }
+    Proof.new(move p.id, p.amount, move p.secret, move p.c, move witness, move p.dleq, move p.spend_info)
+}
+
+priv fn clear_proof(mut p: WireProof) {
+    std.text.zeroize(mut p.secret)
+    if move std.mem.replace(mut p.witness, .None) is .Some(.Str(text)) { std.text.zeroize(mut text) }
+}
+
+/// Encrypts the token. Its proofs stay with the caller, who spends them.
+pub fn Token.to_draft(t: Token) -> nostr.Draft needs { nostr.Signer } fails { nostr.Error, nostr.Signer.Error } {
+    if t.proofs.is_empty() { fail nostr.Error.MissingTag { name: "proofs" } }
+    let del: Vec<str> = []
+    for id in t.del { del.push(id.to_hex()) }
+    let wire = WireToken { mint: t.mint.clone(), unit: t.unit.clone(), proofs: [], del: move del }
+    for i in 0..t.proofs.len() { wire.proofs.push(to_wire(t.proofs[i])) }
+    let plaintext = std.json.encode(wire)
+    defer std.text.zeroize(mut plaintext)
+    for i in 0..wire.proofs.len() { clear_proof(mut wire.proofs[i]) }
+    nostr.Draft { kind: .CashuWalletUnspentProof, content: seal(plaintext)? }
+}
+
+/// Entries of `del` that are no event ID are skipped. A token without proofs is read: it still says
+/// which tokens are spent.
 pub fn Token.parse(event: nostr.Event) -> Token
     needs { nostr.Signer }
     fails { nostr.Error, nostr.Signer.Error, Error, std.json.Bad } {
-    std.json.decode<Token>(open(event, .CashuWalletUnspentProof)?)?
+    let plaintext = open(event, .CashuWalletUnspentProof)?
+    defer std.text.zeroize(mut plaintext)
+    let wire = std.json.decode<WireToken>(plaintext)?
+    let del: Vec<nostr.EventId> = []
+    for text in wire.del {
+        if (try nostr.EventId.from_hex(text)) is .Ok(id) { del.push(id) }
+    }
+    let proofs: Vec<Proof> = []
+    for p in move wire.proofs { proofs.push(from_wire(move p)) }
+    Token.new(move wire.mint, move proofs, move wire.unit, move del)
 }
 
 /// Whether funds came in or went out.
@@ -179,7 +279,9 @@ pub fn History.to_draft(h: History) -> nostr.Draft needs { nostr.Signer } fails 
     push_references(mut rows, h.destroyed.view_of(), "destroyed")
     let tags = nostr.Tags.new()
     for id in h.redeemed { tags.push_row(["e", id.to_hex(), "", "redeemed"]) }
-    nostr.Draft { kind: .CashuWalletSpendingHistory, content: seal(std.json.encode(rows))?, tags: move tags }
+    let plaintext = std.json.encode(rows)
+    defer std.text.zeroize(mut plaintext)
+    nostr.Draft { kind: .CashuWalletSpendingHistory, content: seal(plaintext)?, tags: move tags }
 }
 
 /// Files the ID of an `e` reference under its marker; others are skipped.
@@ -196,43 +298,63 @@ priv fn file_reference(mut h: History, id: str, marker: str) {
 pub fn History.parse(event: nostr.Event) -> History
     needs { nostr.Signer }
     fails { nostr.Error, nostr.Signer.Error, Error, std.json.Bad } {
-    let rows = std.json.decode<Vec<Vec<str>>>(open(event, .CashuWalletSpendingHistory)?)?
+    let plaintext = open(event, .CashuWalletSpendingHistory)?
+    defer std.text.zeroize(mut plaintext)
+    let fields = std.json.decode<nostr.Tags>(plaintext)?
     let history = History { direction: .In, amount: 0 }
-    let direction: Option<Direction> = .None
-    let amount: Option<u64> = .None
-    for row in rows {
-        if row.len() < 2 { continue }
-        match row[0] {
-            "direction" => direction = match row[1] {
-                "in" => .Some(.In)
-                "out" => .Some(.Out)
-                _ => fail nostr.Error.InvalidTag { name: "direction" }
+    let direction = false
+    let amount = false
+    // Any field can be encrypted. Prefer the encrypted value if both are present.
+    for public in [false, true] {
+        let tags: view nostr.Tags = if public { event.tags } else { fields }
+        for i in 0..tags.len() {
+            let tag = tags.at(i)
+            let .Some(value) = tag.value() else { continue }
+            match tag.name() {
+                "direction" if !direction => {
+                    history.direction = match value {
+                        "in" => .In
+                        "out" => .Out
+                        _ => fail nostr.Error.InvalidTag { name: "direction" }
+                    }
+                    direction = true
+                }
+                "amount" if !amount => {
+                    history.amount = tag.number(1)?
+                    amount = true
+                }
+                "unit" if history.unit.is_none() => history.unit = .Some(value.to_owned())
+                "e" => file_reference(mut history, value, tag.get(3) ?? "")
+                _ => {}
             }
-            "amount" => amount = .Some(std.num.parse_u64(row[1]) catch { _ => fail nostr.Error.InvalidNumber })
-            "unit" => history.unit = .Some(row[1].clone())
-            "e" if row.len() >= 4 => file_reference(mut history, row[1], row[3])
-            _ => {}
         }
     }
-    // References may also be in the clear; `redeemed` ones should be.
-    for i in 0..event.tags.len() {
-        let tag = event.tags.at(i)
-        if tag.name() == "e" { file_reference(mut history, tag.value() ?? "", tag.get(3) ?? "") }
-    }
-    let .Some(way) = direction else { fail nostr.Error.MissingTag { name: "direction" } }
-    let .Some(total) = amount else { fail nostr.Error.MissingTag { name: "amount" } }
-    history.direction = way
-    history.amount = total
+    if !direction { fail nostr.Error.MissingTag { name: "direction" } }
+    if !amount { fail nostr.Error.MissingTag { name: "amount" } }
     history
 }
 
 /// A mint quote that is waiting to be paid (kind 7374). Publish one only where local state is not enough.
-@derive(Eq)
-pub struct Quote {
+pub linear struct Quote {
     /// The quote ID at the mint, which claims the tokens.
     pub id: str
     pub mint: nostr.Url
     pub expiration: Option<nostr.Timestamp> = .None
+}
+
+pub fn Quote.new(move id: str, move mint: nostr.Url, expiration: Option<nostr.Timestamp> = .None) -> Quote {
+    Quote { id: move id, mint: move mint, expiration }
+}
+
+pub fn Quote.wipe(move q: Quote) {
+    let Quote { id, mint: _, expiration: _ } = move q
+    std.text.zeroize(mut id)
+}
+
+impl Eq for Quote {
+    fn eq(a: Quote, b: Quote) -> bool {
+        a.mint == b.mint && a.expiration == b.expiration && std.crypto.ct_eq(a.id, b.id)
+    }
 }
 
 impl Show for Quote {
@@ -260,6 +382,7 @@ pub fn Quote.parse(event: nostr.Event) -> Quote
     needs { nostr.Signer }
     fails { nostr.Error, nostr.Signer.Error, Error } {
     let id = open(event, .CashuWalletQuote)?
+    errdefer std.text.zeroize(mut id)
     let .Some(url) = event.tags.value("mint") else { fail nostr.Error.MissingTag { name: "mint" } }
     let mint = nostr.Url.parse(url)?
     Quote { id: move id, mint: move mint, expiration: event.tags.expiration() }

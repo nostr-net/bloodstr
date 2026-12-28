@@ -432,6 +432,29 @@ priv layer nostr.Store.OneRead: nostr.Store needs { nostr.Store } {
     ..
 }
 
+test "an event at the time reserved for infinity is left out of a sync, which goes on" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let hostile = nostr.Draft { kind: .TextNote, content: "for ever", created_at: .Some(.from_secs(std.u64.MAX)) }.sign(keys)?
+            assert nostr.Store.save(hostile)? is .Stored
+            assert nostr.Store.save(note(keys, "mine")?)? is .Stored
+            keep_event(net, A, note(keys, "theirs")?)?
+            run(relays: [A]) { client =>
+                // The limit is spent on events that can be reconciled.
+                let filter = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
+                let report = client.sync(filter, direction: .Up)?
+                assert report.sent.len() == 1 && report.sent[0] != hostile.id
+                assert report.failed.is_empty()
+            }?
+        }
+    }
+}
+
 test "a store that fails while a sync begins leaves no relay with an open request" {
     provide { Virtual } {
         set_date()
@@ -548,6 +571,23 @@ test "a download that cannot be queued is not reported as done" {
                     assert failures_of(report) == ["wss://a.example the relay is unreachable: too many queued requests"]
                 }
             }?
+        }
+    }
+}
+
+test "a busy hosted relay cannot extend a status deadline" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            provide { Transport.Meddled(net.share(), .Chatter) } {
+                run(relays: [A]) { client =>
+                    assert client.wait_connected(seconds(1))? == 1
+                    let start = now()
+                    run_for(client, seconds(1))?
+                    assert now() - start == SECOND
+                }?
+            }
         }
     }
 }

@@ -109,6 +109,13 @@ test "altered bytes are refused" {
     assert (try EncryptedKey.from_bech32("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")) is .Err(.WrongPrefix)
 }
 
+test "an ncryptsec requires the Bech32 checksum" {
+    let bytes = EncryptedKey.from_bech32(CRYPTSEC)?.to_bytes()
+    let wrong = bech32.encode("ncryptsec", bytes, .Bech32m)?
+    assert (try EncryptedKey.from_bech32(wrong)) is .Err(.Bech32 { .. })
+    assert (try std.json.decode<EncryptedKey>("\"$wrong\"")).is_err()
+}
+
 test "nip19 does not take an ncryptsec" {
     assert (try nostr.nip19.decode(CRYPTSEC)) is .Err(.WrongPrefix { .. })
 }

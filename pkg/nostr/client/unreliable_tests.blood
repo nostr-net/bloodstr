@@ -92,9 +92,9 @@ priv layer Relays.Ending(whole: bool, move request: nostr.Event, published: std.
     let delivered: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
     let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
-    fn publish_to(event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt {
+    fn publish_to(event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt fails { nostr.Relays.Error } {
         let _ = published.try_send(event.kind)
-        nostr.Relays.Receipt { id: event.id }
+        nostr.Relays.Receipt { id: event.id, accepted: [some_relay() catch { _ => fail nostr.Relays.Error.NoRelays }] }
     }
     fn fetch_from(_filters: [nostr.Filter], _to: Option<[nostr.RelayUrl]>) -> Vec<nostr.Event> { [] }
     fn count(_filter: nostr.Filter) -> u64 { 0 }

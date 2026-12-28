@@ -40,10 +40,19 @@ pub fn Poll.Type.as_str(t: Poll.Type) -> view str {
 
 impl Show for Poll.Type { fn show(x: Poll.Type, mut s: str) { s.push(x.as_str()) } }
 
-pub fn Poll.to_draft(p: Poll) -> nostr.Draft {
+priv fn valid_id(id: str) -> bool {
+    for c in id.chars() { if !std.text.is_alphanumeric(c) { return false } }
+    !id.is_empty()
+}
+
+pub fn Poll.to_draft(p: Poll) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
     tags.push_row(["polltype", p.type.as_str()])
-    for choice in p.choices { tags.push_row(["option", choice.id, choice.label]) }
+    let ids: std.BTreeSet<str> = std.BTreeSet.new()
+    for choice in p.choices {
+        if !valid_id(choice.id) || !ids.insert(choice.id.clone()) { fail nostr.Error.InvalidTag { name: "option" } }
+        tags.push_row(["option", choice.id, choice.label])
+    }
     for relay in p.relays { tags.push_row(["relay", relay.as_str()]) }
     if p.ends_at is .Some(at) {
         let time = "${at.secs}"
@@ -52,7 +61,8 @@ pub fn Poll.to_draft(p: Poll) -> nostr.Draft {
     nostr.Draft { kind: .Poll, content: p.question.clone(), tags }
 }
 
-/// Reads a poll; tags that do not parse are skipped, and an unknown type means a single choice.
+/// Reads a poll; an option without an ID or label is skipped, and an unknown type means a single
+/// choice. IDs are not held to the NIP's "alphanumeric": deployed polls use UUIDs.
 pub fn Poll.parse(event: nostr.Event) -> Poll fails { nostr.Error } {
     if event.kind != .Poll { fail nostr.Error.WrongKind { expected: .Poll, found: event.kind } }
     let poll = Poll { question: event.content.clone() }
@@ -61,8 +71,8 @@ pub fn Poll.parse(event: nostr.Event) -> Poll fails { nostr.Error } {
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
         match tag.name() {
-            "option" => if tag.get(2) is .Some(label) {
-                poll.choices.push(Poll.Choice { id: (tag.value() ?? "").to_owned(), label: label.to_owned() })
+            "option" => if tag.optional(1) is .Some(id) {
+                if tag.get(2) is .Some(label) { poll.choices.push(Poll.Choice { id: id.to_owned(), label: label.to_owned() }) }
             }
             "relay" => if (try tag.relay_url(1)) is .Ok(relay) { poll.relays.push(relay.clone()) }
             _ => {}
@@ -80,10 +90,15 @@ pub struct Response {
     pub choices: Vec<str>
 }
 
-pub fn Response.to_draft(r: Response) -> nostr.Draft {
+pub fn Response.to_draft(r: Response) -> nostr.Draft fails { nostr.Error } {
+    if r.choices.is_empty() { fail nostr.Error.MissingTag { name: "response" } }
     let tags = nostr.Tags.new()
     tags.push(r.poll)
-    for choice in r.choices { tags.push_row(["response", choice]) }
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
+    for choice in r.choices {
+        if choice.is_empty() { fail nostr.Error.InvalidTag { name: "response" } }
+        if seen.insert(choice.clone()) { tags.push_row(["response", choice]) }
+    }
     nostr.Draft { kind: .PollResponse, tags }
 }
 
@@ -92,10 +107,12 @@ pub fn Response.parse(event: nostr.Event) -> Response fails { nostr.Error } {
     let .Some(target) = event.tags.find("e") else { fail nostr.Error.MissingTag { name: "e" } }
     let poll = target.event_id(1) catch { _ => fail nostr.Error.InvalidTag { name: "e" } }
     let choices: Vec<str> = []
+    let seen: std.BTreeSet<str> = std.BTreeSet.new()
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
         if tag.name() != "response" { continue }
-        if tag.value() is .Some(id) { choices.push(id.to_owned()) }
+        let .Some(id) = tag.optional(1) else { continue }
+        if seen.insert(id.to_owned()) { choices.push(id.to_owned()) }
     }
     Response { poll, choices }
 }

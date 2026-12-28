@@ -1,6 +1,6 @@
 /// Benchmarks of `nostr`: `blood bench pkg/nostr/bench`.
 Package {
     name: "nostr_bench"
-    caps: [.Clock, .Process, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Random]
     deps: [Dep { name: "nostr", caps: [.Clock, .Random] }]
 }

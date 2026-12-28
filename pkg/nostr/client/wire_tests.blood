@@ -28,6 +28,7 @@ priv fn talking_first(listener: std.os.Fd, notice: str, big: nostr.EventId, hear
     conn.abort()
 }
 
+@tag("live")
 test "a peer that writes before it reads stalls neither direction" {
     provide { Sockets } {
         let keys = nostr.Keys.generate()?
@@ -47,7 +48,7 @@ test "a peer that writes before it reads stalls neither direction" {
                     // The answer to the challenge is the first thing the client says.
                     let .Ok(first) = move heard.recv_timeout(20_000_000_000) else { fail Error.TimedOut }
                     assert first == "AUTH"
-                    provide { nostr.client.Live(client) } { assert nostr.Relays.publish(big)?.is_accepted() }
+                    provide { nostr.client.Live(client) } { nostr.Relays.publish(big)? }
                     let .Some(info) = client.relay(nostr.RelayUrl.parse("ws://127.0.0.1:$port")?) else {
                         fail Error.NoRelays
                     }
@@ -85,6 +86,7 @@ priv fn first_request(listener: std.os.Fd, answer: [u8], enough: ([u8]) -> bool,
     std.sys.Net.close_quiet(move fd)
 }
 
+@tag("live")
 test "the upgrade request over a socket carries the user agent" {
     provide { Sockets } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -109,6 +111,7 @@ test "the upgrade request over a socket carries the user agent" {
     }
 }
 
+@tag("live")
 test "through a SOCKS5 proxy the proxy is asked for the onion host" {
     provide { Sockets } {
         let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?

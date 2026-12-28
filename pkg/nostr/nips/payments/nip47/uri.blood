@@ -32,7 +32,8 @@ pub fn Uri.parse(text: str) -> Uri fails { Error } {
     let wallet = nostr.PublicKey.from_hex(host) catch { _ => fail Error.InvalidWalletKey }
     let query: view str = if end < rest.len() { rest[end + 1..] } else { "" }
     let relays: Vec<nostr.RelayUrl> = []
-    let secret: Option<str> = .None
+    let secret = ""
+    defer std.text.zeroize(mut secret)
     let lud16: Option<str> = .None
     let at: u64 = 0
     loop {
@@ -45,14 +46,19 @@ pub fn Uri.parse(text: str) -> Uri fails { Error } {
                 let relay = try nostr.RelayUrl.parse(param.value)
                 if move relay is .Ok(url) { relays.push(move url) }
             }
-            "secret" => secret = .Some(param.value.clone())
-            "lud16" => lud16 = .Some(param.value.clone())
+            "secret" => {
+                if !secret.is_empty() || param.value.len() != 64 {
+                    std.text.zeroize(mut param.value)
+                    fail .InvalidSecret
+                }
+                secret = move param.value
+            }
+            "lud16" => lud16 = .Some(move param.value)
             _ => {}
         }
     }
     if relays.is_empty() { fail .NoRelay }
-    let .Some(hex) = secret else { fail .InvalidSecret }
-    let keys = nostr.Keys.parse(hex) catch { _ => fail Error.InvalidSecret }
+    let keys = nostr.Keys.parse(secret) catch { _ => fail Error.InvalidSecret }
     Uri { wallet, relays: move relays, secret: move keys, lud16: move lud16 }
 }
 
@@ -61,8 +67,7 @@ priv fn around_secret(u: Uri) -> (str, str) {
     let tail = ""
     for relay in u.relays {
         tail.push("&relay=")
-        // Some wallets and clients break on a trailing slash.
-        std.url.encode_form(mut tail, relay.as_str_without_trailing_slash())
+        std.url.encode_form(mut tail, relay.as_str())
     }
     if u.lud16 is .Some(lud16) {
         tail.push("&lud16=")

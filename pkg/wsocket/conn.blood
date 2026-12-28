@@ -146,13 +146,8 @@ priv fn advance(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Random } f
             }
         }
     }
-    if proto_decode(mut c.proto)? is .Some(message) {
-        c.ready = .Some(message)
-        conn_flush(mut c)?
-        return .News
-    }
-    conn_flush(mut c)?
-    if !link_is_open(c.link) { return .News }
+    decode_buffered(mut c)
+    if has_news(c) { return .News }
     proto_compact(mut c.proto)
     match link_read(mut c.link, mut c.proto.rx)? {
         .Data => .More,
@@ -177,13 +172,12 @@ priv fn pump(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Random } {
 /// message.
 priv const MAX_POLL_READS: u64 = 16
 
-/// Decodes what the last read brought, without reading again.
+/// Decodes what the last read brought and flushes replies, even at the read limit.
 priv fn decode_buffered(mut c: Conn) needs { std.sys.Net, std.sys.Random } {
-    let decoded: Result<Option<Message>, Error> = try proto_decode(mut c.proto)
-    match move decoded {
-        .Ok(message) => c.ready = message,
-        .Err(e) => conn_fail(mut c, e),
-    }
+    try {
+        c.ready = proto_decode(mut c.proto)?
+        let _ = conn_flush(mut c)?
+    } catch { e => conn_fail(mut c, e) }
 }
 
 /// The next message, waiting at most `timeout` for it (then `Timeout`). A Ping is answered
@@ -237,7 +231,6 @@ pub fn Conn.wait(mut c: Conn, mut slot: std.sync.IoSlot, sources: [std.sync.Wait
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
     let writing = wants_write(c)
     loop {
-        if writing && !wants_write(c) { return .Socket }
         if has_news(c) {
             if c.socket_turn_used && sources.len() > 0 {
                 if wait_sources(mut slot, sources, .Some(std.sync.wait_clock_ns()))? is .Some(i) {
@@ -248,7 +241,9 @@ pub fn Conn.wait(mut c: Conn, mut slot: std.sync.IoSlot, sources: [std.sync.Wait
             c.socket_turn_used = true
             return .Socket
         }
-        match pump(mut c) {
+        let progress = pump(mut c)
+        if writing && !wants_write(c) { return .Socket }
+        match progress {
             .News => (),
             .More => {
                 if sources.len() > 0 {
@@ -305,12 +300,8 @@ pub fn Conn.send(mut c: Conn, message: Message, timeout: Option<std.time.Duratio
 
 priv fn send_until(mut c: Conn, message: Message, deadline: Option<u64>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
-    if !link_is_open(c.link) || c.failed is .Some { fail .Closed }
-    if c.link is .Piped { state } {
-        pipe_send(state, message)
-        return
-    }
-    proto_send(mut c.proto, message)?
+    c.queue(message)?
+    if c.link is .Piped { return }
     match move try drain(mut c, deadline) {
         .Ok(_) => (),
         .Err(e) => {
@@ -322,12 +313,18 @@ priv fn send_until(mut c: Conn, message: Message, deadline: Option<u64>)
     }
 }
 
+/// Whether the socket is still held. A server drops it once the closing handshake is written, and a
+/// connection that failed has dropped it too: there is nothing left to wait for.
+pub fn Conn.is_open(c: Conn) -> bool { link_is_open(c.link) }
+
 /// Queues a message without writing it; [[Conn.flush]] writes. For owners that serve several
 /// connections from one task and must not block on any of them.
 pub fn Conn.queue(mut c: Conn, message: Message) needs { std.sys.Random } fails { Error } {
     if !link_is_open(c.link) || c.failed is .Some { fail .Closed }
     if c.link is .Piped { state } {
-        pipe_send(state, message)
+        if c.proto.state != .Open { fail .Closed }
+        pipe_send(state, message)?
+        if message is .Close(_) { c.proto.state = .ClosedByUs }
         return
     }
     proto_send(mut c.proto, message)?
@@ -372,9 +369,9 @@ pub fn Conn.close(move c: Conn, frame: Option<CloseFrame> = .None, timeout: std.
     needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
     let deadline = deadline_after(.Some(timeout))
     if link_is_open(c.link) && c.failed is .None && c.proto.state == .Open {
-        // A reason too long to encode still closes, without a frame body.
+        // An unusable code or reason still closes, without a frame body.
         let body: Option<CloseFrame> = match frame.clone() {
-            .Some(f) if f.reason.len() > MAX_CONTROL - 2 => .None,
+            .Some(f) if !close_code_allowed(f.code) || f.reason.len() > MAX_CONTROL - 2 => .None,
             other => other,
         }
         match try { send_until(mut c, .Close(body), deadline)? } {

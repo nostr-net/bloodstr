@@ -5,7 +5,7 @@ namespace nostr
 /// configured with, the outbox model's, or for a gift wrap the recipient's inbox relays. `to` names
 /// the relays instead. Every operation may be called from several tasks at once.
 pub shareable service Relays {
-    /// Sends an event and reports each relay's answer.
+    /// Sends an event and reports each relay's answer, also when none took it: see [[Relays.publish]].
     fn publish_to(event: Event, to: Option<[RelayUrl]>) -> Relays.Receipt fails { Relays.Error }
     /// The stored events matching any of the filters, each once, newest first, then by ID.
     fn fetch_from(filters: [Filter], to: Option<[RelayUrl]>) -> Vec<Event> fails { Relays.Error }
@@ -19,10 +19,13 @@ pub shareable service Relays {
     fn unsubscribe(id: u64)
 }
 
+/// Sends an event. Fails `.Failed` unless at least one relay took it.
 pub fn Relays.publish(event: Event, to: Option<[RelayUrl]> = .None) -> Relays.Receipt
     needs { Relays } fails { Relays.Error }
 {
-    Relays.publish_to(event, to)?
+    let receipt = Relays.publish_to(event, to)?
+    if receipt.accepted.is_empty() { fail .Failed { failures: move receipt.refused } }
+    receipt
 }
 
 /// See [[Relays.fetch_from]].
@@ -82,9 +85,6 @@ pub struct Relays.Receipt {
     pub accepted: Vec<RelayUrl> = []
     pub refused: Vec<Relays.Failure> = []
 }
-
-/// Whether at least one relay took the event.
-pub fn Relays.Receipt.is_accepted(r: Relays.Receipt) -> bool { !r.accepted.is_empty() }
 
 /// One relay that did not do what was asked.
 pub struct Relays.Failure {

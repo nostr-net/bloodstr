@@ -64,6 +64,14 @@ test "the URI of the NIP names its relay before the secret" {
     assert uri.lud16 == .None
 }
 
+test "wallet connection URIs preserve significant trailing slashes" {
+    let uri = Uri.parse("nostr+walletconnect://$PUBLIC_KEY?secret=$SECRET_KEY&relay=wss://r.example/a/&relay=wss://r.example/?next=/")?
+    defer uri.wipe()
+    let back = Uri.parse(text_of(uri)?)?
+    defer back.wipe()
+    assert back.relays == uri.relays
+}
+
 test "a shown URI hides its secret" {
     let uri = Uri.parse(URI)?
     defer uri.wipe()
@@ -77,6 +85,15 @@ priv fn refusal(text: str) -> Option<Error> {
         .Ok(uri) => { uri.wipe(); .None }
         .Err(e) => .Some(e.clone())
     }
+}
+
+test "a wallet URI takes exactly one hex secret" {
+    let secret = nostr.Keys.parse(SECRET_KEY)?
+    defer secret.wipe()
+    let nsec = secret.to_bech32()
+    defer nsec.wipe()
+    assert refusal("$URI&secret=$SECRET_KEY") == .Some(.InvalidSecret)
+    assert refusal("nostr+walletconnect://$PUBLIC_KEY?relay=wss://r.example&secret=${std.bytes.to_str(nsec.expose_bytes())?}") == .Some(.InvalidSecret)
 }
 
 test "the scheme is read in any case and a fragment ends the URI" {
@@ -141,6 +158,18 @@ test "requests with bad parameters or unknown methods are refused" {
     }
 }
 
+test "a lookup is not written without an invoice or payment hash" {
+    provide { std.sys.Host } {
+        let uri = Uri.parse(URI)?
+        defer uri.wipe()
+        let request = Request.LookupInvoice(LookupInvoice {})
+        let event: Option<nostr.Event> = try { request.sign(uri, .Nip44)? }
+        assert event.is_none()
+    }
+    // A wallet still reads one, to answer it with an error.
+    assert std.json.decode<Request>(r#"{"method":"lookup_invoice","params":{}}"#)? == .LookupInvoice(LookupInvoice {})
+}
+
 test "method names keep their wire form" {
     let names = ["pay_invoice", "pay_keysend", "make_invoice", "lookup_invoice", "list_transactions", "get_balance", "get_info",
         "make_hold_invoice", "cancel_hold_invoice", "settle_hold_invoice", "pay", "receive"]
@@ -151,6 +180,22 @@ test "method names keep their wire form" {
     }
     assert Method.parse("unknown_method") == .Unknown("unknown_method")
     assert Method.parse("unknown_method").as_str() == "unknown_method"
+}
+
+test "make_invoice preserves transaction details even without an encoded invoice" {
+    let json = r#"{"type":"incoming","state":"pending","payment_hash":"abc","amount":42,"fees_paid":0,"created_at":123,"metadata":{"name":"Bob"}}"#
+    let invoice = std.json.decode<Invoice>(json)?
+    assert std.json.decode<std.json.Value>(std.json.encode(invoice))? == std.json.decode<std.json.Value>(json)?
+}
+
+test "a pay result can omit fees when the wallet did not enforce a limit" {
+    let json = r#"{"transaction_id":"a","state":"pending","instruction_type":"bolt11","amount":42,"created_at":123}"#
+    assert std.json.encode(std.json.decode<Bip321Payment>(json)?) == json
+}
+
+test "a transaction page keeps the total across pages" {
+    let json = r#"{"transactions":[],"total_count":42}"#
+    assert std.json.encode(std.json.decode<Transactions>(json)?) == json
 }
 
 test "a lookup answer tolerates missing and null amounts" {
@@ -170,7 +215,11 @@ test "a list of transactions is read and written" {
     let expected = Response<Transactions> { result_type: .ListTransactions, result: .Some(Transactions { transactions: [listed()] }) }
     assert response == expected
     assert std.json.decode<Response<Transactions>>(std.json.encode(expected))? == expected
-    assert std.json.encode(expected) == r#"{"result_type":"list_transactions","result":{"transactions":[{"type":"incoming","state":"expired","invoice":"abcd","description":"string","payment_hash":"","amount":123,"fees_paid":1,"created_at":123456,"expires_at":1234567}]}}"#
+    assert std.json.encode(expected) == r#"{"result_type":"list_transactions","error":null,"result":{"transactions":[{"type":"incoming","state":"expired","invoice":"abcd","description":"string","payment_hash":"","amount":123,"fees_paid":1,"created_at":123456,"expires_at":1234567}]}}"#
+}
+
+test "wallet responses explicitly null the unused field" {
+    assert std.json.encode(balance()) == r#"{"result_type":"get_balance","error":null,"result":{"balance":43000}}"#
 }
 
 test "a reported error wins over the result" {
@@ -184,12 +233,17 @@ test "a code added by an extension is kept" {
     let json = r#"{"result_type":"pay_invoice","error":{"code":"BUDGET_PAUSED","message":"later"},"result":null}"#
     let response = std.json.decode<Response<Payment>>(json)?
     assert response.error == .Some(Refusal { code: .Unknown("BUDGET_PAUSED"), message: "later" })
-    assert std.json.encode(response) == r#"{"result_type":"pay_invoice","error":{"code":"BUDGET_PAUSED","message":"later"}}"#
+    assert std.json.encode(response) == json
 }
 
 test "a result of another method or no result is refused" {
     let other = std.json.decode<Response<Balance>>(r#"{"result_type":"get_balance","result":{"balance":10}}"#)?
     assert (try other.into_result(.GetInfo)) is .Err(e) && e == Error.WrongResultType { expected: .GetInfo, found: .GetBalance }
+    // Also an error has to be of the method that was called.
+    let refused = std.json.decode<Response<Balance>>(r#"{"result_type":"get_balance","error":{"code":"RATE_LIMITED","message":"slow"}}"#)?
+    assert (try refused.into_result(.PayInvoice)) is .Err(e) && e == Error.WrongResultType { expected: .PayInvoice, found: .GetBalance }
+    let unread = std.json.decode<Response<Balance>>(r#"{"result_type":"","error":{"code":"BAD_REQUEST","message":"failed to decrypt"}}"#)?
+    assert (try unread.into_result(.GetBalance)) is .Err(e) && e == Error.Refused(Refusal { code: .BadRequest, message: "failed to decrypt" })
     let empty = std.json.decode<Response<Balance>>(r#"{"result_type":"get_balance","error":null,"result":null}"#)?
     assert (try empty.into_result(.GetBalance)) is .Err(.MissingResult)
 }
@@ -250,6 +304,18 @@ test "a wallet without an encryption tag only knows NIP-04" {
         assert info_with([])?.cipher() == .Some(.Nip04)
         assert info_with([["encryption", "new_cipher new_cipher_v2"]])?.cipher() == .None
         assert info_with([["encryption", ""]])?.cipher() == .None
+    }
+}
+
+test "only an absent encryption tag implies legacy encryption" {
+    provide { std.sys.Host } {
+        assert info_with([["encryption"]])?.cipher() == .None
+        let info = info_with([["encryption", "future"]])?
+        let wallet = nostr.Keys.parse(SECRET_KEY)?
+        defer wallet.wipe()
+        assert InfoEvent.parse(info.to_draft().sign(wallet)?)?.cipher() == .None
+        let event = signed(.WalletConnectRequest, "", [["encryption"]], wallet)?
+        assert (try Request.cipher(event)) is .Err(.UnsupportedEncryption { .. })
     }
 }
 
@@ -351,6 +417,24 @@ priv fn notification_refusal(uri: Uri, event: nostr.Event) -> str fails { nostr.
     "accepted"
 }
 
+test "a history with the negative fees of LNbits is read" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+        let json = r#"{"result_type":"list_transactions","result":{"transactions":[{"type":"outgoing","payment_hash":"a","description":"\"fees_paid\":-1","amount":5000,"fees_paid": -1000,"metadata":{"fees_paid":-7},"created_at":1}]},"error":null}"#
+        let content = nostr.nip44.encrypt(wallet, client.public_key(), json)?
+        let event = signed(.WalletConnectResponse, content, [], wallet)?
+        let listed = Response.parse<Transactions>(uri, event, .Nip44)?.into_result(.ListTransactions)?
+        assert listed.transactions[0].fees_paid == .Some(1000)
+        assert listed.transactions[0].metadata == .Some(std.json.Value.parse(r#"{"fees_paid":-7}"#)?)
+        assert listed.transactions[0].description == .Some("\"fees_paid\":-1")
+    }
+}
+
 test "events of another author are refused before decryption" {
     provide { std.sys.Host } {
         let wallet = nostr.Keys.generate()?
@@ -422,7 +506,7 @@ priv fn some_request(mut t: std.Tape) -> Request {
     match t.pick(6) {
         0 => .PayInvoice(PayInvoice { id: maybe_text(mut t), invoice: some_text(mut t), amount: maybe_number(mut t) })
         1 => .MakeInvoice(MakeInvoice { amount: t.uint_span(0, 1 << 50), description: maybe_text(mut t), expiry: maybe_number(mut t) })
-        2 => .LookupInvoice(LookupInvoice { payment_hash: maybe_text(mut t), invoice: maybe_text(mut t) })
+        2 => .LookupInvoice(LookupInvoice { payment_hash: maybe_text(mut t), invoice: .Some("lnbc${t.draw<u64>()}") })
         3 => .ListTransactions(ListTransactions { from: maybe_time(mut t), until: maybe_time(mut t), limit: maybe_number(mut t) })
         4 => .Pay(Pay { payment: some_text(mut t), max_fee: maybe_number(mut t), payer_note: maybe_text(mut t) })
         _ => .GetBalance

@@ -32,7 +32,22 @@ priv fn send_closed(mut out: Vec<Output>, id: nostr.SubscriptionId, message: str
     send(mut out, .Closed { subscription_id: id.clone(), message: message.clone() })
 }
 
-/// Handles `message`, whose frame was `size` bytes long, and appends the answers to `out`. A
+priv fn database_error(e: nostr.Store.Error) -> str needs { std.Log } {
+    log(.Error, "Store operation failed: $e")
+    "error: database error"
+}
+
+/// Only EVENT is limited by the size of an element, not the enclosing frame. Avoid a second
+/// scan when even the whole frame fits.
+priv fn decode_message(json: str, limits: Limits) -> (nostr.ClientMessage, u64) fails { std.json.Bad } {
+    let message = std.json.decode<nostr.ClientMessage>(json)?
+    let size = if message is .Event(_) && json.len() > limits.max_event_bytes {
+        std.json.Cursor.new(json).index(1)?.raw()?.len()
+    } else { json.len() }
+    (message, size)
+}
+
+/// Handles `message` with the size charged by [[decode_message]], appending answers to `out`. A
 /// failure ends the connection.
 priv fn handle_message(
     rules: Rules,
@@ -42,23 +57,18 @@ priv fn handle_message(
     size: u64,
     mut out: Vec<Output>,
 ) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
-    try {
-        match move message {
-            .Event(event) => handle_event(rules, mut session, move event, size, mut out)?,
-            .Req { subscription_id, filters } =>
-                handle_req(rules, mut session, subscription_id, move filters, size, mut out)?,
-            .Count { subscription_id, filter } => handle_count(rules, mut session, subscription_id, move filter, mut out)?,
-            .NegOpen { subscription_id, filter, initial_message } =>
-                handle_neg_open(rules, mut session, subscription_id, move filter, initial_message, mut out)?,
-            .Close(subscription_id) => handle_quick(url, mut session, .Close(subscription_id), mut out),
-            .Auth(event) => handle_quick(url, mut session, .Auth(event), mut out),
-            .NegMsg { subscription_id, message: payload } =>
-                handle_quick(url, mut session, .NegMsg { subscription_id, message: payload }, mut out),
-            .NegClose(subscription_id) => handle_quick(url, mut session, .NegClose(subscription_id), mut out),
-        }
-    } catch {
-        nostr.Store.Error { kind, detail } => fail Error.Store { cause: nostr.Store.Error { kind, detail } },
-        _ => ?
+    match move message {
+        .Event(event) => handle_event(rules, url, mut session, move event, size, mut out)?,
+        .Req { subscription_id, filters } =>
+            handle_req(rules, mut session, subscription_id, move filters, size, mut out)?,
+        .Count { subscription_id, filters } => handle_count(rules, mut session, subscription_id, move filters, mut out)?,
+        .NegOpen { subscription_id, filter, initial_message } =>
+            handle_neg_open(rules, mut session, subscription_id, move filter, initial_message, mut out)?,
+        .Close(subscription_id) => handle_quick(url, mut session, .Close(subscription_id), mut out),
+        .Auth(event) => handle_quick(url, mut session, .Auth(event), mut out),
+        .NegMsg { subscription_id, message: payload } =>
+            handle_quick(url, mut session, .NegMsg { subscription_id, message: payload }, mut out),
+        .NegClose(subscription_id) => handle_quick(url, mut session, .NegClose(subscription_id), mut out),
     }
 }
 
@@ -77,8 +87,8 @@ priv fn handle_quick(url: nostr.RelayUrl, mut session: Session, move message: no
 
 /// Challenges the client, unless it has authenticated already.
 priv fn send_challenge(mut session: Session, mut out: Vec<Output>) needs { std.sys.Random } fails { Error } {
-    if session.public_key is .Some(_) { return }
-    let challenge = new_challenge(mut session)?
+    if session.context.public_key is .Some(_) { return }
+    let challenge = challenge_for(mut session)?
     send(mut out, .Auth { challenge })
 }
 
@@ -100,26 +110,32 @@ priv fn kind_is_blocked(rules: Rules, kind: nostr.Kind) -> bool {
 
 priv fn handle_event(
     rules: Rules,
+    url: nostr.RelayUrl,
     mut session: Session,
     move event: nostr.Event,
     size: u64,
     mut out: Vec<Output>,
-) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Store.Error } {
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
     let id = event.id
     if !session.events.allow(std.sys.Clock.now()) { return send_ok(mut out, id, false, "rate-limited: slow down") }
-    // The frame is `["EVENT",<event>]`.
-    let bytes = size.saturating_sub(10)
     let max = rules.limits.max_event_bytes
-    if bytes > max {
-        return send_ok(mut out, id, false, "blocked: event size ($bytes bytes) exceeds maximum allowed size ($max bytes)")
+    if size > max {
+        return send_ok(mut out, id, false, "blocked: event size ($size bytes) exceeds maximum allowed size ($max bytes)")
     }
-    if kind_is_blocked(rules, event.kind) {
+    // NIP-62 applies to the author even when they may no longer post here.
+    let vanish = if event.kind == .RequestToVanish {
+        let .Ok(request) = try nostr.nip62.Request.parse(event) else {
+            return send_ok(mut out, id, false, "invalid: missing relay for request to vanish")
+        }
+        match request.target { .AllRelays => true, .Relays(relays) => relays.contains(url) }
+    } else { false }
+    if !vanish && kind_is_blocked(rules, event.kind) {
         return send_ok(mut out, id, false, "blocked: kind `${event.kind.to_u16()}` is not accepted by this relay")
     }
     if nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content) != id {
         return send_ok(mut out, id, false, "invalid: invalid event ID")
     }
-    if rules.min_difficulty is .Some(minimum) && (try nostr.nip13.check(event, minimum)).is_err() {
+    if !vanish && rules.min_difficulty is .Some(minimum) && (try nostr.nip13.check(event, minimum)).is_err() {
         return send_ok(mut out, id, false, "pow: required a difficulty >= $minimum")
     }
     if event.is_expired(nostr.Timestamp.now()) { return send_ok(mut out, id, false, "blocked: event is expired") }
@@ -133,17 +149,18 @@ priv fn handle_event(
     if (try event.verify()).is_err() { return send_ok(mut out, id, false, "invalid: invalid event signature") }
 
     let protected = event.is_protected()
-    if (covers_writes(rules.auth) || protected) && session.public_key is .None {
+    if ((!vanish && covers_writes(rules.auth)) || protected) && session.context.public_key is .None {
         send_challenge(mut session, mut out)?
         return send_ok(mut out, id, false, "auth-required: you must auth")
     }
-    if protected && session.public_key is .Some(key) && event.pubkey != key {
+    if protected && !session.context.is_authenticated(event.pubkey) {
         return send_ok(mut out, id, false, "blocked: this event may only be published by its author")
     }
-    if rules.owner is .Some(owner) && event.pubkey != owner && !event.tags.public_keys().contains(owner) {
+    if !vanish && rules.owner is .Some(owner) && event.pubkey != owner && !event.tags.public_keys().contains(owner) {
         return send_ok(mut out, id, false, "blocked: event not related to owner of this relay")
     }
-    match Policy.write(event, policy_context(session)) {
+    let decision: Policy.Write = if vanish { .Accept } else { Policy.write(event, session.context) }
+    match decision {
         .Accept => (),
         .Refuse { prefix, message } => {
             let reply = policy_reply(mut session, prefix, message, mut out)?
@@ -156,18 +173,18 @@ priv fn handle_event(
     }
 
     // Only after every authorization check, so that these do not reveal what is stored.
-    match nostr.Store.status(id)? {
+    let status = nostr.Store.status(id) catch { e => return send_ok(mut out, id, false, database_error(e)) }
+    match status {
         .Stored => return send_ok(mut out, id, true, "duplicate: already have this event"),
         .Deleted => return send_ok(mut out, id, false, "blocked: this event is deleted"),
         .Unknown => (),
     }
     if !event.kind.is_ephemeral() {
-        match try nostr.Store.save(event) {
-            .Ok(outcome) => if !outcome.is_stored() { return send_ok(mut out, id, false, "error: unknown") },
-            .Err(e) => {
-                log(.Error, "Can't save event into the store: $e")
-                return send_ok(mut out, id, false, "error: database error")
-            }
+        let outcome = nostr.Store.save(event) catch { e => return send_ok(mut out, id, false, database_error(e)) }
+        match outcome {
+            .Stored => (),
+            .Rejected(.Duplicate) => return send_ok(mut out, id, true, "duplicate: already have this event"),
+            .Rejected(reason) => return send_ok(mut out, id, false, "blocked: $reason"),
         }
     }
     out.push(.Publish(event))

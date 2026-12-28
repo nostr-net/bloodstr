@@ -2,9 +2,9 @@
 Package {
     name: "wasm_check.sqlite"
     entry: "wasm_check.sqlite.main"
-    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    caps: [.Clock, .Fs, .Random, .Stdio]
     ffi: Ffi {
-        symbols: ["wasm_*"]
+        symbols: ["wasm_report"]
         common: Link { ld_flags: ["--allow-undefined"] }
     }
     deps: [

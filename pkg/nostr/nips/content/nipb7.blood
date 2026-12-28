@@ -4,20 +4,27 @@
 namespace nostr.nipb7
 
 /// The list of a user's servers (kind 10063), the preferred one first.
-pub fn server_list(servers: [nostr.Url]) -> nostr.Draft {
+pub fn server_list(servers: [nostr.Url]) -> nostr.Draft fails { nostr.Error } {
+    if servers.is_empty() { fail nostr.Error.MissingTag { name: "server" } }
     let tags = nostr.Tags.new()
-    for server in servers { tags.push_row(["server", server.as_str()]) }
+    for server in servers {
+        if !is_server(server) { fail nostr.Error.InvalidTag { name: "server" } }
+        tags.push_row(["server", server.as_str()])
+    }
     nostr.Draft { kind: .BlossomServerList, tags }
 }
 
-/// The servers of a server list; `server` tags that are no URL are skipped.
+priv fn is_server(url: nostr.Url) -> bool { url.scheme() == "http" || url.scheme() == "https" }
+
+/// The HTTP and HTTPS servers, in preference order; none if the user removed them all.
 pub fn servers(event: nostr.Event) -> Vec<nostr.Url> fails { nostr.Error } {
     if event.kind != .BlossomServerList { fail nostr.Error.WrongKind { expected: .BlossomServerList, found: event.kind } }
     let out: Vec<nostr.Url> = []
     for i in 0..event.tags.len() {
         let tag = event.tags.at(i)
         if tag.name() != "server" { continue }
-        if (try nostr.Url.parse(tag.value() ?? "")) is .Ok(url) { out.push(url.clone()) }
+        let parsed = try nostr.Url.parse(tag.value() ?? "")
+        if move parsed is .Ok(url) && is_server(url) { out.push(url) }
     }
     out
 }

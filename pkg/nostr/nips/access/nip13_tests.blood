@@ -109,6 +109,17 @@ test "workers that split the nonces each find a valid one" {
     }
 }
 
+test "the last representable nonce ends a worker's search" {
+    provide { std.sys.Clock.Fixed } {
+        let miner = Miner.new(note("last"), author(), 0)
+        let found = std.sync.Atomic.new(false)
+        assert miner.search(std.u64.MAX, 1, found) == .None
+        assert miner.search(0, 0, found) == .None
+        assert !found.load(.Relaxed)
+        assert miner.search(0, std.u64.MAX, found) == .Some(std.u64.MAX)
+    }
+}
+
 test "a search stops once another worker succeeded" {
     provide { std.sys.Clock.Fixed } {
         assert Miner.new(note("never"), author(), 255).search(0, 1, std.sync.Atomic.new(true)) == .None

@@ -48,7 +48,7 @@ test "an award names the definition and the awarded users" {
         let defined = Definition { identifier: "bravery" }.to_draft().sign(issuer)?
         let address: nostr.Address = defined.address() ?? fail nostr.Error.InvalidAddress
         let award = Award { definition: address.clone(), recipients: [user.public_key()] }
-        let draft = award.to_draft()
+        let draft = award.to_draft()?
         assert draft.kind == .BadgeAward
         assert draft.tags == nostr.Tags.from_rows([["a", "30009:${issuer.public_key()}:bravery"], ["p", "${user.public_key()}"]])?
         let awarded = draft.sign(issuer)?
@@ -59,6 +59,27 @@ test "an award names the definition and the awarded users" {
         assert Badge.from_award(awarded, issuer.public_key()).is_none()
         assert Badge.from_award(defined, user.public_key()).is_none()
     }
+}
+
+test "an award can only grant its author's badge" {
+    let tags = nostr.Tags.from_rows([["a", "30009:${nostr.internal.BOB}:bravery"], ["p", nostr.internal.ALICE.clone()]])?
+    let award = nostr.internal.event_of(nostr.Draft { kind: .BadgeAward, tags })
+    assert Badge.from_award(award, award.pubkey).is_none()
+    assert (try Award.parse(award)) is .Err(.InvalidTag { .. })
+}
+
+test "an award needs one definition and at least one recipient" {
+    let tags = nostr.Tags.from_rows([["a", "30009:${nostr.internal.ALICE}:bravery"]])?
+    assert (try Award.parse(nostr.internal.event_of(nostr.Draft { kind: .BadgeAward, tags: tags.clone() }))) is .Err(.MissingTag { .. })
+    tags.push_row(["p", nostr.internal.BOB])
+    let second = "30009:${nostr.internal.ALICE}:honor"
+    tags.push_row(["a", second])
+    assert (try Award.parse(nostr.internal.event_of(nostr.Draft { kind: .BadgeAward, tags }))) is .Err(.InvalidTag { .. })
+}
+
+test "a profile cannot pair a badge set with an award" {
+    let tags = nostr.Tags.from_rows([["a", "30008:${nostr.internal.ALICE}:set"], ["e", nostr.internal.ONES.clone()]])?
+    assert Profile.parse(event_of(nostr.Draft { kind: .ProfileBadges, tags }))?.badges.is_empty()
 }
 
 test "a profile shows pairs of definition and award" {
@@ -74,7 +95,7 @@ test "a profile shows pairs of definition and award" {
         award: nostr.EventId { bytes: [3; 32] },
     }
     let profile = Profile { badges: [first, second] }
-    let draft = profile.to_draft()
+    let draft = profile.to_draft()?
     assert draft.kind == .ProfileBadges
     assert draft.tags == nostr.Tags.from_rows([
         ["a", "30009:${issuer}:bravery"],

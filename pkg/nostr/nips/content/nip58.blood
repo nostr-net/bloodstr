@@ -78,7 +78,13 @@ pub struct Award {
     pub recipients: Vec<nostr.PublicKey>
 }
 
-pub fn Award.to_draft(a: Award) -> nostr.Draft {
+priv fn Award.validate(a: Award) fails { nostr.Error } {
+    if a.definition.kind != .BadgeDefinition { fail nostr.Error.InvalidTag { name: "a" } }
+    if a.recipients.is_empty() { fail nostr.Error.MissingTag { name: "p" } }
+}
+
+pub fn Award.to_draft(a: Award) -> nostr.Draft fails { nostr.Error } {
+    a.validate()?
     let tags = nostr.Tags.new()
     tags.push(a.definition.clone())
     for recipient in a.recipients { tags.push(recipient) }
@@ -87,9 +93,18 @@ pub fn Award.to_draft(a: Award) -> nostr.Draft {
 
 pub fn Award.parse(event: nostr.Event) -> Award fails { nostr.Error } {
     if event.kind != .BadgeAward { fail nostr.Error.WrongKind { expected: .BadgeAward, found: event.kind } }
-    let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
-    let definition = tag.address(1) catch { _ => fail nostr.Error.InvalidTag { name: "a" } }
-    Award { definition, recipients: event.tags.public_keys() }
+    let found: Option<nostr.Address> = .None
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "a" { continue }
+        if found.is_some() { fail nostr.Error.InvalidTag { name: "a" } }
+        found = .Some(tag.address(1) catch { _ => fail nostr.Error.InvalidTag { name: "a" } })
+    }
+    let .Some(definition) = move found else { fail nostr.Error.MissingTag { name: "a" } }
+    if definition.pubkey != event.pubkey { fail nostr.Error.InvalidTag { name: "a" } }
+    let award = Award { definition, recipients: event.tags.public_keys() }
+    award.validate()?
+    award
 }
 
 /// A badge a user chose to show: its definition and the award that gave it.
@@ -103,11 +118,11 @@ pub struct Badge {
 
 /// The badge an award gives `recipient`, if it is an award naming them.
 pub fn Badge.from_award(event: nostr.Event, recipient: nostr.PublicKey) -> Option<Badge> {
-    if event.kind != .BadgeAward || !event.tags.public_keys().contains(recipient) { return .None }
+    let award = (try Award.parse(event)).ok()?
+    if !award.recipients.contains(recipient) { return .None }
     let tag = event.tags.find("a")?
-    let definition = (try tag.address(1)).ok()?
-    let definition_relay: Option<nostr.RelayUrl> = (try tag.relay_url(2)).ok()
-    .Some(Badge { definition: definition.clone(), definition_relay, award: event.id })
+    let definition_relay = nostr.internal.relay_hint(tag, 2)
+    .Some(Badge { definition: move award.definition, definition_relay, award: event.id })
 }
 
 /// The badges on a user's profile, in the order to show them (kind 10008).
@@ -116,9 +131,10 @@ pub struct Profile {
     pub badges: Vec<Badge> = []
 }
 
-pub fn Profile.to_draft(p: Profile) -> nostr.Draft {
+pub fn Profile.to_draft(p: Profile) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
     for badge in p.badges {
+        if badge.definition.kind != .BadgeDefinition { fail nostr.Error.InvalidTag { name: "a" } }
         tags.push(nostr.nip01.Tag.Address { address: badge.definition.clone(), relay: badge.definition_relay.clone() })
         tags.push(nostr.nip01.Tag.Event { id: badge.award, relay: badge.award_relay.clone(), author: .None })
     }
@@ -136,6 +152,7 @@ pub fn Profile.parse(event: nostr.Event) -> Profile fails { nostr.Error } {
         let second = event.tags.at(i)
         if first.name() != "a" || second.name() != "e" { continue }
         let .Ok(definition) = move (try first.address(1)) else { continue }
+        if definition.kind != .BadgeDefinition { continue }
         let .Ok(award) = (try second.event_id(1)) else { continue }
         let definition_relay: Option<nostr.RelayUrl> = (try first.relay_url(2)).ok()
         let award_relay: Option<nostr.RelayUrl> = (try second.relay_url(2)).ok()

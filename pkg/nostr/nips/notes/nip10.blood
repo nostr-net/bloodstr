@@ -50,7 +50,7 @@ impl nostr.ToTag for Tag {
 }
 
 /// A text note (kind 1) in reply to another one. A tag holds one relay, so only the first of each
-/// pointer is written; the kind of a pointer plays no part.
+/// pointer is written. A known kind must be 1.
 @derive(Eq, Show)
 pub struct Reply {
     pub content: str
@@ -86,21 +86,24 @@ priv fn pointer(tag: Tag) -> nostr.nip19.Event {
 
 priv fn push_note(mut tags: nostr.Tags, note: nostr.nip19.Event, marker: Marker) {
     tags.push(Tag { id: note.id, relay: nostr.internal.first_relay(note.relays), marker: .Some(marker), author: note.author })
-    if note.author is .Some(author) { tags.push(author) }
 }
 
 /// A reply to the first note of a thread marks it `root` alone.
-pub fn Reply.to_draft(r: Reply) -> nostr.Draft {
-    let draft = nostr.Draft { kind: .TextNote, content: r.content.clone() }
-    match r.root {
-        .Some(root) => {
-            if root.id != r.parent.id { push_note(mut draft.tags, r.parent, .Reply) }
-            push_note(mut draft.tags, root, .Root)
-        }
-        .None => push_note(mut draft.tags, r.parent, .Root)
+pub fn Reply.to_draft(r: Reply) -> nostr.Draft fails { nostr.Error } {
+    if r.parent.kind is .Some(kind) && kind != .TextNote { fail nostr.Error.WrongKind { expected: .TextNote, found: kind } }
+    if r.root is .Some(first) && first.kind is .Some(kind) && kind != .TextNote {
+        fail nostr.Error.WrongKind { expected: .TextNote, found: kind }
     }
+    let draft = nostr.Draft { kind: .TextNote, content: r.content.clone() }
     let named: std.BTreeSet<nostr.PublicKey> = std.BTreeSet.new()
-    for author in draft.tags.public_keys() { let _ = named.insert(author) }
+    if r.root is .Some(root) && root.id != r.parent.id {
+        push_note(mut draft.tags, root, .Root)
+        if root.author is .Some(author) && named.insert(author) { draft.tags.push(author) }
+        push_note(mut draft.tags, r.parent, .Reply)
+    } else {
+        push_note(mut draft.tags, r.parent, .Root)
+    }
+    if r.parent.author is .Some(author) && named.insert(author) { draft.tags.push(author) }
     for pubkey in r.mentions { if named.insert(pubkey) { draft.tags.push(pubkey) } }
     draft
 }

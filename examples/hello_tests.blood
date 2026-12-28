@@ -1,0 +1,20 @@
+namespace examples.hello
+
+priv layer ReadOnly(relay: nostr.RelayUrl): nostr.Relays needs { nostr.Relays } {
+    fn publish_to(event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt {
+        .{ id: event.id, refused: [.{ relay: relay.clone(), refusal: .rejected("restricted: read only") }] }
+    }
+    ..
+}
+
+test "greet reports a refused publication instead of fetching an empty timeline" {
+    provide { std.sys.Host, nostr.Relays.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let relay = nostr.RelayUrl.parse("wss://read.example")?
+        provide { ReadOnly(relay) } {
+            let result: Option<Vec<nostr.Event>> = try greet(keys)
+            assert result.is_none()
+        }
+    }
+}

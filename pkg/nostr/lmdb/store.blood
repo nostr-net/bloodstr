@@ -14,7 +14,7 @@ pub struct Options {
     pub relay_url: Option<nostr.RelayUrl> = .None
     /// Whether deletion requests delete (NIP-09).
     pub apply_deletions: bool = true
-    /// Whether requests to vanish delete and ban their author (NIP-62).
+    /// Whether requests to vanish remove events through the request time (NIP-62).
     pub apply_vanish_requests: bool = true
 }
 
@@ -31,13 +31,13 @@ pub layer Open(path: str): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sy
         stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
     }
     fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
-        stored(try store.env.read { t => event_of(t, store.dbs, id)? })?
+        stored_event(store, id)?
     }
     fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } {
-        stored(try store.env.read { t => events_of(t, store.dbs, filter)? })?
+        stored_events(store, filter)?
     }
     fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
-        stored(try store.env.read { t => count_of(t, store.dbs, filter)? })?
+        stored_count(store, filter)?
     }
     fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
         stored_ids(store, filter)?
@@ -60,13 +60,13 @@ pub layer OpenWith(path: str, options: Options): nostr.Store needs { std.sys.Clo
         stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
     }
     fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
-        stored(try store.env.read { t => event_of(t, store.dbs, id)? })?
+        stored_event(store, id)?
     }
     fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } {
-        stored(try store.env.read { t => events_of(t, store.dbs, filter)? })?
+        stored_events(store, filter)?
     }
     fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
-        stored(try store.env.read { t => count_of(t, store.dbs, filter)? })?
+        stored_count(store, filter)?
     }
     fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
         stored_ids(store, filter)?
@@ -85,6 +85,27 @@ priv fn stored<T>(move result: Result<T, lmdb.Error>) -> T fails { nostr.Store.E
         .Ok(value) => move value
         .Err(e) => fail backend(e)
     }
+}
+
+// Every read leaves out what is expired at the time of the call (NIP-40).
+
+priv fn stored_event(store: State, id: nostr.EventId) -> Option<nostr.Event>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now().secs
+    stored(try store.env.read { t => event_of(t, store.dbs, id, now)? })?
+}
+
+priv fn stored_events(store: State, filter: nostr.Filter) -> Vec<nostr.Event>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now().secs
+    stored(try store.env.read { t => events_of(t, store.dbs, filter, now)? })?
+}
+
+priv fn stored_count(store: State, filter: nostr.Filter) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error } {
+    let now = nostr.Timestamp.now().secs
+    stored(try store.env.read { t => count_of(t, store.dbs, filter, now)? })?
 }
 
 priv fn stored_ids(store: State, filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)>

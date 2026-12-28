@@ -81,9 +81,6 @@ priv fn check_session(handshake: str, data: str, suite: Suite, group: tls.Group,
     c.receive(mut rx, mut tx, mut plain)?
     assert std.slice.eq(plain.view_of(), "olleh\n")
     assert c.is_peer_closed()
-    tx.clear()
-    c.close_notify(mut tx)
-    assert tx.len() > 0 && tx.view_of()[0] == KIND_ALERT
     let refused: bool = try {
         c.seal("late", mut tx)?
         false
@@ -306,6 +303,13 @@ priv fn replay_record(kind: u8, content: [u8]) -> Outcome fails { Error, tls.Cer
     replay_recorded(record.view_of())?
 }
 
+test "CertificateRequest authorities are a list of nonempty names" {
+    parse_certificate_request([1, 1, 0, 2, 4, 1, 0, 0])?
+    parse_certificate_request([1, 1, 0, 2, 4, 1, 0, 4, 0, 2, 48, 0])?
+    assert (try parse_certificate_request([1, 1, 0, 2, 4, 1, 0, 2, 0, 0])) is .Err(.Protocol(.Decode))
+    assert (try parse_certificate_request([1, 1, 0, 2, 4, 1, 0, 3, 0, 2, 48])) is .Err(.Protocol(.Decode))
+}
+
 test "alerts and stray records end a handshake with the right error" {
     let fatal: [u8; 2] = [2, 40]
     assert replay_record(KIND_ALERT, fatal)? == Outcome.Failed(Error.Alert(40))
@@ -323,6 +327,13 @@ test "alerts and stray records end a handshake with the right error" {
     assert replay_recorded(std.bytes.of_str(http).view_of())? == Outcome.Failed(Error.Protocol(Rule.BadRecord))
     let long: [u8; 5] = [22, 3, 3, 0x40, 0x01]
     assert replay_recorded(long)? == Outcome.Failed(Error.Protocol(Rule.RecordOverflow))
+}
+
+test "alerts can share a record or span records" {
+    let split: [u8; 12] = [21, 3, 3, 0, 1, 2, 21, 3, 3, 0, 1, 40]
+    assert replay_recorded(split)? == .Failed(.Alert(40))
+    assert replay_record(KIND_ALERT, [1, 112, 2, 70])? == .Failed(.Alert(70))
+    assert replay_record(KIND_ALERT, [])? == .Failed(.Protocol(.Decode))
 }
 
 test "too many warning alerts are refused" {
@@ -351,6 +362,19 @@ priv fn established(mut tx: std.bytes.Bytes) -> Client fails { Error, tls.CertRe
     c
 }
 
+test "a peer close ends writes and is answered only once" {
+    let tx = std.bytes.Bytes.new()
+    let c = established(mut tx)?
+    defer c.wipe()
+    let plain = std.bytes.Bytes.new()
+    deliver(mut c, KIND_ALERT, [1, 0], mut tx, mut plain)?
+    assert (try c.seal("late", mut tx)) is .Err(.Closed)
+    let n = tx.len()
+    assert n > 0 && tx.view_of()[0] == KIND_ALERT
+    c.close_notify(mut tx)
+    assert tx.len() == n
+}
+
 test "a HelloRequest is declined with no_renegotiation and data continues" {
     let tx = std.bytes.Bytes.new()
     let c = established(mut tx)?
@@ -363,6 +387,41 @@ test "a HelloRequest is declined with no_renegotiation and data continues" {
     assert !tx.is_empty() && tx.view_of()[0] == KIND_ALERT
     deliver(mut c, KIND_APPDATA, "more", mut tx, mut plain)?
     assert std.slice.eq(plain.view_of(), "more")
+}
+
+test "application data may interleave the parts of a HelloRequest" {
+    let tx = std.bytes.Bytes.new()
+    let c = established(mut tx)?
+    defer c.wipe()
+    let plain = std.bytes.Bytes.new()
+    deliver(mut c, KIND_HANDSHAKE, [0, 0], mut tx, mut plain)?
+    deliver(mut c, KIND_APPDATA, "more", mut tx, mut plain)?
+    deliver(mut c, KIND_HANDSHAKE, [0, 0], mut tx, mut plain)?
+    assert std.slice.eq(plain.view_of(), "more")
+    assert !tx.is_empty() && tx.view_of()[0] == KIND_ALERT
+}
+
+test "a HelloRequest may share the server Finished record" {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let c = recorded_client(mut tx)?
+    defer c.wipe()
+    let roots = recorded_roots()?
+    let server = unhex(ECDSA_HANDSHAKE)
+    let at = server.len() - 45
+    rx.push_bytes(server.view_of()[..at])
+    assert !c.handshake(roots, mut rx, mut tx)?
+    tx.clear()
+    if c.reading is .Some(half) {
+        let seq: u64 = 0
+        let content = std.bytes.Bytes.new()
+        half_open(half, mut seq, KIND_HANDSHAKE, 0x0303, server.view_of()[at + RECORD_HEADER..], mut content)?
+        content.push_bytes([0, 0, 0, 0])
+        seq = 0
+        half_seal(half, mut seq, KIND_HANDSHAKE, content.view_of(), mut rx)?
+    }
+    assert c.handshake(roots, mut rx, mut tx)?
+    assert !tx.is_empty() && tx.view_of()[0] == KIND_ALERT
 }
 
 test "a failure after the handshake ends the connection" {

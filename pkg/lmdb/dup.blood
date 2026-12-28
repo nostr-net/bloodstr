@@ -8,7 +8,7 @@ priv fn sub_page(t: ReadTxn, pg: u64, i: u64) -> [u8] from { t } fails { Error }
     let p: [u8] = page(t, pg)?
     let sp: [u8] = node_data(p, node(p, i)?)?
     check_page(sp)?
-    if nkeys(sp) == 0 { fail .Corrupted }
+    if (page_flags(sp) & (P_LEAF | P_SUBP)) != (P_LEAF | P_SUBP) || nkeys(sp) == 0 { fail .Corrupted }
     sp
 }
 
@@ -17,7 +17,9 @@ priv fn sub_tree(t: ReadTxn, pg: u64, i: u64) -> Tree fails { Error } {
     let p: [u8] = page(t, pg)?
     let data: [u8] = node_data(p, node(p, i)?)?
     if data.len() != DB_RECORD { fail .Corrupted }
-    tree_read(data, 0)
+    let sub = tree_read(data, 0)
+    if sub.root == NO_PAGE { fail .Corrupted }
+    sub
 }
 
 priv fn node_flags(t: ReadTxn, pg: u64, i: u64) -> u16 fails { Error } { node(page(t, pg)?, i)?.flags }
@@ -146,7 +148,7 @@ priv fn put_dup(mut t: ReadTxn, mut tree: Tree, db: OrderedDb, mut path: Path, v
     let fixed: bool = (tree.flags & MD_DUPFIXED) != 0
     if fixed {
         let width: u64 = fixed_size(t, pg, i)?
-        if value.len() == 0 || value.len() != width { fail .ValueWidth { len: value.len(), width } }
+        if value.len() != width { fail .ValueWidth { len: value.len(), width } }
     }
     let pad: u64 = if fixed { value.len() } else { 0 }
     let nflags: u16 = node_flags(t, pg, i)?

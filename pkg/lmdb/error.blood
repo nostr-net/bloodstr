@@ -28,18 +28,20 @@ pub enum Error {
     /// The database has grown past the map size; `used` is its size in bytes.
     MapTooSmall { used: u64 }
     EmptyKey
+    /// A multi-database has no empty values.
+    EmptyValue
     KeyTooLong { len: u64 }
     ValueTooLong { len: u64, max: u64 }
-    /// Every value of a fixed-width multi-database has the same length.
+    /// Fixed-width values and integer keys must keep their database's chosen length.
     ValueWidth { len: u64, width: u64 }
-    /// An integer key is 4 or 8 bytes long.
+    /// An integer key or duplicate is 4 or 8 bytes long.
     IntegerKeyLength { len: u64 }
     /// An earlier failure left the transaction fit only for `abort`.
     TxnFailed
     ReadOnly
     /// A process using C LMDB has the environment open, so writing is not safe.
     Busy
-    /// The cursor is not on a pair.
+    /// The cursor is not on a pair, or was made by another transaction than the one given.
     Unpositioned
     Io(std.sys.IoError)
 }
@@ -62,14 +64,15 @@ impl std.Show for Error {
             .MapFull => s.push("the map size is exhausted"),
             .MapTooSmall { used } => s.push("the database has grown to $used bytes, past the map size"),
             .EmptyKey => s.push("an empty key"),
+            .EmptyValue => s.push("an empty value in a multi-database"),
             .KeyTooLong { len } => s.push("a key of $len bytes, longer than $MAX_KEY_LEN"),
             .ValueTooLong { len, max } => s.push("a value of $len bytes, longer than $max"),
-            .ValueWidth { len, width } => s.push("a value of $len bytes where every value has $width"),
+            .ValueWidth { len, width } => s.push("an item of $len bytes where the database requires $width"),
             .IntegerKeyLength { len } => s.push("an integer key of $len bytes instead of 4 or 8"),
             .TxnFailed => s.push("the transaction failed earlier and can only be aborted"),
             .ReadOnly => s.push("the environment is read-only"),
             .Busy => s.push("a C LMDB process has the environment open"),
-            .Unpositioned => s.push("the cursor is not on a pair"),
+            .Unpositioned => s.push("the cursor is not on a pair of this transaction"),
             .Io(e) => s.push("I/O failed: $e"),
         }
     }

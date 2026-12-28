@@ -44,6 +44,11 @@ test "file and tracker tags that do not parse and other i tags are skipped" {
     assert torrent.categories.is_empty()
 }
 
+test "torrent hashtags are lowercase" {
+    let torrent = Torrent { title: "film", info_hash: nostr.Sha1Hash.from_hex("aa231c4c6a5777dc89b42207b499891a344add5c")?, hashtags: ["HD"] }
+    assert torrent.to_draft().tags.hashtags() == ["hd"]
+}
+
 test "a torrent needs a title and a valid info hash" {
     let none = event_of(nostr.Draft { kind: .Torrent })
     assert (try Torrent.parse(none)) is .Err(.MissingTag { .. })

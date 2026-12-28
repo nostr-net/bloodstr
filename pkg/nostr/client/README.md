@@ -34,16 +34,18 @@ fn greet(keys: nostr.Keys) needs { nostr.Relays, std.sys.Clock, std.sys.Random }
 
 ## The handle
 
-`Client` adds, removes, bans, connects and disconnects relays, reports each one's status and statistics, streams status changes, and reconciles a `nostr.Store` with relays (NIP-77, `client.sync`). Everything else (publish, fetch, count, subscribe) is `nostr.Relays`. Behaviour is set by `Config`, passed to `run` as labels: timeouts, reconnection, proxy, limits, outbox use. Events that match no filter of their request are dropped (`filter_check`).
+`Client` adds, removes, bans, connects and disconnects relays, reports each one's status and statistics, streams status changes, and reconciles a `nostr.Store` with relays (NIP-77, `client.sync`). Everything else (publish, fetch, count, subscribe) is `nostr.Relays`. Behaviour is set by `Config`, passed to `run` as labels: timeouts, reconnection, proxy, limits, outbox use. By default the client drops events that match no filter of their request (`filter_check`). It leaves NIP-50 `search` to the relay.
 
 ## Remote signer (NIP-46)
 
-`nostr.client.RemoteSigner` is a `nostr.Signer` whose key lives elsewhere; it needs only `nostr.Relays`. Open it with the `bunker://` URI of a signer, or invite one with a `nostrconnect://` URI through `invite_signer`.
+`nostr.client.RemoteSigner` is a `nostr.Signer` whose key lives elsewhere; it needs `nostr.Relays` and `nostr.client.AuthPrompt` (`AuthPrompt.Ignore`, part of `nostr.client.Defaults`). Open it with the `bunker://` URI of a signer, or invite one with a `nostrconnect://` URI through `invite_signer`.
 
 ```blood
 let uri = nostr.nip46.BunkerUri.parse(text)?
-let keys = nostr.Keys.generate()?
-provide { nostr.client.RemoteSigner(.from_bunker(move uri), move keys, .{}) } { publish_note()? }
+let keys = nostr.Keys.generate() catch { e => { uri.wipe(); fail e } }
+provide { nostr.client.RemoteSigner(.from_bunker(move uri), move keys, .{}) } {
+    let note = nostr.Signer.sign(.{ kind: .TextNote, content: "Signed by a remote signer" })?
+}
 ```
 
 `serve_signer` and `serve_invitation` are the other side: they answer requests with the ambient `nostr.Signer` while their body runs, each request after the `nostr.client.Approval` service.

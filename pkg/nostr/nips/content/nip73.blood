@@ -38,44 +38,100 @@ pub enum ExternalId {
     Movie(str)
     /// A DOI.
     Paper(str)
-    /// The chain ID is a number.
+    /// Bitcoin and Ethereum IDs are hex in lowercase; other chains' are kept as written.
     BlockchainTransaction { chain: str, chain_id: Option<str> = .None, hash: str }
     BlockchainAddress { chain: str, chain_id: Option<str> = .None, address: str }
 }
 
 /// What has no known prefix must be a URL.
 pub fn ExternalId.parse(text: str) -> ExternalId fails { nostr.Error } {
-    if after(text, HASHTAG) is .Some(v) { return .Hashtag(v.to_owned()) }
-    if after(text, GEOHASH) is .Some(v) { return .Geohash(v.to_owned()) }
-    if after(text, OSM_NODE) is .Some(v) { return .OsmNode(v.to_owned()) }
-    if after(text, OSM_WAY) is .Some(v) { return .OsmWay(v.to_owned()) }
-    if after(text, OSM_RELATION) is .Some(v) { return .OsmRelation(v.to_owned()) }
-    if after(text, COUNTRY) is .Some(v) { return .Country(v.to_owned()) }
-    if after(text, BOOK) is .Some(v) { return .Book(v.to_owned()) }
-    if after(text, PODCAST_FEED) is .Some(v) { return .PodcastFeed(v.to_owned()) }
-    if after(text, PODCAST_EPISODE) is .Some(v) { return .PodcastEpisode(v.to_owned()) }
-    if after(text, PODCAST_PUBLISHER) is .Some(v) { return .PodcastPublisher(v.to_owned()) }
-    if after(text, MOVIE) is .Some(v) { return .Movie(v.to_owned()) }
-    if after(text, PAPER) is .Some(v) { return .Paper(v.to_owned()) }
-    if on_chain(text, TRANSACTION) is .Some(found) {
+    if after(text, HASHTAG)? is .Some(v) { return .Hashtag(unicode.lowercase(v)) }
+    if after(text, GEOHASH)? is .Some(v) { return .Geohash(std.text.ascii_lower_str(v.to_owned())) }
+    if after(text, OSM_NODE)? is .Some(v) { return .OsmNode(decimal(v)?) }
+    if after(text, OSM_WAY)? is .Some(v) { return .OsmWay(decimal(v)?) }
+    if after(text, OSM_RELATION)? is .Some(v) { return .OsmRelation(decimal(v)?) }
+    if after(text, COUNTRY)? is .Some(v) { return .Country(std.text.ascii_upper_str(v.to_owned())) }
+    if after(text, BOOK)? is .Some(v) {
+        let isbn = v.to_owned().replace("-", "")
+        if isbn.is_empty() { fail nostr.Error.InvalidTag { name: "i" } }
+        return .Book(isbn)
+    }
+    if after(text, PODCAST_FEED)? is .Some(v) { return .PodcastFeed(v.to_owned()) }
+    if after(text, PODCAST_EPISODE)? is .Some(v) { return .PodcastEpisode(v.to_owned()) }
+    if after(text, PODCAST_PUBLISHER)? is .Some(v) { return .PodcastPublisher(v.to_owned()) }
+    if after(text, MOVIE)? is .Some(v) { return .Movie(work_id(v).to_owned()) }
+    if after(text, PAPER)? is .Some(v) { return .Paper(unicode.lowercase(v)) }
+    if move on_chain(text, TRANSACTION)? is .Some(found) {
         let (chain, chain_id, hash) = found
-        return .BlockchainTransaction { chain, chain_id, hash }
+        if is_hex_chain(chain) { check_hex(hash)? }
+        let canonical = transaction_hash(chain, hash)
+        return .BlockchainTransaction { chain, chain_id, hash: canonical }
     }
-    if on_chain(text, ADDRESS) is .Some(found) {
+    if move on_chain(text, ADDRESS)? is .Some(found) {
         let (chain, chain_id, address) = found
-        return .BlockchainAddress { chain, chain_id, address }
+        if chain == "ethereum" { check_hex(address)? }
+        let canonical = chain_address(chain, address)
+        return .BlockchainAddress { chain, chain_id, address: canonical }
     }
-    let url = nostr.Url.parse(text) catch { _ => fail nostr.Error.InvalidTag { name: "i" } }
+    let url = nostr.Url.parse(without_fragment(text)) catch { _ => fail nostr.Error.InvalidTag { name: "i" } }
     .Url(url)
 }
 
-priv fn after(text: str, prefix: str) -> Option<view str> from { text } {
-    if text.starts_with(prefix) { .Some(text[prefix.len()..]) } else { .None }
+priv fn without_fragment(text: str) -> view str {
+    let end = text.find("#") ?? text.len()
+    text[..end]
+}
+
+/// The first five groups of a hyphenated ISAN identify the work, including its check character.
+priv fn work_id(value: str) -> view str {
+    let separators: u64 = 0
+    for i in 0..value.len() {
+        if value.byte(i) != '-' { continue }
+        separators += 1
+        if separators == 5 { return value[..i] }
+    }
+    value
+}
+
+/// The chains NIP-73 shows as examples whose transaction IDs are hex; Solana's are base58.
+priv fn is_hex_chain(chain: str) -> bool { chain == "bitcoin" || chain == "ethereum" }
+
+priv fn transaction_hash(chain: str, hash: str) -> str {
+    if is_hex_chain(chain) { std.text.ascii_lower_str(hash) } else { hash.clone() }
+}
+
+priv fn chain_address(chain: str, address: str) -> str {
+    if chain == "ethereum" || (chain == "bitcoin" && address.starts_with("BC1")) {
+        return std.text.ascii_lower_str(address)
+    }
+    address.clone()
+}
+
+priv fn after(text: str, prefix: str) -> Option<view str> from { text } fails { nostr.Error } {
+    if !text.starts_with(prefix) { return .None }
+    if text.len() == prefix.len() { fail nostr.Error.InvalidTag { name: "i" } }
+    .Some(text[prefix.len()..])
+}
+
+priv fn decimal(text: view str) -> str from {} fails { nostr.Error } {
+    if text.is_empty() { fail nostr.Error.InvalidTag { name: "i" } }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) { fail nostr.Error.InvalidTag { name: "i" } }
+    }
+    text.to_owned()
+}
+
+priv fn check_hex(text: str) fails { nostr.Error } {
+    let start: u64 = if text.starts_with("0x") || text.starts_with("0X") { 2 } else { 0 }
+    if start == text.len() { fail nostr.Error.InvalidTag { name: "i" } }
+    for i in start..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { fail nostr.Error.InvalidTag { name: "i" } }
+    }
 }
 
 /// `<chain>[:<chain ID>]<separator><value>`; a URL, whose head has a `/`, is none.
-priv fn on_chain(text: str, separator: str) -> Option<(str, Option<str>, str)> {
-    let at = (try text.find(separator)).ok()?
+priv fn on_chain(text: str, separator: str) -> Option<(str, Option<str>, str)> fails { nostr.Error } {
+    let .Ok(at) = (try text.find(separator)) else { return .None }
     let head: view str = text[..at]
     if head.contains("/") { return .None }
     let colon: Option<u64> = (try head.find(":")).ok()
@@ -83,13 +139,16 @@ priv fn on_chain(text: str, separator: str) -> Option<(str, Option<str>, str)> {
     if end == 0 { return .None }
     let chain: view str = head[..end]
     let chain_id: Option<str> = match colon {
-        .Some(from) if from + 1 < head.len() => {
+        .Some(from) if chain == "ethereum" => .Some(decimal(head[from + 1..])?)
+        .Some(from) => {
             let id: view str = head[from + 1..]
+            if id.is_empty() { fail nostr.Error.InvalidTag { name: "i" } }
             .Some(id.to_owned())
         }
-        _ => .None
+        .None => .None
     }
     let value: view str = text[at + separator.len()..]
+    if value.is_empty() { fail nostr.Error.InvalidTag { name: "i" } }
     .Some((chain.to_owned(), chain_id, value.to_owned()))
 }
 
@@ -110,21 +169,21 @@ priv fn push_on_chain(mut s: str, chain: str, chain_id: Option<str>, separator: 
 impl Show for ExternalId {
     fn show(x: ExternalId, mut s: str) {
         match x {
-            .Url(url) => s.push(url.as_str())
-            .Hashtag(value) => push_prefixed(mut s, HASHTAG, value)
-            .Geohash(value) => push_prefixed(mut s, GEOHASH, value)
+            .Url(url) => s.push(without_fragment(url.as_str()))
+            .Hashtag(value) => push_prefixed(mut s, HASHTAG, unicode.lowercase(value))
+            .Geohash(value) => push_prefixed(mut s, GEOHASH, std.text.ascii_lower_str(value))
             .OsmNode(value) => push_prefixed(mut s, OSM_NODE, value)
             .OsmWay(value) => push_prefixed(mut s, OSM_WAY, value)
             .OsmRelation(value) => push_prefixed(mut s, OSM_RELATION, value)
-            .Country(value) => push_prefixed(mut s, COUNTRY, value)
-            .Book(value) => push_prefixed(mut s, BOOK, value)
+            .Country(value) => push_prefixed(mut s, COUNTRY, std.text.ascii_upper_str(value))
+            .Book(value) => push_prefixed(mut s, BOOK, value.replace("-", ""))
             .PodcastFeed(value) => push_prefixed(mut s, PODCAST_FEED, value)
             .PodcastEpisode(value) => push_prefixed(mut s, PODCAST_EPISODE, value)
             .PodcastPublisher(value) => push_prefixed(mut s, PODCAST_PUBLISHER, value)
-            .Movie(value) => push_prefixed(mut s, MOVIE, value)
-            .Paper(value) => push_prefixed(mut s, PAPER, value)
-            .BlockchainTransaction { chain, chain_id, hash } => push_on_chain(mut s, chain, chain_id, TRANSACTION, hash)
-            .BlockchainAddress { chain, chain_id, address } => push_on_chain(mut s, chain, chain_id, ADDRESS, address)
+            .Movie(value) => push_prefixed(mut s, MOVIE, work_id(value))
+            .Paper(value) => push_prefixed(mut s, PAPER, unicode.lowercase(value))
+            .BlockchainTransaction { chain, chain_id, hash } => push_on_chain(mut s, chain, chain_id, TRANSACTION, transaction_hash(chain, hash))
+            .BlockchainAddress { chain, chain_id, address } => push_on_chain(mut s, chain, chain_id, ADDRESS, chain_address(chain, address))
         }
     }
 }
@@ -229,7 +288,7 @@ pub enum Tag {
 pub fn Tag.parse(tag: nostr.Tag) -> Tag fails { nostr.Error } {
     match tag.name() {
         "i" => {
-            let id = ExternalId.parse(tag.field(1)?)?
+            let id = ExternalId.parse(tag.field(1)?.to_owned())?
             let hint: Option<nostr.Url> = match tag.optional(2) { .Some(url) => .Some(nostr.Url.parse(url)?), .None => .None }
             .Id { id, hint }
         }

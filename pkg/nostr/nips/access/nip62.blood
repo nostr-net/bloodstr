@@ -21,12 +21,13 @@ pub struct Request {
     pub reason: str = ""
 }
 
-pub fn Request.to_draft(r: Request) -> nostr.Draft {
+pub fn Request.to_draft(r: Request) -> nostr.Draft fails { nostr.Error } {
     let tags = nostr.Tags.new()
     match r.target {
         .AllRelays => tags.push_row(["relay", ALL_RELAYS])
         .Relays(relays) => { for relay in relays { tags.push_row(["relay", relay.as_str()]) } }
     }
+    if tags.is_empty() { fail .MissingTag { name: "relay" } }
     nostr.Draft { kind: .RequestToVanish, content: r.reason.clone(), tags }
 }
 

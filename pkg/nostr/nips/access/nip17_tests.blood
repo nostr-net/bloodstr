@@ -32,7 +32,7 @@ test "a relay tag without a relay URL is skipped" {
 
 test "a message tags its receivers, the message it answers and the subject" {
     let message = Message { receivers: [key(2), key(3)], content: "hello", subject: .Some("Party"), reply_to: .Some(nostr.EventId { bytes: [4; 32] }) }
-    let draft = message.to_draft()
+    let draft = message.to_draft()?
     assert draft.kind == .PrivateDirectMessage
     assert draft.tags == nostr.Tags.from_rows([
         ["p", std.text.repeat("02", 32)],
@@ -45,24 +45,32 @@ test "a message tags its receivers, the message it answers and the subject" {
 
 test "a plain message has only the receiver" {
     let message = Message { receivers: [key(2)], content: "hello" }
-    assert message.to_draft().tags.len() == 1
-    assert Message.parse(event_of(message.to_draft()).into_rumor())? == message
+    let draft = message.to_draft()?
+    assert draft.tags.len() == 1
+    assert Message.parse(event_of(draft).into_rumor())? == message
     assert (try Message.parse(event_of(nostr.Draft { kind: .TextNote }).into_rumor())) is .Err(.WrongKind { .. })
+}
+
+test "a chat message is written with a receiver" {
+    assert (try Message { receivers: [], content: "hi" }.to_draft()) is .Err(.MissingTag("p"))
+}
+
+test "a note to oneself without a p tag is read" {
+    let read = Message.parse(event_of(nostr.Draft { kind: .PrivateDirectMessage, content: "milk" }).into_rumor())?
+    assert read == Message { receivers: [], content: "milk" }
 }
 
 test "any message survives the round trip" {
     verify.property(name: "nip17_round_trip", trials: 200) { mut t =>
         let receivers: Vec<nostr.PublicKey> = []
-        for _ in 0..t.uint_span(0, 4) { receivers.push(key(t.draw<u8>())) }
+        for _ in 0..t.uint_span(1, 4) { receivers.push(key(t.draw<u8>())) }
         let message = Message {
             receivers,
             content: t.utf8(40),
             subject: if t.bool() { .Some(t.utf8(12)) } else { .None },
             reply_to: if t.bool() { .Some(nostr.EventId { bytes: [t.draw<u8>(); 32] }) } else { .None },
         }
-        match try Message.parse(event_of(message.to_draft()).into_rumor()) {
-            .Ok(back) => back == message
-            .Err(_) => false
-        }
+        let back: Option<Message> = try { Message.parse(event_of(message.to_draft()?).into_rumor())? }
+        back == .Some(message)
     }
 }

@@ -1,0 +1,116 @@
+/// Payments over a real transport, `http_tls.Live` on `std.sim`'s network, against a server that
+/// drops every request carrying one without answering.
+namespace nostr.blossom
+
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.NetEnv,
+    std.sim.SimRandom,
+    std.sys.Dns.Memory,
+    std.sys.TlsRoots.Empty,
+}
+
+priv const PLAIN: str = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+
+/// Whether a new connection is waiting before `conn` has more to say.
+priv fn newcomer(listener: std.os.Fd, conn: Option<std.os.BorrowedFd>) -> bool needs { std.sys.Poll } {
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let first: Option<bool> = try {
+        let incoming = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+        match conn {
+            .Some(c) => {
+                let more = slot.io(c, std.sys.Interest.of(.Readable))?
+                std.sync.wait_any(mut slot, [incoming, more], .None)? is .Some(0)
+            }
+            .None => std.sync.wait_any(mut slot, [incoming], .None)? is .Some(0),
+        }
+    }
+    let _ = try slot.close()
+    first ?? false
+}
+
+/// Answers the requests on `conn`, and on any connection opened while it is idle, until `paid`
+/// holds a request with a payment proof.
+priv fn serve_paid(listener: std.os.Fd, move conn: std.os.Fd, mut paid: Vec<str>) needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        if !paid.is_empty() { break }
+        if newcomer(listener, .Some(conn.borrow())) {
+            let next = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+            serve_paid(listener, move next, mut paid)
+            continue
+        }
+        let got = std.bytes.Bytes.new()
+        let n = try { std.sys.Net.recv(conn, mut got)? } catch { std.sys.IoError { .. } => break }
+        if n == 0 { break }
+        let request: str = std.text.from_utf8_lossy(got.view_of())
+        if request.contains("cashuBproof") {
+            paid.push(move request)
+            break
+        }
+        try { std.sys.Net.send(conn, PLAIN)? } catch { std.sys.IoError { .. } => break }
+    }
+    std.sys.Net.close_quiet(move conn)
+}
+
+priv fn arrives_within_a_second(listener: std.os.Fd) -> bool needs { std.sys.Poll } {
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let arrived: Option<bool> = try {
+        let incoming = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+        std.sync.wait_any(mut slot, [incoming], .Some(std.sync.wait_clock_ns() + 1_000_000_000))? is .Some(_)
+    }
+    let _ = try slot.close()
+    arrived ?? false
+}
+
+/// Makes an unpaid request, which leaves a connection in the pool, then a paying `method` against a server
+/// that drops it; returns how often the server got the proof.
+priv fn times_paid(method: http.Method) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { std.sys.IoError, nostr.Error } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let at = nostr.Url.parse("http://127.0.0.1:${std.sys.Net.local_port(listener)?}")?
+    scope {
+        let server: std.tasks.Task<u64, std.tasks.NoError> = fork {
+            let paid: Vec<str> = []
+            if newcomer(listener, .None) {
+                if (try std.sys.Net.accept(listener)) is .Ok(conn) { serve_paid(listener, move conn, mut paid) }
+            }
+            // A second send would come over a new connection: take those for a second.
+            loop {
+                if !arrives_within_a_second(listener) { break }
+                let conn = try { std.sys.Net.accept(listener)? } catch { std.sys.IoError { .. } => break }
+                let got = std.bytes.Bytes.new()
+                if newcomer(listener, .Some(conn.borrow())) || (try std.sys.Net.recv(conn, mut got)) is .Ok(_) {
+                    if std.text.from_utf8_lossy(got.view_of()).contains("cashuBproof") { paid.push("again") }
+                }
+                std.sys.Net.close_quiet(move conn)
+            }
+            paid.len()
+        }
+        provide { http_tls.Live(.None), Authorizer.None } {
+            assert (try contains(at, blob_hash())) is .Ok(false)
+            assert (try pay(at, method)) is .Err(.Http { .. })
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+priv fn pay(at: nostr.Url, method: http.Method) needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let payment: Option<PaymentProof> = .Some(PaymentProof { method: "cashu", proof: "cashuBproof" })
+    match method {
+        http.Method.Get => { let _ = download(at, blob_hash(), payment: move payment)? }
+        http.Method.Delete => delete(at, blob_hash(), payment: move payment)?,
+        _ => { let _ = upload(at, blob(), payment: move payment)? }
+    }
+}
+
+test "a payment is sent once, whatever the server does" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        assert times_paid(.Get)? == 1
+        assert times_paid(.Delete)? == 1
+        assert times_paid(.Put)? == 1
+    }
+}

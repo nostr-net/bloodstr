@@ -1,6 +1,12 @@
 /// Signed events that every store must treat the same way.
 namespace nostr.testing
 
+/// Two signed versions of each address at one time; `LOW` has the lower ID.
+priv const SAME_TIME_PROFILE_LOW: str = r#"{"id":"5869a7d0efeed844ce48894f6f4d48c03348df150f1dc22fe619b2994da3c78a","pubkey":"d01adfc457316731a6274e3bd4c668e91c67084630f1994e83c5f50aeccf5830","created_at":3000,"kind":0,"tags":[],"content":"{\"name\":\"first\"}","sig":"0fed710485d8671862d5db1c3e136e31989f64b23fca0d29280648baf7140a68600554e0ad95b26f7d539e89497801cba059074bc7c148a5c509fbb14ecf9be3"}"#
+priv const SAME_TIME_PROFILE_HIGH: str = r#"{"id":"c4e836ee2adc239d86e2fb37b3578cd099cd878ef4c3124f9560fa29e417e918","pubkey":"d01adfc457316731a6274e3bd4c668e91c67084630f1994e83c5f50aeccf5830","created_at":3000,"kind":0,"tags":[],"content":"{\"name\":\"second\"}","sig":"22e2a58c0111106e6e92c20be9c2631be64adbc933c537c440985d79f598214f0b278567eb688d7a6829b0782ea7f48e71604733b0e61e861c2d393a7139da0f"}"#
+priv const SAME_TIME_ARTICLE_LOW: str = r#"{"id":"c80cd1a94dda6baa57cb8d2faf65e89a85bc0fa9e80d5015bd094f81ee7d4fb9","pubkey":"309868174df4ad5b6585f5a454940d9f98867d297dc9ca5db1b0cc6c40f171d2","created_at":3000,"kind":30023,"tags":[["d","article-123"]],"content":"first","sig":"65d587fbc569d8c13ba19754fc6d7bbd1b3c996f931e1119a22c8c42f3387f9033be9c0ffee1c3f87282d3f232b5fd9d14615ff0749aebb9e25baf6f00d5900f"}"#
+priv const SAME_TIME_ARTICLE_HIGH: str = r#"{"id":"debd483cab01df12457a8eacf46dc1f65618c7423103a4e7a743762f1e092e4e","pubkey":"309868174df4ad5b6585f5a454940d9f98867d297dc9ca5db1b0cc6c40f171d2","created_at":3000,"kind":30023,"tags":[["d","article-123"]],"content":"second","sig":"0ed9f1d3601f873b087fe4768ca865ab44e6726b6b6793c291fa9d1a85fde9d86c87042fa17d1a00c366a7beca1840d33d1f7fb6f8b079d5c5c9f6e2135df48c"}"#
+
 /// Regular, addressable, replaceable and deletion events of two keys. A store takes all but the
 /// eighth and the twelfth, deletion requests naming the other key's events.
 pub fn fixture_events() -> Vec<nostr.Event> fails { std.json.Bad } {
@@ -25,9 +31,3 @@ pub fn fixture_events() -> Vec<nostr.Event> fails { std.json.Bad } {
     }
     out
 }
-
-/// Two profiles and two articles of one key and one time; `LOW` has the lower ID.
-priv const SAME_TIME_PROFILE_LOW: str = r#"{"kind":0,"id":"b39eda8475d345d4da75418f0ee4a9ec183eb0483634cfdc8415cefdf5c02b96","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1754066538,"tags":[],"content":"smallest id","sig":"22e9f94de060c8e0a958b8fbc42914fab12c90be5ea9153aa11f92ed8c38c18a3374221fe37cb40b461d391e8ee92d6dd5083b0be8e146bf90af694560f18e17"}"#
-priv const SAME_TIME_PROFILE_HIGH: str = r#"{"kind":0,"id":"eedcb07adabb380e853815534568e05cc5678bc8f9d8cf3dbee8513d37f1c47f","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1754066538,"tags":[],"content":"biggest id","sig":"b127afb6b7967b483bffe0d8ca21335509820bbfc37ba09874cc931c6c8c97dec4d44ac5d1071973d3b337c6fe614a8ca2cdc1e89c3c68cd557f4a2eca90cab3"}"#
-priv const SAME_TIME_ARTICLE_LOW: str = r#"{"kind":30023,"id":"a11eda8475d345d4da75418f0ee4a9ec183eb0483634cfdc8415cefdf5c02b96","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1754066538,"tags":[["d","article-123"],["title","Test Article"]],"content":"Article with smallest id","sig":"22e9f94de060c8e0a958b8fbc42914fab12c90be5ea9153aa11f92ed8c38c18a3374221fe37cb40b461d391e8ee92d6dd5083b0be8e146bf90af694560f18e17"}"#
-priv const SAME_TIME_ARTICLE_HIGH: str = r#"{"kind":30023,"id":"feedb07adabb380e853815534568e05cc5678bc8f9d8cf3dbee8513d37f1c47f","pubkey":"79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798","created_at":1754066538,"tags":[["d","article-123"],["title","Test Article"]],"content":"Article with biggest id","sig":"b127afb6b7967b483bffe0d8ca21335509820bbfc37ba09874cc931c6c8c97dec4d44ac5d1071973d3b337c6fe614a8ca2cdc1e89c3c68cd557f4a2eca90cab3"}"#

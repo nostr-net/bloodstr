@@ -56,6 +56,34 @@ priv fn unending(id: str) -> str {
     "61${listed}00000100000000000000000000000000000000"
 }
 
+test "a relay notice cannot flood every active sync with unrelated text" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "sync", filters: [nostr.Filter {}],
+            mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+        for _ in 0..20 { hear(mut r, "[\"NOTICE\",\"hello\"]")? }
+        hear(mut r, "[\"NOTICE\",\"bad msg: unknown cmd NEG-OPEN\"]")?
+        assert r.replies.len() == 1
+        assert r.replies[0].1 is .Ended { refusal: .Some(.Rejected { message, .. }), .. } && message.contains("unknown cmd")
+    }
+}
+
+test "a NEG-MSG payload cannot invite a reply for a different sync" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        for id in ["aabb", "ccdd"] {
+            apply(mut r, .Open { ticket: Ticket { id: 1 }, id: id.clone(), filters: [nostr.Filter {}],
+                mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+            hear(mut r, "[\"NEG-MSG\",\"$id\",\"61\"]")?
+        }
+        let _ = told(mut r)
+        apply(mut r, .Send { id: "aabb", message: "61ccdd" }, SECOND)
+        hear(mut r, "[\"NEG-MSG\",\"ccdd\",\"6100\"]")?
+        hear(mut r, "[\"NEG-MSG\",\"aabb\",\"61\"]")?
+        assert told(mut r) == ["negentropy 61"]
+    }
+}
+
 test "a side names each difference once, however often the relay repeats itself" {
     provide { Virtual } {
         set_date()

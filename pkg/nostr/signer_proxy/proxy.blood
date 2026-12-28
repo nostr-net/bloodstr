@@ -44,12 +44,15 @@ priv enum Reply {
 /// A request waiting for its answer.
 priv linear struct Waiter {
     id: u64
+    /// `std.sys.Clock` time from which the caller has given up: the page must not get it then,
+    /// although the caller may not have removed it yet.
+    deadline: u64
+    /// Encoded until the page fetches it. A timeout drops it with the waiter.
+    pending: Option<str>
     sink: std.sync.Sink<Reply>
 }
 
 priv struct Requests {
-    /// Encoded requests the page has not fetched yet.
-    outgoing: Vec<str>
     waiting: Vec<Waiter>
     last_id: u64
     /// `std.sys.Clock` time at which the page last asked for requests.
@@ -69,7 +72,7 @@ priv fn new_proxy(url: str, timeout: std.time.Duration) -> Proxy {
     Proxy {
         url: url.clone(),
         timeout,
-        requests: std.sync.Shared.new_mutex(Requests { outgoing: [], waiting: Vec.new_linear(), last_id: 0, polled: .None, stopped: .None }),
+        requests: std.sync.Shared.new_mutex(Requests { waiting: Vec.new_linear(), last_id: 0, polled: .None, stopped: .None }),
     }
 }
 
@@ -139,7 +142,6 @@ priv fn stop_and_join(proxy: Proxy, move server: std.tasks.Task<(), std.tasks.No
 priv fn stop(p: Proxy, reason: str) {
     p.requests.with_mutex { mut r =>
         if r.stopped.is_none() { r.stopped = .Some(reason.clone()) }
-        r.outgoing.clear()
         while r.waiting.len() > 0 {
             match move try r.waiting.swap_remove(0) {
                 .Ok(waiter) => answer_waiter(move waiter, .Stopped(reason.clone()))
@@ -152,32 +154,42 @@ priv fn stop(p: Proxy, reason: str) {
 priv fn release_proxy(move p: Proxy) {
     let Proxy { url: _, timeout: _, requests } = move p
     requests.release_mutex_with { move r =>
-        let Requests { outgoing: _, waiting, last_id: _, polled: _, stopped: _ } = move r
+        let Requests { waiting, last_id: _, polled: _, stopped: _ } = move r
         waiting.drain_with { move waiter => answer_waiter(move waiter, .Stopped("the signer proxy is shut down")) }
     }
 }
 
 priv fn answer_waiter(move waiter: Waiter, move reply: Reply) {
-    let Waiter { id: _, sink } = move waiter
+    let Waiter { id: _, deadline: _, pending: _, sink } = move waiter
     let _ = sink.try_send(move reply)
     sink.release()
 }
 
 priv fn take_waiter(mut r: Requests, id: u64) -> Option<Waiter> {
     for i in 0..r.waiting.len() {
-        if r.waiting[i].id == id { return try r.waiting.swap_remove(i) }
+        if r.waiting[i].id != id { continue }
+
+        // Keep the order of the requests still waiting for a poll.
+        return try r.waiting.remove(i)
     }
     .None
 }
 
 /// Queues a request for the page and waits for its answer. `params` is JSON text.
-priv fn request(p: Proxy, method: str, params: str) -> std.json.Value fails { nostr.Signer.Error } {
+priv fn request(p: Proxy, method: str, params: str) -> std.json.Value needs { std.sys.Clock } fails { nostr.Signer.Error } {
+    let timeout = std.num.max(p.timeout.ns, 0).to_u64()
+    let deadline = std.sys.Clock.now().saturating_add(timeout)
     let channel: std.sync.Channel<Reply> = std.sync.Channel.new(1)
     defer channel.release()
-    let id = enqueue(p, method, params, channel.sink())?
-    let reply = channel.recv_timeout(p.timeout.ns.to_u64())
-    p.requests.with_mutex { mut r =>
-        if take_waiter(mut r, id) is .Some(waiter) { answer_waiter(move waiter, .Stopped("given up")) }
+    let id = enqueue(p, method, params, deadline, channel.sink())?
+    let reply = channel.recv_timeout(timeout)
+    if reply is .Err(_) {
+        p.requests.with_mutex { mut r =>
+            if take_waiter(mut r, id) is .Some(waiter) {
+                let Waiter { id: _, deadline: _, pending: _, sink } = move waiter
+                sink.release()
+            }
+        }
     }
     match move reply {
         .Ok(.Result(value)) => value
@@ -188,7 +200,8 @@ priv fn request(p: Proxy, method: str, params: str) -> std.json.Value fails { no
     }
 }
 
-priv fn enqueue(p: Proxy, method: str, params: str, move sink: std.sync.Sink<Reply>) -> u64 fails { nostr.Signer.Error } {
+priv fn enqueue(p: Proxy, method: str, params: str, deadline: u64, move sink: std.sync.Sink<Reply>) -> u64
+    fails { nostr.Signer.Error } {
     // The closure cannot take the sink by value, so it takes it out of this slot.
     let slot: Option<std.sync.Sink<Reply>> = .Some(move sink)
     let queued: Result<u64, str> = p.requests.with_mutex { mut r =>
@@ -198,8 +211,8 @@ priv fn enqueue(p: Proxy, method: str, params: str, move sink: std.sync.Sink<Rep
             r.last_id += 1
             let id = r.last_id
             if std.mem.take(mut slot) is .Some(taken) {
-                r.waiting.push_linear(Waiter { id, sink: move taken })
-                r.outgoing.push("{\"id\":\"$id\",\"method\":\"$method\",\"params\":$params}")
+                let pending = "{\"id\":\"$id\",\"method\":\"$method\",\"params\":$params}"
+                r.waiting.push_linear(Waiter { id, deadline, pending: .Some(move pending), sink: move taken })
             }
             .Ok(id)
         }

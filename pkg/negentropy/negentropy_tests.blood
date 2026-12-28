@@ -57,6 +57,46 @@ test "id list longer than message" {
     assert server_error(query)? == .Some(.Truncated)
 }
 
+test "a range cannot end inside a varint" {
+    for text in ["6100", "610000", "61000002", "6180", "610080", "61000081", "6100000280", "610500000200000000"] {
+        let message = unhex(text)?
+        assert server_error(message)? == .Some(.Truncated)
+        assert client_error(message)? == .Some(.Truncated)
+    }
+}
+
+test "a varint fits in 64 bits" {
+    for text in ["6100000282808080808080808000", "61ffffffffffffffffffff7f0000050000050000", "61000083ffffffffffffffff7f"] {
+        let message = unhex(text)?
+        assert server_error(message)? == .Some(.InvalidVarint)
+        assert client_error(message)? == .Some(.InvalidVarint)
+    }
+}
+
+test "leading zero digits of a varint change nothing" {
+    // Infinity, and a list of no ids, each written with one digit too many.
+    let server = Responder.new(storage_of([]))?
+    assert server.reply(unhex("6180000000")?)? == server.reply(unhex("61000000")?)?
+    assert server.reply(unhex("610000028000")?)? == server.reply(unhex("6100000200")?)?
+}
+
+test "range bounds cannot go backwards or overflow into infinity" {
+    for text in ["610201020001010100", "6181ffffffffffffffff7f0000050000", "61000000010000"] {
+        let message = unhex(text)?
+        assert server_error(message)? == .Some(.InvalidBound)
+        assert client_error(message)? == .Some(.InvalidBound)
+    }
+}
+
+test "an unreadable reply leaves earlier differences alone" {
+    let client = Initiator.new(storage_of([(0, 1)]))?
+    let difference = Difference { have: [filled(2)], need: [filled(3)] }
+    let reply = unhex("6102000201${"04".repeat(32)}000001")?
+    assert (try client.reconcile(reply, mut difference)).is_err()
+    assert difference.have == [filled(2)]
+    assert difference.need == [filled(3)]
+}
+
 test "malformed input gives a typed error" {
     let empty: Vec<u8> = []
     assert server_error(empty)? == .Some(.Truncated)
@@ -74,6 +114,14 @@ test "a responder answers another protocol version with its own, an initiator re
     let want: Vec<u8> = [0x61]
     assert server.reply(b"\x62\x01\x02")? == want
     assert client_error(b"\x62")? == .Some(.UnsupportedVersion { byte: 0x62 })
+}
+
+test "only the infinity bound can use the maximum timestamp" {
+    assert (try Initiator.new(storage_of([(std.u64.MAX, 1), (0, 2)]))).is_err()
+    assert (try Responder.new(storage_of([(std.u64.MAX, 1)]))).is_err()
+    let newest = std.u64.MAX - 1
+    let result = sync([Item { timestamp: newest, id: filled(1) }], [], .None, .None)?
+    assert result.have == [filled(1)] && result.need.is_empty()
 }
 
 test "a frame limit under 4096 bytes is refused" {

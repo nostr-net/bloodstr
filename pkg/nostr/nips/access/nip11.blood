@@ -21,12 +21,13 @@ pub struct Document {
     pub name: Option<str> = .None
     @std.Json(omit_empty)
     pub description: Option<str> = .None
-    /// The operator's key.
+    /// The operator's key, as sent: hex, though some relays send `npub`. Read it with
+    /// `nostr.PublicKey.parse`.
     @std.Json(omit_empty)
-    pub pubkey: Option<nostr.PublicKey> = .None
+    pub pubkey: Option<str> = .None
     /// The relay's own key.
     @std.Json(rename: "self", omit_empty)
-    pub self_pubkey: Option<nostr.PublicKey> = .None
+    pub self_pubkey: Option<str> = .None
     @std.Json(omit_empty)
     pub contact: Option<str> = .None
     @std.Json(omit_empty)

@@ -208,6 +208,75 @@ test "a request about a key asks the relays that key writes to" {
     }
 }
 
+test "a partially routed filter still asks read relays for unknown keys" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, X])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let known = nostr.Keys.generate()?
+            defer known.wipe()
+            let other = nostr.Keys.generate()?
+            defer other.wipe()
+            nostr.Outbox.learn(relay_list(known, [(X, .Write)])?, .None)?
+            let home = note(known, "home")?
+            let away = note(other, "away")?
+            keep_event(net, X, home)?
+            keep_event(net, A, away)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let both = nostr.Filter { authors: .Some([known.public_key(), other.public_key()]), kinds: .Some([.TextNote]) }
+                    assert ids_of(nostr.Relays.fetch([both])?.view_of()) == ids_of([home.clone(), away.clone()])
+                }
+            }?
+        }
+    }
+}
+
+test "a conversation with one unrouted side also asks the read relays" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, X])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let known = nostr.Keys.generate()?
+            defer known.wipe()
+            let other = nostr.Keys.generate()?
+            defer other.wipe()
+            nostr.Outbox.learn(relay_list(known, [(X, .Write)])?, .None)?
+            let reply = nostr.Draft { kind: .TextNote, content: "to you", tags: tags_of(known.public_key()) }.sign(other)?
+            keep_event(net, A, reply)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let filter = nostr.Filter {
+                        authors: .Some([other.public_key()]),
+                        tags: nostr.Filter.tag_queries([(nostr.TagLetter.P, known.public_key().to_hex())]),
+                    }
+                    assert ids_of(nostr.Relays.fetch([filter])?.view_of()) == ids_of([reply.clone()])
+                }
+            }?
+        }
+    }
+}
+
+test "a repeated refused target counts as one relay" {
+    provide { Virtual } {
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), Admission.Picky } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run { client =>
+                provide { Live(client) } {
+                    let receipt = nostr.Relays.publish(note(keys, "one")?, .Some([url(B)?, url(B)?, url(A)?, url(A)?]))?
+                    assert receipt.accepted == [url(A)?]
+                    assert [failure.relay.clone() for failure in receipt.refused] == [url(B)?]
+                }
+            }?
+        }
+    }
+}
+
 test "an explicit target ignores the outbox" {
     provide { Virtual } {
         set_date()

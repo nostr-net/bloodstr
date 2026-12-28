@@ -5,8 +5,14 @@ namespace negentropy
 pub enum Error {
     /// A frame limit below [[MIN_FRAME_LIMIT]].
     FrameLimitTooSmall { limit: u64 }
+    /// The maximum timestamp is reserved for the bound at infinity.
+    ReservedTimestamp
     /// The message ends inside a field.
     Truncated
+    /// A base-128 number does not fit in 64 bits.
+    InvalidVarint
+    /// A bound goes backwards or its timestamp reaches infinity by addition.
+    InvalidBound
     /// The first byte is no negentropy version.
     InvalidVersion { byte: u8 }
     /// The responder speaks another version of the protocol.
@@ -20,7 +26,10 @@ impl std.Show for Error {
     fn show(x: Self, mut out: str) {
         match x {
             .FrameLimitTooSmall { limit } => out.push("frame limit of ${limit} bytes, under ${MIN_FRAME_LIMIT}")
+            .ReservedTimestamp => out.push("the maximum timestamp is reserved for infinity")
             .Truncated => out.push("message ends inside a field")
+            .InvalidVarint => out.push("invalid base-128 integer")
+            .InvalidBound => out.push("invalid range bound")
             .InvalidVersion { byte } => {
                 out.push("invalid protocol version byte 0x")
                 std.text.push_hex_u64(mut out, byte.to_u64(), 2)

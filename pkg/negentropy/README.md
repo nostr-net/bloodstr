@@ -36,7 +36,7 @@ priv fn example() fails { negentropy.Error } {
 
 - A frame limit bounds the bytes of each message and is at least 4096. A cut answer is continued in later rounds, which can report an id a second time.
 - A message of the peer that cannot be read is a `negentropy.Error`; no input traps. Without a frame limit the size of an answer grows with the difference.
-- The storage is fixed for the life of a session. Build a new one to reconcile a changed set.
+- The storage is fixed for the life of a session. Build a new one to reconcile a changed set. Neither side accepts items with timestamp `std.u64.MAX`: NIP-77 reserves it for infinity.
 
 ## License
 
