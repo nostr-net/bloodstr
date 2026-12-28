@@ -1,0 +1,58 @@
+namespace nostr
+
+/// A secret key, ready to sign and to agree on shared secrets. `Show` never prints it.
+pub linear struct Keys {
+    priv pair: bip340.Keypair
+}
+
+/// New random keys.
+pub fn Keys.generate() -> Keys needs { std.sys.Random } fails { Error } {
+    // All but about 2^-128 of the 32 byte strings are secret keys.
+    let bytes = random_32()?
+    Keys.from_secret(mut bytes)?
+}
+
+/// Parses 64 hex characters or a NIP-19 `nsec`.
+pub fn Keys.parse(text: str) -> Keys fails { Error } {
+    if is_bech32_of(text, "nsec", "NSEC") { return Keys.from_bech32(text)? }
+    let bytes: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut bytes)
+    if !decode_hex(text, mut bytes) { fail .InvalidSecretKey }
+    Keys.from_secret(mut bytes)?
+}
+
+/// Takes the 32 bytes of a secret key and zeroes `secret`, also on failure.
+pub fn Keys.from_secret(mut secret: [u8]) -> Keys fails { Error } {
+    let pair = try bip340.Keypair.from_bytes(secret)
+    std.mem.volatile_zero_slice(mut secret)
+    match move pair {
+        .Ok(pair) => Keys { pair }
+        .Err(_) => fail .InvalidSecretKey
+    }
+}
+
+pub fn Keys.public_key(k: Keys) -> PublicKey { PublicKey { bytes: k.pair.public_key() } }
+
+/// A BIP-340 signature of `message`, with fresh auxiliary randomness.
+pub fn Keys.sign(k: Keys, message: [u8]) -> Signature needs { std.sys.Random } fails { Error } {
+    Signature { bytes: k.pair.sign(message, random_32()?) }
+}
+
+/// The unhashed x coordinate of the ECDH point with `other`, as NIP-04 and NIP-44 use it.
+pub fn Keys.shared_secret(k: Keys, other: PublicKey) -> std.crypto.Secret<[u8; 32]> fails { Error } {
+    k.pair.shared_secret(other.bytes) catch { _ => fail .InvalidPublicKey }
+}
+
+/// The 32 secret bytes, borrowed.
+pub fn Keys.expose_secret(k: Keys) -> [u8] from { k } { k.pair.expose_secret() }
+
+/// A second copy of the keys, which has to be wiped too.
+pub fn Keys.duplicate(k: Keys) -> Keys { Keys { pair: k.pair.duplicate() } }
+
+/// Overwrites the secret.
+pub fn Keys.wipe(move k: Keys) {
+    let Keys { pair } = k
+    pair.wipe()
+}
+
+impl Show for Keys { fn show(_x: Keys, mut s: str) { s.push("<REDACTED>") } }

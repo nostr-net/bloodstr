@@ -1,0 +1,143 @@
+namespace nostr.client
+
+/// How a client behaves; passed to [[run]] as labels. A duration of `.None` switches the limit or
+/// the feature off.
+pub struct Config {
+    /// Added for reading and writing, and connected, before the body of [[run]] starts.
+    pub relays: [str] = []
+    /// Bounds one connection attempt made in the background.
+    pub connect_timeout: Option<std.time.Duration> = .Some(std.time.seconds(15))
+    /// How long a relay has to answer a published event with `OK`.
+    pub publish_timeout: Option<std.time.Duration> = .Some(std.time.seconds(10))
+    /// How long a relay has to answer a fetch or a count.
+    pub fetch_timeout: Option<std.time.Duration> = .Some(std.time.seconds(10))
+    /// How long a request refused as `auth-required` waits for the authentication (NIP-42).
+    pub auth_timeout: std.time.Duration = std.time.seconds(10)
+    /// Time between pings. A ping still unanswered at the next one ends the connection.
+    pub ping_interval: Option<std.time.Duration> = .Some(std.time.seconds(55))
+    /// Closes a connection nothing used for this long, until something needs the relay again.
+    pub sleep_after: Option<std.time.Duration> = .None
+    /// The pause before the first reconnection attempt; it doubles with each failure, with
+    /// jitter. `.None` never reconnects.
+    pub reconnect: Option<std.time.Duration> = .Some(std.time.seconds(10))
+    pub max_reconnect_delay: std.time.Duration = std.time.seconds(60)
+    pub proxy: Proxy = .Direct
+    pub limits: Limits = Limits {}
+    pub filter_check: FilterCheck = .Drop
+    /// Requests to a relay whose average ping answer takes longer fail.
+    pub max_latency: Option<std.time.Duration> = .None
+    /// The most relays the client holds at once; at most [[MAX_RELAYS]].
+    pub max_relays: u64 = 128
+    /// A fetch that receives more distinct events than this fails.
+    pub max_fetched_events: u64 = 10_000
+    /// Unread events kept per subscription; further ones are dropped and reported as
+    /// `Lagged`.
+    pub subscription_buffer: u64 = 4096
+    /// Used with a `nostr.Outbox` that keeps something.
+    pub outbox: OutboxUse = OutboxUse {}
+}
+
+/// The most relays any client holds.
+pub const MAX_RELAYS: u64 = 1024
+
+/// How connections reach relays.
+@derive(Copy, Eq, Show)
+pub enum Proxy {
+    Direct
+    /// Every relay through this SOCKS5 proxy.
+    Socks5(std.sys.SocketAddr)
+    /// `.onion` relays through this SOCKS5 proxy, the others directly.
+    Onion(std.sys.SocketAddr)
+}
+
+/// The SOCKS5 proxy connections to `url` use.
+pub fn Proxy.address(p: Proxy, url: nostr.RelayUrl) -> Option<std.sys.SocketAddr> {
+    match p {
+        .Direct => .None
+        .Socks5(address) => .Some(address)
+        .Onion(address) => if url.is_onion() { .Some(address) } else { .None }
+    }
+}
+
+/// What to do with an event that matches no filter of its subscription, or goes past the
+/// filter's `limit`. NIP-50 `search` is not checked: relays interpret it freely.
+@derive(Copy, Eq, Show)
+pub enum FilterCheck {
+    /// Take what the relay sends.
+    Trust
+    /// Drop the event.
+    Drop
+    /// Ban the relay.
+    Ban
+}
+
+/// The bounds on what relays send.
+@derive(Copy)
+pub struct Limits {
+    /// The largest message.
+    pub max_message_bytes: u64 = 5_242_880
+    /// The largest event, as its JSON.
+    pub max_event_bytes: Option<u64> = .None
+    /// The most tags of an event, follow lists excepted.
+    pub max_tags: Option<u64> = .Some(2000)
+    /// The most tags of a follow list (kind 3).
+    pub max_follow_list_tags: Option<u64> = .Some(10_000)
+}
+
+/// How the outbox model (NIP-65, NIP-17) picks relays.
+@derive(Copy)
+pub struct OutboxUse {
+    /// How many relays of each source are used per public key, and which addresses are
+    /// acceptable.
+    pub relays: nostr.Outbox.Selection = nostr.Outbox.Selection { read: 3, write: 3, private_messages: 3, hints: 1, delivered: 1 }
+    /// How often the relay lists of the keys seen so far are refreshed in the background.
+    pub refresh: Option<std.time.Duration> = .Some(std.time.seconds(300))
+}
+
+/// What a relay is used for when a request names no relay.
+@derive(Copy, Eq)
+pub struct Roles {
+    priv bits: u8
+}
+
+/// Used only when a request names it.
+pub const Roles.NONE: Roles = Roles { bits: 0 }
+/// Asked for events.
+pub const Roles.READ: Roles = Roles { bits: 1 }
+/// Sent published events.
+pub const Roles.WRITE: Roles = Roles { bits: 2 }
+pub const Roles.READ_WRITE: Roles = Roles { bits: 3 }
+/// Asked for relay lists (kind 10002 and 10050) only.
+pub const Roles.DISCOVERY: Roles = Roles { bits: 4 }
+
+/// Both sets together.
+pub fn Roles.with(a: Roles, b: Roles) -> Roles { Roles { bits: a.bits | b.bits } }
+
+/// Whether `a` holds every role of `b`.
+pub fn Roles.contains(a: Roles, b: Roles) -> bool { a.bits & b.bits == b.bits }
+
+priv fn has_any(a: Roles, b: Roles) -> bool { a.bits & b.bits != 0 }
+
+impl Show for Roles {
+    fn show(x: Roles, mut s: str) {
+        if x.bits == 0 { s.push("none") }
+        let separator = ""
+        for (role, name) in [(Roles.READ, "read"), (Roles.WRITE, "write"), (Roles.DISCOVERY, "discovery")] {
+            if !x.contains(role) { continue }
+            s.push(separator)
+            s.push(name)
+            separator = "+"
+        }
+    }
+}
+
+/// How a relay is added.
+@derive(Copy)
+pub struct RelayOptions {
+    /// Added to the roles of a relay that is already there.
+    pub roles: Roles = Roles.READ_WRITE
+    /// Whether to connect now.
+    pub connect: bool = true
+    /// Overrides [[Config]]`.proxy` for this relay.
+    pub proxy: Option<Proxy> = .None
+}

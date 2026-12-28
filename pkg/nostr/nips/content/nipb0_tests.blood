@@ -1,0 +1,46 @@
+namespace nostr.nipb0
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a bookmark is written with its URL as identifier and hashtags in lowercase" {
+    let bookmark = Bookmark { url: "alice.blog/post", description: "about", title: .Some("T"), published_at: .Some(nostr.Timestamp.from_secs(5)), hashtags: ["News"] }
+    let draft = bookmark.to_draft()
+    assert draft.kind == .WebBookmark
+    assert draft.content == "about"
+    assert draft.tags == nostr.Tags.from_rows([["d", "alice.blog/post"], ["published_at", "5"], ["title", "T"], ["t", "news"]])?
+}
+
+test "a bookmark reads back" {
+    let tags = nostr.Tags.from_rows([["d", "alice.blog/post"], ["published_at", "1738863000"], ["title", "Blog insights by Alice"], ["t", "insight"]])?
+    assert Bookmark.parse(event_of(nostr.Draft { kind: .WebBookmark, tags }))? == Bookmark {
+        url: "alice.blog/post",
+        title: .Some("Blog insights by Alice"),
+        published_at: .Some(nostr.Timestamp.from_secs(1738863000)),
+        hashtags: ["insight"],
+    }
+    assert (try Bookmark.parse(event_of(nostr.Draft { kind: .WebBookmark }))) is .Err(.MissingTag { .. })
+}
+
+test "any bookmark survives the round trip" {
+    let words = ["", "a", "alice.blog/post", "ünïcode"]
+    verify.property(name: "nipb0_round_trip", trials: 100) { mut t =>
+        let bookmark = Bookmark { url: words[t.pick(4)].clone(), description: words[t.pick(4)].clone() }
+        if t.pick(2) == 1 { bookmark.title = .Some(words[t.pick(4)].clone()) }
+        if t.pick(2) == 1 { bookmark.published_at = .Some(nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000))) }
+        for _ in 0..t.uint_span(0, 3) { bookmark.hashtags.push(words[t.pick(4)].clone()) }
+        match try Bookmark.parse(event_of(bookmark.to_draft())) {
+            .Ok(back) => back == bookmark
+            .Err(_) => false
+        }
+    }
+}

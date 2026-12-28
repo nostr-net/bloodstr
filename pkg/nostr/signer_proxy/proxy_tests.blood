@@ -1,0 +1,446 @@
+namespace nostr.signer_proxy
+
+priv const SECRET: str = "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e"
+
+priv fn user_keys() -> nostr.Keys fails { nostr.Error } { nostr.Keys.parse(SECRET)? }
+
+priv fn author() -> nostr.PublicKey fails { nostr.Error } {
+    let keys = user_keys()?
+    defer keys.wipe()
+    keys.public_key()
+}
+
+priv fn hello() -> nostr.Draft {
+    nostr.Draft { kind: .TextNote, content: "hello", created_at: .Some(nostr.Timestamp { secs: 1700000000 }) }
+}
+
+/// One request as the page receives it.
+priv struct Incoming {
+    id: str
+    method: str
+    params: str
+}
+
+priv fn text_of(value: std.json.Value) -> str {
+    match value { .Str { value: text } => text.clone(), _ => "" }
+}
+
+priv fn read_pending(json: str) -> Vec<Incoming> fails { std.json.Bad, NotFound } {
+    let found: Vec<Incoming> = []
+    let requests = std.json.Value.parse(json)?.get("requests")?
+    for i in 0..requests.len() {
+        let r = requests.at(i)?
+        found.push(Incoming {
+            id: text_of(r.get("id")?),
+            method: text_of(r.get("method")?),
+            params: std.json.Value.encode(r.get("params")?),
+        })
+    }
+    found
+}
+
+// ---------------------------------------------------------------- requests, the page played in memory
+
+/// Takes requests off the queue, as `/api/pending` does, until `count` arrived.
+priv fn take(proxy: Proxy, count: u64) -> Vec<Incoming>
+    needs { std.tasks.Tasks } fails { std.json.Bad, NotFound, std.tasks.Cancelled } {
+    let found: Vec<Incoming> = []
+    let polls: u64 = 0
+    while found.len() < count {
+        assert polls < 5000
+        polls += 1
+        found.append_move(read_pending(take_pending(proxy, 0))?)
+        if found.len() < count { std.tasks.sleep(std.time.millis(1))? }
+    }
+    found
+}
+
+/// Posts the body of an `/api/response` and returns the status of the reply.
+priv fn post_answer(proxy: Proxy, body: str) -> u16 { accept_answer(proxy, body).status }
+
+/// Answers with a result given as JSON text.
+priv fn answer(proxy: Proxy, id: str, result: str) {
+    assert post_answer(proxy, "{\"id\":\"$id\",\"result\":$result}") == 200
+}
+
+@inline
+priv fn with_proxy<R>(timeout: std.time.Duration, body: Proxy -> R fails E) -> R fails E {
+    let proxy = new_proxy("http://127.0.0.1:7400", timeout)
+    defer release_proxy(move proxy)
+    body(proxy)?
+}
+
+/// Takes the five requests of the concurrency test and answers them newest first.
+priv fn answer_all(proxy: Proxy, peer: nostr.PublicKey)
+    needs { std.tasks.Tasks } fails { std.json.Bad, NotFound, std.tasks.Cancelled } {
+    let requests = take(proxy, 5)?
+    for n in 0..requests.len() {
+        let r = requests[requests.len() - 1 - n].clone()
+        if r.method == "get_public_key" {
+            assert r.params == "{}"
+            answer(proxy, r.id, "\"$peer\"")
+        } else {
+            let params = std.json.Value.parse(r.params)?
+            let content = text_of(params.get("content")?)
+            assert text_of(params.get("public_key")?) == "$peer"
+            answer(proxy, r.id, std.json.encode("${r.method}:$content"))
+        }
+    }
+}
+
+test "concurrent requests each get their own answer" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        let peer = author()?
+        assert with_proxy(std.time.seconds(30)) { proxy =>
+            provide { Signer(proxy) } {
+                scope {
+                    let a = fork { try nostr.Signer.encrypt(peer, "one", .Nip04) }
+                    let b = fork { try nostr.Signer.decrypt(peer, "two", .Nip04) }
+                    let c = fork { try nostr.Signer.encrypt(peer, "three \"quoted\"", .Nip44) }
+                    let d = fork { try nostr.Signer.decrypt(peer, "four", .Nip44) }
+                    let e = fork { try nostr.Signer.public_key() }
+
+                    let answered: Option<()> = try answer_all(proxy, peer)
+                    assert answered.is_some()
+
+                    assert a.join_ok() is .Ok(first) && first == "nip04_encrypt:one"
+                    assert b.join_ok() is .Ok(second) && second == "nip04_decrypt:two"
+                    assert c.join_ok() is .Ok(third) && third == "nip44_encrypt:three \"quoted\""
+                    assert d.join_ok() is .Ok(fourth) && fourth == "nip44_decrypt:four"
+                    assert e.join_ok() is .Ok(key) && key == peer
+                }
+            }
+            true
+        }
+    }
+}
+
+/// Takes the next request and posts `{"id":..` followed by `rest`; returns its id, empty if that
+/// did not work.
+priv fn respond(proxy: Proxy, rest: str) -> str needs { std.tasks.Tasks } {
+    let done: Option<str> = try {
+        let requests = take(proxy, 1)?
+        let id = requests[0].id.clone()
+        if !rest.is_empty() { assert post_answer(proxy, "{\"id\":\"$id\"$rest") == 200 }
+        id
+    }
+    done ?? ""
+}
+
+test "a refusal by the extension and results that are no public key" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        assert with_proxy(std.time.seconds(30)) { proxy =>
+            provide { Signer(proxy) } {
+                scope {
+                    let denied = fork { try nostr.Signer.public_key() }
+                    assert !respond(proxy, ",\"error\":\"User rejected\"}").is_empty()
+                    assert denied.join_ok() is .Err(e) && e == .Rejected { reason: "User rejected" }
+                }
+                // A missing result is `null`, and neither a number nor other text is a public key.
+                for reply in ["}", ",\"result\":7}", ",\"result\":\"nothex\"}"] {
+                    scope {
+                        let bad = fork { try nostr.Signer.public_key() }
+                        assert !respond(proxy, reply).is_empty()
+                        assert bad.join_ok() is .Err(e) && e == .BadResponse
+                    }
+                }
+            }
+            true
+        }
+    }
+}
+
+test "a request nobody answers times out, and a late answer is dropped" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        assert with_proxy(std.time.millis(20)) { proxy =>
+            provide { Signer(proxy) } {
+                scope {
+                    let slow = fork { try nostr.Signer.public_key() }
+                    let late = respond(proxy, "")
+                    assert slow.join_ok() is .Err(e) && e == .TimedOut
+                    assert !late.is_empty()
+                    answer(proxy, late, "\"00\"")
+                }
+            }
+            true
+        }
+    }
+}
+
+test "a stopped proxy refuses waiting and later requests" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test } {
+        assert with_proxy(std.time.seconds(30)) { proxy =>
+            provide { Signer(proxy) } {
+                scope {
+                    let waiting = fork { try nostr.Signer.public_key() }
+                    assert !respond(proxy, "").is_empty()
+                    stop(proxy, "gone")
+                    assert waiting.join_ok() is .Err(e) && e == .Unavailable { reason: "gone" }
+                }
+                assert (try nostr.Signer.public_key()) is .Err(e) && e == .Unavailable { reason: "gone" }
+            }
+            true
+        }
+    }
+}
+
+test "bodies that are no answer are refused" {
+    assert with_proxy(std.time.seconds(1)) { proxy =>
+        for body in ["", "nonsense", "{}", r#"{"id":1}"#, r#"{"id":"1","id":"1"}"#, r#"{"id":"1"} x"#] {
+            assert post_answer(proxy, body) == 400
+        }
+        // Answers nobody waits for are accepted and dropped.
+        assert post_answer(proxy, r#"{"id":"99","result":1}"#) == 200
+        assert post_answer(proxy, r#"{"id":"x","more":[1]}"#) == 200
+        true
+    }
+}
+
+/// Plays the extension for one `sign_event` request, signing `content` instead if it is not empty.
+priv fn sign_next(proxy: Proxy, content: str)
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { std.json.Bad, nostr.Error, NotFound, std.tasks.Cancelled } {
+    let requests = take(proxy, 1)?
+    assert requests[0].method == "sign_event"
+    let draft: nostr.Draft = std.json.decode<nostr.Draft>(requests[0].params)?
+    assert draft.content == "hello" && draft.created_at == .Some(nostr.Timestamp { secs: 1700000000 })
+    if !content.is_empty() { draft.content = content.clone() }
+    let keys = user_keys()?
+    defer keys.wipe()
+    let event = draft.sign(keys)?
+    answer(proxy, requests[0].id, std.json.encode(event))
+}
+
+priv fn sign_one(proxy: Proxy, content: str) -> bool needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let done: Option<()> = try sign_next(proxy, content)
+    done.is_some()
+}
+
+/// Has `proxy` report the account `account` to the ambient signer.
+priv fn report_account(proxy: Proxy, account: nostr.PublicKey)
+    needs { nostr.Signer, std.tasks.Tasks, std.test.Asserts } {
+    scope {
+        let asked = fork { try nostr.Signer.public_key() }
+        assert !respond(proxy, ",\"result\":\"$account\"}").is_empty()
+        assert asked.join_ok() is .Ok(key) && key == account
+    }
+}
+
+test "an event signed by another account is refused" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Live } {
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        assert with_proxy(std.time.seconds(30)) { proxy =>
+            provide { Signer(proxy) } {
+                // The user switched accounts after the program was told the key.
+                report_account(proxy, other.public_key())
+                scope {
+                    let browser = fork { sign_one(proxy, "") }
+                    let refused = try nostr.Signer.sign(hello())
+                    assert browser.join_ok()
+                    assert refused is .Err(e) && e == .BadResponse
+                }
+            }
+            true
+        }
+    }
+}
+
+test "a signed event is checked against the draft" {
+    provide { std.tasks.PoolTasks, std.sys.Clock.Test, std.sys.Random.Live } {
+        let user = author()?
+        assert with_proxy(std.time.seconds(30)) { proxy =>
+            provide { Signer(proxy) } {
+                report_account(proxy, user)
+                scope {
+                    let browser = fork { sign_one(proxy, "") }
+                    let signed = try nostr.Signer.sign(hello())
+                    assert browser.join_ok()
+                    assert signed is .Ok(event) && event.content == "hello" && event.pubkey == user
+                }
+                scope {
+                    let browser = fork { sign_one(proxy, "changed") }
+                    let refused = try nostr.Signer.sign(hello())
+                    assert browser.join_ok()
+                    assert refused is .Err(e) && e == .BadResponse
+                }
+            }
+            true
+        }
+    }
+}
+
+// ---------------------------------------------------------------- the server, over loopback
+
+/// An HTTP answer as the browser sees it.
+priv struct Page {
+    status: str
+    head: str
+    body: str
+}
+
+priv fn port_of(proxy: Proxy) -> u16 fails { std.Malformed, std.Overflow, NotFound } {
+    let url = "${proxy.url()}"
+    let parts = url.split(":")
+    let text: str = parts.get(2)?
+    std.num.parse_u64(text)?.to_u16()
+}
+
+priv fn exchange(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut bytes, 65536)? > 0 {}
+    bytes.to_str()?
+}
+
+/// Sends a request with exactly these header lines and reads the whole answer.
+priv fn send(port: u16, request_line: str, headers: str, body: str) -> Page needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let text = exchange(port, "$request_line HTTP/1.1\r\n${headers}Connection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let end = text.find("\r\n\r\n") catch { _ => fail std.Malformed { at: 0 } }
+    let status: str = text[9..12].clone()
+    let head: str = text[..end + 2].clone()
+    let content: str = text[end + 4..].clone()
+    Page { status, head, body: content }
+}
+
+priv fn host(port: u16) -> str { "Host: 127.0.0.1:$port\r\n" }
+
+priv fn get(port: u16, path: str, extra: str) -> Page needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    send(port, "GET $path", "${host(port)}$extra", "")?
+}
+
+/// The token header, read from the served script as the browser gets it.
+priv fn token_header(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed, NotFound } {
+    let script = get(port, "/proxy.js", "")?.body
+    let marker = "\"X-Proxy-Token\": \""
+    let from = script.find(marker)? + marker.len()
+    "X-Proxy-Token: ${script[from..from + 64]}\r\n"
+}
+
+priv fn check_endpoints(proxy: Proxy)
+    needs { std.sys.Net, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let port = port_of(proxy)?
+    assert proxy.url() == "http://127.0.0.1:$port"
+    let page = get(port, "/", "")?
+    assert page.status == "200" && page.body == PAGE
+    assert page.head.contains("Content-Type: text/html\r\n") && page.head.contains("X-Content-Type-Options: nosniff\r\n")
+
+    let script = get(port, "/proxy.js?v=1", "Sec-Fetch-Site: same-origin\r\nOrigin: http://127.0.0.1:$port\r\n")?
+    assert script.status == "200" && !script.body.contains("__NIP07_PROXY_TOKEN__")
+    assert script.head.contains("Content-Type: application/javascript\r\n")
+    assert script.head.contains("Cross-Origin-Resource-Policy: same-origin\r\n")
+
+    // Untrusted requests.
+    assert send(port, "GET /", "Host: localhost:$port\r\n", "")?.status == "403"
+    assert send(port, "GET /", "Host: evil.example\r\n", "")?.status == "403"
+    assert get(port, "/proxy.js", "Sec-Fetch-Site: cross-site\r\n")?.status == "403"
+    assert get(port, "/proxy.js", "Sec-Fetch-Site: same-site\r\n")?.status == "403"
+    assert get(port, "/", "Origin: http://evil.example\r\n")?.status == "403"
+    assert get(port, "/", "Origin: null\r\nSec-Fetch-Site: none\r\n")?.status == "200"
+    assert get(port, "/nothing", "Sec-Fetch-Site: cross-site\r\n")?.body == "Forbidden"
+
+    assert get(port, "/nothing", "")?.status == "404"
+    assert send(port, "HEAD /", host(port), "")?.status == "404"
+    assert send(port, "POST /api/pending", host(port), "")?.status == "404"
+
+    // Tokens.
+    let token = token_header(port)?
+    let wrong = "X-Proxy-Token: ${"0".repeat(64)}\r\n"
+    assert get(port, "/api/pending", "")?.status == "403"
+    assert get(port, "/api/pending", wrong)?.status == "403"
+    assert get(port, "/api/pending", "X-Proxy-Token: abc\r\n")?.status == "403"
+    assert send(port, "POST /api/response", "${host(port)}$wrong", "{}")?.status == "403"
+    assert !proxy.is_connected()
+
+    let pending = get(port, "/api/pending", token)?
+    assert pending.status == "200" && pending.body == r#"{"requests":[]}"#
+    assert pending.head.contains("Content-Type: application/json\r\n")
+    assert proxy.is_connected()
+
+    let answered = send(port, "POST /api/response", "${host(port)}$token", r#"{"id":"99","result":1}"#)?
+    assert answered.status == "200" && answered.body == "OK"
+    assert send(port, "POST /api/response", "${host(port)}$token", "nonsense")?.body == "Invalid JSON"
+}
+
+/// Sends a head announcing a 64 MiB body, none of the body, and returns the status line.
+priv fn refused_head(port: u16, request_line: str, headers: str) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let text = exchange(port, "$request_line HTTP/1.1\r\n${headers}Content-Length: 67108864\r\n\r\n")?
+    let end = text.find("\r\n") catch { _ => fail std.Malformed { at: 0 } }
+    text[..end].clone()
+}
+
+priv fn check_refusals(proxy: Proxy)
+    needs { std.sys.Net, std.sys.Clock, std.test.Asserts }
+    fails { std.sys.IoError, std.Malformed, std.Overflow, NotFound } {
+    let port = port_of(proxy)?
+    let token = token_header(port)?
+    let forbidden = "HTTP/1.1 403 Forbidden"
+    assert refused_head(port, "POST /api/response", host(port))? == forbidden
+    assert refused_head(port, "POST /api/response", "${host(port)}${token}Origin: http://evil.example\r\n")? == forbidden
+    assert refused_head(port, "POST /api/response", "Host: evil.example\r\n$token")? == forbidden
+    // No other route takes a body, with or without the token.
+    for line in ["POST /", "POST /api/pending", "GET /api/pending", "PUT /api/response"] {
+        assert refused_head(port, line, "${host(port)}$token")?.starts_with("HTTP/1.1 413 ")
+    }
+    assert !proxy.is_connected()
+}
+
+@tag("live")
+test "the server checks host, origin and token, and refuses a large body on its head" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        run(address: std.sys.SocketAddr.localhost(0)) { proxy => check_refusals(proxy)? }?
+        run(address: std.sys.SocketAddr.localhost(0)) { proxy => check_endpoints(proxy)? }?
+    }
+}
+
+/// Plays one poll of the page over HTTP, answering what it finds with the user's public key.
+priv fn play_page(port: u16, user: nostr.PublicKey)
+    needs { std.sys.Net, std.tasks.Tasks }
+    fails { std.sys.IoError, std.Malformed, std.json.Bad, NotFound, std.tasks.Cancelled } {
+    let token = token_header(port)?
+    let requests: Vec<Incoming> = []
+    let polls: u64 = 0
+    while requests.is_empty() {
+        assert polls < 5000
+        polls += 1
+        requests = read_pending(get(port, "/api/pending", token)?.body)?
+        std.tasks.sleep(std.time.millis(1))?
+    }
+    let body = "{\"id\":\"${requests[0].id}\",\"result\":\"$user\"}"
+    assert send(port, "POST /api/response", "${host(port)}$token", body)?.status == "200"
+}
+
+@tag("live")
+test "a request reaches the page and its answer the program" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let user = author()?
+        run(address: std.sys.SocketAddr.localhost(0), page: .Some("<p>mine</p>")) { proxy =>
+            let port = port_of(proxy)?
+            assert get(port, "/", "")?.body == "<p>mine</p>"
+            provide { Signer(proxy) } {
+                scope {
+                    let asking = fork { try nostr.Signer.public_key() }
+                    let played: Option<()> = try play_page(port, user)
+                    assert played.is_some()
+                    assert asking.join_ok() is .Ok(key) && key == user
+                }
+            }
+        }?
+    }
+}
+
+@tag("live")
+test "an address in use cannot be served, and leaving run frees it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let port = run(address: std.sys.SocketAddr.localhost(0)) { proxy =>
+            let port = port_of(proxy)?
+            let second: Result<(), Error> = try run(address: std.sys.SocketAddr.localhost(port)) { _ => () }
+            assert second is .Err(e) && e is .Listen { .. }
+            port
+        }?
+        run(address: std.sys.SocketAddr.localhost(port)) { _ => assert get(port, "/", "")?.status == "200" }?
+    }
+}

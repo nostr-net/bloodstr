@@ -1,0 +1,199 @@
+/// The virtual network the tests run on, the echo server, and servers that speak raw bytes.
+namespace wsocket;
+
+/// The network, clock, randomness, DNS and roots of one test, without a socket of the host.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.NetEnv,
+    std.sim.SimRandom,
+    std.sys.Dns.Memory,
+    std.sys.TlsRoots.Empty,
+}
+
+/// A limit no test is meant to reach.
+priv fn soon() -> Option<std.time.Duration> { .Some(std.time.seconds(20)) }
+
+priv fn url_of(scheme: str, port: u16) -> str {
+    "$scheme://127.0.0.1:$port/"
+}
+
+priv fn parsed(url: str) -> std.url.Url {
+    match try std.url.parse(url) {
+        .Ok(u) => u,
+        .Err(_) => parsed("ws://invalid.test/"),
+    }
+}
+
+priv fn dial(url: str, config: Config) -> Result<Conn, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    try connect(parsed(url), config)
+}
+
+/// Why dialing failed; a connection that was made is dropped.
+priv fn refusal(url: str, config: Config) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    match move dial(url, config) {
+        .Ok(c) => {
+            c.abort()
+            .None
+        }
+        .Err(e) => .Some(e),
+    }
+}
+
+/// What the next receive answers, for comparisons.
+priv fn read_one(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move try c.recv(soon()) {
+        .Ok(message) => describe(message),
+        .Err(e) => "error: $e",
+    }
+}
+
+priv fn describe(m: Message) -> str {
+    match m {
+        .Text(t) => "text $t",
+        .Binary(b) => "binary ${b.len()}",
+        .Ping(p) => "ping ${p.len()}",
+        .Pong(p) => "pong ${p.len()}",
+        .Close(.Some(f)) => "close ${f.code} ${f.reason}",
+        .Close(.None) => "close",
+    }
+}
+
+priv fn send_one(mut c: Conn, message: Message) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    (try { c.send(message, soon())? }) is .Ok
+}
+
+/// Echoes data messages until the connection ends and answers how it ended.
+priv fn echo_until_end(mut c: Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        match move try c.recv(soon()) {
+            .Ok(message) => match message {
+                .Text(_) | .Binary(_) => if !send_one(mut c, message) { return "send failed" },
+                .Ping(_) | .Pong(_) | .Close(_) => (),
+            },
+            .Err(e) => return "$e",
+        }
+    }
+}
+
+/// A listener on a free port, which is sent to `ports`.
+priv fn announce(ports: std.sync.Channel<u16>) -> Listener needs { std.sys.Net, std.test.Asserts } fails { Error } {
+    let l = listen(std.sys.SocketAddr.localhost(0))?
+    assert ports.try_send(l.local_addr().port()) is .Ok
+    l
+}
+
+priv fn port_from(ports: std.sync.Channel<u16>) -> u16 {
+    ports.recv() ?? 0
+}
+
+/// Echoes one connection and answers how it ended.
+priv fn serve_echo(ports: std.sync.Channel<u16>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    match move try announce(ports) {
+        .Ok(l) => echo_one(move l),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn echo_one(move l: Listener) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let out = match move try l.accept(soon()) {
+        .Ok(socket) => match move try accept(move socket) {
+            .Ok(c) => {
+                let ended = echo_until_end(mut c)
+                c.abort()
+                ended
+            }
+            .Err(e) => "$e",
+        },
+        .Err(e) => "$e",
+    }
+    l.close()
+    out
+}
+
+/// Blocks until `fd` has something to read or a connection to accept.
+priv fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    match try await_fd(mut slot, fd, std.sys.Interest.of(.Readable), .None) {
+        .Ok(_) | .Err(_) => (),
+    }
+    close_slot(move slot)
+}
+
+/// Lets the other tasks run for `ms` milliseconds.
+priv fn pause(ms: u64) needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    let timer = slot.timer(std.sync.wait_clock_ns() + ms * 1_000_000)
+    match try wait_sources(mut slot, [timer], .None) {
+        .Ok(_) | .Err(_) => (),
+    }
+    close_slot(move slot)
+}
+
+priv fn raw_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    match try { std.sys.Net.set_nonblocking(l, true)?; std.sys.Net.local_port(l)? } {
+        .Ok(port) => (l, port),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move l)
+            fail e
+        }
+    }
+}
+
+priv fn raw_accept(l: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let fd = loop {
+        wait_readable(l.borrow())
+        match move try std.sys.Net.accept(l) {
+            .Ok(fd) => break fd,
+            // A simulated fault.
+            .Err(e) => if !(e.kind is .WouldBlock) { fail e },
+        }
+    }
+    match try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+/// Appends what arrives next, waiting for it; `0` at the end of the stream.
+priv fn raw_recv(fd: std.os.Fd, mut into: std.bytes.Bytes, max: u64) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut into, max) {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return 0 }
+                wait_readable(fd.borrow())
+            }
+        }
+    }
+}
+
+/// Reads an HTTP head.
+priv fn raw_head(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    while head_end(input.view_of(), 0) is .None {
+        if raw_recv(fd, mut input, 65_536) == 0 { break }
+    }
+    input
+}
+
+priv fn raw_read(fd: std.os.Fd, n: u64) -> Vec<u8> needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    while input.len() < n {
+        if raw_recv(fd, mut input, n - input.len()) == 0 { break }
+    }
+    input.into_vec()
+}
+
+/// The `101` answer to the request read from `fd`.
+priv fn raw_upgrade(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    let request = raw_head(fd)
+    try { server_response(request.view_of())? } catch { e => "$e" }
+}

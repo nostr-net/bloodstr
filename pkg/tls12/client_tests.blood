@@ -1,0 +1,419 @@
+namespace tls12
+
+priv fn roots_of(der_hex: str) -> tls.TrustStore fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    let der = unhex(der_hex)
+    roots.insert_der(der.view_of())?
+    roots
+}
+
+/// `seconds` after the epoch, clamped to what a nanosecond clock can say.
+priv fn at(seconds: u64) -> std.time.Timestamp {
+    std.time.Timestamp { ns: std.num.min(seconds, 9_000_000_000).to_i64() * 1_000_000_000 }
+}
+
+/// A client with the seed of the recordings, asking for `name` at `now` seconds after the epoch.
+priv fn client_for(name: str, now: u64, mut tx: std.bytes.Bytes) -> Client fails { Error, tls.BadServerName } {
+    Client.new(tls.ServerName.parse(name)?, ["http/1.1"], at(now), [7; 32], mut tx)?
+}
+
+priv fn recorded_client(mut tx: std.bytes.Bytes) -> Client fails { Error, tls.BadServerName } {
+    client_for("relay.test", RECORDED_AT, mut tx)?
+}
+
+priv fn recorded_roots() -> tls.TrustStore fails { tls.CertRejected } { roots_of(CA_HEX)? }
+
+/// What a replay of a server's handshake bytes came to.
+@derive(Eq, Show)
+priv enum Outcome {
+    Established
+    Incomplete
+    Failed { error: Error }
+}
+
+/// Feeds `server` to `c`, `step` bytes at a time, and wipes it.
+priv fn replay(move c: Client, roots: tls.TrustStore, server: [u8], step: u64) -> Outcome {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let outcome: Outcome = .Incomplete
+    try {
+        loop (at: u64 = 0) {
+            if at >= server.len { break }
+            let n: u64 = if server.len - at < step { server.len - at } else { step }
+            rx.push_bytes(server[at..at + n])
+            if c.handshake(roots, mut rx, mut tx)? {
+                outcome = .Established
+                break
+            }
+            continue(at + n)
+        }
+    } catch {
+        e => { outcome = .Failed(e) }
+    }
+    c.wipe()
+    outcome
+}
+
+priv fn replay_recorded(server: [u8]) -> Outcome fails { Error, tls.CertRejected, tls.BadServerName } {
+    let tx = std.bytes.Bytes.new()
+    replay(recorded_client(mut tx)?, recorded_roots()?, server, server.len + 1)
+}
+
+/// Completes a recorded handshake, then sends "hello\n" and reads the recorded answer.
+priv fn check_session(handshake: str, data: str, suite: Suite, group: tls.Group, alpn: Option<str>) fails { Error, tls.CertRejected, tls.BadServerName } {
+    let tx = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let c = recorded_client(mut tx)?
+    defer c.wipe()
+    let server = unhex(handshake)
+    rx.push_bytes(server.view_of())
+    assert c.handshake(recorded_roots()?, mut rx, mut tx)?
+    assert c.is_established() && rx.is_empty()
+    assert c.suite() == suite
+    assert c.group() == group
+    assert c.alpn() == alpn
+    tx.clear()
+    c.seal("hello\n", mut tx)?
+    assert tx.len() > 5 && tx.view_of()[0] == KIND_APPDATA
+    let answer = unhex(data)
+    rx.push_bytes(answer.view_of())
+    let plain = std.bytes.Bytes.new()
+    c.receive(mut rx, mut tx, mut plain)?
+    assert std.slice.eq(plain.view_of(), "olleh\n")
+    assert c.is_peer_closed()
+    tx.clear()
+    c.close_notify(mut tx)
+    assert tx.len() > 0 && tx.view_of()[0] == KIND_ALERT
+    let refused: bool = try {
+        c.seal("late", mut tx)?
+        false
+    } catch { e => e == Error.Closed }
+    assert refused
+}
+
+test "recorded ECDSA AES-128-GCM X25519 session replays" {
+    check_session(ECDSA_HANDSHAKE, ECDSA_DATA, Suite.EcdsaAes128GcmSha256, tls.Group.X25519, .Some("http/1.1"))?
+}
+
+test "recorded RSA AES-256-GCM P-256 session with a CertificateRequest replays" {
+    check_session(RSA_HANDSHAKE, RSA_DATA, Suite.RsaAes256GcmSha384, tls.Group.Secp256r1, .None)?
+}
+
+test "recorded ChaCha20 P-384 session without extended master secret replays" {
+    check_session(CHACHA_HANDSHAKE, CHACHA_DATA, Suite.EcdsaChaCha20Poly1305Sha256, tls.Group.Secp384r1, .None)?
+}
+
+test "the server's flight may arrive a byte at a time" {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let tx = std.bytes.Bytes.new()
+    assert replay(recorded_client(mut tx)?, recorded_roots()?, server.view_of(), 1) == Outcome.Established
+}
+
+/// A server flight taken apart: the handshake messages sent in the clear, and what follows them.
+priv struct Flight {
+    priv messages: Vec<u8>
+    priv rest: Vec<u8>
+}
+
+priv fn take_apart(server: [u8]) -> Flight fails { Error } {
+    let messages: Vec<u8> = []
+    loop (at: u64 = 0) {
+        if server[at] != KIND_HANDSHAKE {
+            break Flight { messages, rest: std.slice.to_vec(server[at..server.len]) }
+        }
+        let n: u64 = record_len(server[at..server.len], false)?
+        for b in server[at + 5..at + n] { messages.push(b) }
+        continue(at + n)
+    }
+}
+
+/// Puts a flight back together with at most `size` message bytes per record.
+priv fn reassemble(f: Flight, size: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    loop (at: u64 = 0) {
+        if at >= f.messages.len() { break }
+        let n: u64 = if f.messages.len() - at < size { f.messages.len() - at } else { size }
+        tls.push_plain_record(tls.RecordKind.Handshake, 0x0303, f.messages.view_of()[at..at + n], mut out)
+        continue(at + n)
+    }
+    out.push_bytes(f.rest.view_of())
+    std.slice.to_vec(out.view_of())
+}
+
+/// Where the first message of `kind` starts in `messages`, header included.
+priv fn message_at(messages: [u8], kind: u8) -> u64 {
+    loop (at: u64 = 0) {
+        if messages[at] == kind { break at }
+        continue(at + 4 + std.bytes.load_u24_be(messages, at + 1).to_u64())
+    }
+}
+
+test "handshake messages may be split across any number of records" {
+    let server = unhex(RSA_HANDSHAKE)
+    let flight = take_apart(server.view_of())?
+    for size in [1u64, 3, 7, 100, 16384] {
+        let again = reassemble(flight, size)
+        assert replay_recorded(again.view_of())? == Outcome.Established
+    }
+}
+
+test "every truncation of the server flight stays unestablished without an error" {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let tx = std.bytes.Bytes.new()
+    for n in 0..server.len() {
+        if n % 41 != 0 && n + 8 < server.len() { continue }
+        assert replay(recorded_client(mut tx)?, recorded_roots()?, server.view_of()[0..n], 4096) == Outcome.Incomplete
+    }
+}
+
+/// Where the version bytes of the records sent in the clear are. Nothing authenticates them.
+priv fn clear_versions(server: [u8]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    loop (at: u64 = 0) {
+        if at >= server.len { break found }
+        let protected: bool = found.len() > 0 && server[at] == KIND_HANDSHAKE && server[at - 6] == KIND_CCS
+        if !protected {
+            found.push(at + 1)
+            found.push(at + 2)
+        }
+        continue(at + 5 + std.bytes.load_u16_be(server, at + 3).to_u64())
+    }
+}
+
+test "no single flipped byte of the server flight establishes a session" {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let unauthenticated = clear_versions(server.view_of())
+    let tx = std.bytes.Bytes.new()
+    for i in 0..server.len() {
+        if i % 13 != 0 || unauthenticated.contains(i) { continue }
+        let bad = server.clone()
+        bad[i] ^= 0x40
+        assert !(replay(recorded_client(mut tx)?, recorded_roots()?, bad.view_of(), 4096) == Outcome.Established)
+    }
+}
+
+test "a tampered ServerKeyExchange signature is refused with decrypt_error" {
+    for recorded in [ECDSA_HANDSHAKE, RSA_HANDSHAKE, CHACHA_HANDSHAKE] {
+        let server = unhex(recorded)
+        let flight = take_apart(server.view_of())?
+        let at = message_at(flight.messages.view_of(), HS_SERVER_KEY_EXCHANGE)
+        let end = at + 4 + std.bytes.load_u24_be(flight.messages.view_of(), at + 1).to_u64()
+        flight.messages[end - 1] ^= 1
+        let bad = reassemble(flight, 16384)
+        let tx = std.bytes.Bytes.new()
+        let rx = std.bytes.Bytes.new()
+        let c = recorded_client(mut tx)?
+        defer c.wipe()
+        tx.clear()
+        rx.push_bytes(bad.view_of())
+        let roots = recorded_roots()?
+        let refused: bool = try {
+            let _ = c.handshake(roots, mut rx, mut tx)?
+            false
+        } catch { e => e == Error.Protocol(.BadSignature) }
+        assert refused
+        let alert: [u8; 7] = [21, 3, 3, 0, 2, 2, 51]
+        assert std.slice.eq(tx.view_of(), alert)
+    }
+}
+
+test "a tampered ServerKeyExchange point is refused" {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let flight = take_apart(server.view_of())?
+    let at = message_at(flight.messages.view_of(), HS_SERVER_KEY_EXCHANGE)
+    flight.messages[at + 10] ^= 1
+    let bad = reassemble(flight, 16384)
+    assert replay_recorded(bad.view_of())? == Outcome.Failed(Error.Protocol(Rule.BadSignature))
+}
+
+test "a tampered server Finished fails the record MAC" {
+    let server = unhex(ECDSA_HANDSHAKE)
+    server[server.len() - 1] ^= 1
+    assert replay_recorded(server.view_of())? == Outcome.Failed(Error.Protocol(Rule.BadRecordMac))
+}
+
+priv fn outcome_with(name: str, now: u64, ca: str) -> Outcome fails { Error, tls.CertRejected, tls.BadServerName } {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let tx = std.bytes.Bytes.new()
+    replay(client_for(name, now, mut tx)?, roots_of(ca)?, server.view_of(), 4096)
+}
+
+priv fn cert_refused(fault: tls.CertError) -> Outcome { .Failed(Error.Cert { fault, depth: 0 }) }
+
+test "certificate checks fail closed" {
+    assert outcome_with("other.test", RECORDED_AT, CA_HEX)? == cert_refused(.NameMismatch)
+    assert outcome_with("10.0.0.1", RECORDED_AT, CA_HEX)? == cert_refused(.NameMismatch)
+    assert outcome_with("relay.test", RECORDED_AT + 4000 * 86400, CA_HEX)? == cert_refused(.Expired)
+    assert outcome_with("relay.test", std.u64.MAX, CA_HEX)? == cert_refused(.Expired)
+    assert outcome_with("relay.test", 0, CA_HEX)? == cert_refused(.NotYetValid)
+    assert outcome_with("relay.test", RECORDED_AT, OTHER_CA_HEX)? == cert_refused(.UnknownIssuer)
+    let server = unhex(ECDSA_HANDSHAKE)
+    let tx = std.bytes.Bytes.new()
+    assert replay(recorded_client(mut tx)?, tls.TrustStore.new(), server.view_of(), 4096) == cert_refused(.UnknownIssuer)
+}
+
+/// The ECDSA flight with `patch` applied to the ServerHello body.
+priv fn patched_hello(at: u64, bytes: [u8]) -> Outcome fails { Error, tls.CertRejected, tls.BadServerName } {
+    let server = unhex(ECDSA_HANDSHAKE)
+    let flight = take_apart(server.view_of())?
+    for i in 0..bytes.len { flight.messages[4 + at + i] = bytes[i] }
+    let bad = reassemble(flight, 16384)
+    replay_recorded(bad.view_of())?
+}
+
+test "a downgrade sentinel in the server random is refused" {
+    for last in [0u8, 1] {
+        let sentinel: [u8; 8] = ['D', 'O', 'W', 'N', 'G', 'R', 'D', last]
+        assert patched_hello(2 + 24, sentinel)? == Outcome.Failed(Error.Protocol(Rule.Downgrade))
+    }
+}
+
+test "a ServerHello choosing what was not offered is refused" {
+    let version: [u8; 2] = [3, 2]
+    assert patched_hello(0, version)? == Outcome.Failed(Error.Protocol(Rule.ProtocolVersion))
+    let server = unhex(ECDSA_HANDSHAKE)
+    let flight = take_apart(server.view_of())?
+    let session_id: u64 = flight.messages[4 + 34].to_u64()
+    let cbc: [u8; 2] = [0xc0, 0x23]
+    assert patched_hello(35 + session_id, cbc)? == Outcome.Failed(Error.Protocol(Rule.UnsupportedSuite))
+    let compression: [u8; 1] = [1]
+    assert patched_hello(37 + session_id, compression)? == Outcome.Failed(Error.Protocol(Rule.IllegalParameter))
+}
+
+test "an extension that was not offered is refused" {
+    let hello = std.bytes.Bytes.new()
+    hello.push_u16_be(0x0303)
+    for _ in 0..32 { hello.push_byte(1) }
+    hello.push_byte(0)
+    hello.push_u16_be(0xc02b)
+    hello.push_byte(0)
+    hello.push_u16_be(4)
+    hello.push_u16_be(35)
+    hello.push_u16_be(0)
+    let refused: bool = try {
+        let _ = parse_server_hello(hello.view_of(), true, [])?
+        false
+    } catch { e => e == Error.Protocol(.UnsupportedExtension) }
+    assert refused
+}
+
+priv fn replay_record(kind: u8, content: [u8]) -> Outcome fails { Error, tls.CertRejected, tls.BadServerName } {
+    let record = std.bytes.Bytes.new()
+    record.push_byte(kind)
+    record.push_u16_be(0x0303)
+    record.push_u16_be((content.len & 0xffff).to_u16())
+    record.push_bytes(content)
+    replay_recorded(record.view_of())?
+}
+
+test "alerts and stray records end a handshake with the right error" {
+    let fatal: [u8; 2] = [2, 40]
+    assert replay_record(KIND_ALERT, fatal)? == Outcome.Failed(Error.Alert(40))
+    let close: [u8; 2] = [1, 0]
+    assert replay_record(KIND_ALERT, close)? == Outcome.Failed(Error.Alert(0))
+    let warning: [u8; 2] = [1, 112]
+    assert replay_record(KIND_ALERT, warning)? == Outcome.Incomplete
+    let ccs: [u8; 1] = [1]
+    assert replay_record(KIND_CCS, ccs)? == Outcome.Failed(Error.Protocol(Rule.UnexpectedMessage))
+    assert replay_record(KIND_APPDATA, "data")? == Outcome.Failed(Error.Protocol(Rule.UnexpectedMessage))
+    assert replay_record(KIND_HANDSHAKE, "")? == Outcome.Failed(Error.Protocol(Rule.UnexpectedMessage))
+    let huge: [u8; 4] = [2, 0xff, 0xff, 0xff]
+    assert replay_record(KIND_HANDSHAKE, huge)? == Outcome.Failed(Error.Protocol(Rule.HandshakeTooLarge))
+    let http = "HTTP/1.1 400 Bad Request\r\n"
+    assert replay_recorded(std.bytes.of_str(http).view_of())? == Outcome.Failed(Error.Protocol(Rule.BadRecord))
+    let long: [u8; 5] = [22, 3, 3, 0x40, 0x01]
+    assert replay_recorded(long)? == Outcome.Failed(Error.Protocol(Rule.RecordOverflow))
+}
+
+test "too many warning alerts are refused" {
+    let warnings = std.bytes.Bytes.new()
+    let one: [u8; 7] = [21, 3, 3, 0, 2, 1, 112]
+    for _ in 0..5 { warnings.push_bytes(one) }
+    assert replay_recorded(warnings.view_of())? == Outcome.Failed(Error.Protocol(Rule.TooManyWarnings))
+}
+
+/// Seals a record as the server of an established `c` would and delivers it.
+priv fn deliver(mut c: Client, kind: u8, content: [u8], mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Error, Spent } {
+    let rx = std.bytes.Bytes.new()
+    let seq: u64 = c.read_seq
+    if c.reading is .Some(half) { half_seal(half, mut seq, kind, content, mut rx)? }
+    c.receive(mut rx, mut tx, mut plain)?
+}
+
+priv fn established(mut tx: std.bytes.Bytes) -> Client fails { Error, tls.CertRejected, tls.BadServerName } {
+    let rx = std.bytes.Bytes.new()
+    let c = recorded_client(mut tx)?
+    errdefer c.wipe()
+    let server = unhex(ECDSA_HANDSHAKE)
+    rx.push_bytes(server.view_of())
+    assert c.handshake(recorded_roots()?, mut rx, mut tx)?
+    tx.clear()
+    c
+}
+
+test "a HelloRequest is declined with no_renegotiation and data continues" {
+    let tx = std.bytes.Bytes.new()
+    let c = established(mut tx)?
+    defer c.wipe()
+    let plain = std.bytes.Bytes.new()
+    let hello_request: [u8; 4] = [0, 0, 0, 0]
+    deliver(mut c, KIND_HANDSHAKE, hello_request[0..2], mut tx, mut plain)?
+    assert tx.is_empty()
+    deliver(mut c, KIND_HANDSHAKE, hello_request[2..4], mut tx, mut plain)?
+    assert !tx.is_empty() && tx.view_of()[0] == KIND_ALERT
+    deliver(mut c, KIND_APPDATA, "more", mut tx, mut plain)?
+    assert std.slice.eq(plain.view_of(), "more")
+}
+
+test "a failure after the handshake ends the connection" {
+    let tx = std.bytes.Bytes.new()
+    let c = established(mut tx)?
+    defer c.wipe()
+    let plain = std.bytes.Bytes.new()
+    let finished: [u8; 4] = [20, 0, 0, 0]
+    let first: bool = try {
+        deliver(mut c, KIND_HANDSHAKE, finished, mut tx, mut plain)?
+        false
+    } catch {
+        Spent { .. } => false
+        e => e == Error.Protocol(.UnexpectedMessage)
+    }
+    assert first && !tx.is_empty()
+    let after: bool = try {
+        c.seal("x", mut tx)?
+        false
+    } catch { e => e == Error.Closed }
+    assert after
+}
+
+priv fn refused_alpn(alpn: str) -> bool fails { Error, tls.BadServerName } {
+    let tx = std.bytes.Bytes.new()
+    try {
+        let c = Client.new(tls.ServerName.parse("relay.test")?, [alpn.clone()], at(0), [7; 32], mut tx)?
+        c.wipe()
+        false
+    } catch {
+        Error.InvalidAlpn { .. } => tx.is_empty(),
+        e => fail e,
+    }
+}
+
+test "an unusable protocol list is refused before a byte is written" {
+    assert refused_alpn("")?
+    let long = std.bytes.Bytes.new()
+    for _ in 0..256 { long.push_byte('a') }
+    let protocol = long.to_str()?
+    assert refused_alpn(protocol)?
+}
+
+test "an IP address is not sent as SNI" {
+    let tx = std.bytes.Bytes.new()
+    let a = Client.new(tls.ServerName.parse("relay.test")?, [], at(0), [7; 32], mut tx)?
+    a.wipe()
+    let with_name: u64 = tx.len()
+    tx.clear()
+    let b = Client.new(tls.ServerName.parse("127.0.0.1")?, [], at(0), [7; 32], mut tx)?
+    // server_name: type, length, list length, name type, name length, name.
+    b.wipe()
+    assert with_name == tx.len() + 9 + 10
+}

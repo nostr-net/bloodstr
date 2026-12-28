@@ -1,0 +1,72 @@
+namespace nostr.nip39
+
+priv fn row(fields: [view str]) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    tags.push_row(fields)
+    tags
+}
+
+priv fn claim(platform: Platform, name: str, proof: str) -> Identity {
+    Identity { platform: platform.clone(), name: name.clone(), proof: proof.clone() }
+}
+
+test "an identity tag reads and writes back" {
+    let tags = row(["i", "github:semisol", "9721ce4ee4fceb91c9711ca2a6c9a5ab"])
+    let identity = Identity.parse(tags.at(0))?
+    assert identity == claim(.GitHub, "semisol", "9721ce4ee4fceb91c9711ca2a6c9a5ab")
+    let written = nostr.Tags.new()
+    written.push(identity.clone())
+    assert written == tags
+}
+
+test "values after the proof are ignored" {
+    let tags = row(["i", "twitter:semisol_public", "1619358434134196225", "extra"])
+    assert Identity.parse(tags.at(0))? == claim(.Twitter, "semisol_public", "1619358434134196225")
+}
+
+test "only the first colon ends the platform name" {
+    let tags = row(["i", "mastodon:example.com:8443/@semisol", "109775066355589974"])
+    let identity = Identity.parse(tags.at(0))?
+    assert identity == claim(.Mastodon, "example.com:8443/@semisol", "109775066355589974")
+    let written = nostr.Tags.new()
+    written.push(identity.clone())
+    assert written == tags
+}
+
+test "a claim needs a proof and a platform" {
+    let short = row(["i", "github:semisol"])
+    assert (try Identity.parse(short.at(0))) is .Err(.MissingField { .. })
+    let bare = row(["i", "semisol", "proof"])
+    assert (try Identity.parse(bare.at(0))) is .Err(.InvalidTag { .. })
+    for empty in [":semisol", "github:", ":"] {
+        let tags = row(["i", empty.clone(), "proof"])
+        assert (try Identity.parse(tags.at(0))) is .Err(.InvalidTag { .. })
+    }
+    let other = row(["p", "a:b", "c"])
+    assert (try Identity.parse(other.at(0))) is .Err(.UnknownTag { .. })
+}
+
+test "any identity list survives the round trip" {
+    let platforms: [Platform; 4] = [.GitHub, .Telegram, .Bluesky, .Custom("matrix.org")]
+    let words = ["", "a", "a:b", "example.com/@x"]
+    verify.property(name: "nip39_round_trip", trials: 100) { mut t =>
+        let identities: Vec<Identity> = []
+        for _ in 0..t.uint_span(0, 4) {
+            identities.push(Identity { platform: platforms[t.pick(4)].clone(), name: words[1 + t.pick(3)].clone(), proof: words[t.pick(4)].clone() })
+        }
+        let draft = identity_list(identities)
+        let event = nostr.Event {
+            id: nostr.EventId { bytes: [0; 32] },
+            pubkey: nostr.PublicKey { bytes: [1; 32] },
+            created_at: nostr.Timestamp.from_secs(1),
+            kind: draft.kind,
+            tags: draft.tags.clone(),
+            content: draft.content.clone(),
+            sig: nostr.Signature { bytes: [0; 64] },
+        }
+        match try nostr.nip39.identities(event) {
+            .Ok(back) => back == identities && event.kind.to_u16() == 10011
+            .Err(_) => false
+        }
+    }
+}

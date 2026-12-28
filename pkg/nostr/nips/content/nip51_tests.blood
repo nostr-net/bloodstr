@@ -1,0 +1,113 @@
+namespace nostr.nip51
+
+priv const PUBKEY: str = "04c915daefee38317fa734444acee390a8269fe5810b2241e5e6dd343dfbecc9"
+priv const EVENT: str = "9ae37aa68f48645127299e9453eb5d908a0cbb6058ff340d528ed4d37c8994fb"
+
+/// The draft as the event `author` published.
+priv fn event_of(draft: nostr.Draft, author: nostr.PublicKey) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: author,
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "typed entries read and write their tags" {
+    let tags = nostr.Tags.from_rows([["t", "nostr"], ["relay", "wss://relay.damus.io"], ["word", "spam"]])?
+    assert Tag.parse(tags.at(0))? == .Hashtag("nostr")
+    assert Tag.parse(tags.at(1))? == .Relay(nostr.RelayUrl.parse("wss://relay.damus.io")?)
+    assert Tag.parse(tags.at(2))? == .Word("spam")
+    let written = nostr.Tags.new()
+    written.push(Tag.Hashtag("Nostr"))
+    written.push(Tag.Relay(nostr.RelayUrl.parse("wss://relay.damus.io")?))
+    written.push(Tag.Word("spam"))
+    assert written == tags
+}
+
+test "a mute list keeps the order its entries were added in" {
+    let entries = nostr.Tags.new()
+    entries.push(nostr.PublicKey.from_hex(PUBKEY)?)
+    entries.push(Tag.Hashtag("Nostr"))
+    entries.push(nostr.EventId.from_hex(EVENT)?)
+    entries.push(Tag.Word("spam"))
+    assert entries == nostr.Tags.from_rows([["p", PUBKEY], ["t", "nostr"], ["e", EVENT], ["word", "spam"]])?
+}
+
+test "private entries are encrypted to the author and read back" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        let author = keys.public_key()
+        provide { nostr.Signer.Local(move keys) } {
+            let public = nostr.Tags.new()
+            public.push(nostr.nip01.Tag.Identifier("friends"))
+            public.push(nostr.PublicKey.from_hex(PUBKEY)?)
+            let private = nostr.Tags.from_rows([["word", "spam"], ["e", EVENT]])?
+            let list = List { kind: .FollowSet, public, private }
+            let draft = list.to_draft()?
+            assert draft.kind == .FollowSet
+            assert draft.tags == nostr.Tags.from_rows([["d", "friends"], ["p", PUBKEY]])?
+            assert !draft.content.is_empty() && !draft.content.contains("spam")
+            assert List.parse(event_of(draft, author))? == list
+        }
+    }
+}
+
+test "a list without private entries has no content" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        let author = keys.public_key()
+        provide { nostr.Signer.Local(move keys) } {
+            let list = List { kind: .PinList, public: nostr.Tags.from_rows([["e", EVENT]])? }
+            let draft = list.to_draft()?
+            assert draft.content == ""
+            assert List.parse(event_of(draft, author))? == list
+        }
+    }
+}
+
+test "private entries written with NIP-04 are still read" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        let author = keys.public_key()
+        provide { nostr.Signer.Local(move keys) } {
+            let content = nostr.Signer.encrypt(author, "[[\"word\",\"spam\"]]", .Nip04)?
+            let list = List.parse(event_of(nostr.Draft { kind: .MuteList, content }, author))?
+            assert list.private == nostr.Tags.from_rows([["word", "spam"]])?
+        }
+    }
+}
+
+test "content that is no private list fails" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        let author = keys.public_key()
+        provide { nostr.Signer.Local(move keys) } {
+            let content = nostr.Signer.encrypt(author, "{}", .Nip44)?
+            let list: Option<List> = try List.parse(event_of(nostr.Draft { kind: .MuteList, content }, author))
+            assert list is .None
+        }
+    }
+}
+
+test "any typed entry survives the round trip" {
+    let words = ["", "a", "nostr", "größe"]
+    let relay = nostr.RelayUrl.parse("wss://a.com")?
+    verify.property(name: "nip51_tag_round_trip", trials: 100) { mut t =>
+        let word = words[t.pick(4)].clone()
+        let entry: Tag = match t.pick(3) {
+            0 => .Hashtag(word)
+            1 => .Word(word)
+            _ => .Relay(relay.clone())
+        }
+        let tags = nostr.Tags.new()
+        tags.push(entry.clone())
+        match try Tag.parse(tags.at(0)) {
+            .Ok(back) => back == entry
+            .Err(_) => false
+        }
+    }
+}

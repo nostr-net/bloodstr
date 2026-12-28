@@ -1,0 +1,255 @@
+/// Being a remote signer: answering NIP-46 requests with the program's `nostr.Signer`.
+namespace nostr.client
+
+/// Decides what clients may ask of a signer served by [[serve_signer]].
+pub shareable service Approval {
+    /// Asked before each request; `false` refuses it. May wait for the user; the wait is cancelled
+    /// when the server stops.
+    fn approves(client: nostr.PublicKey, request: nostr.nip46.Request) -> bool
+}
+
+/// Approves everything. For tests and signers only trusted clients can reach.
+pub layer Approval.All: Approval {
+    fn approves(_client: nostr.PublicKey, _request: nostr.nip46.Request) -> bool { true }
+}
+
+pub struct SignerServiceConfig {
+    pub relays: Vec<nostr.RelayUrl>
+    /// A client has to send it with `connect` before anything else is answered. `.None`: whoever
+    /// knows the signer's key is heard, and [[Approval]] alone decides.
+    pub secret: Option<nostr.nip46.Secret> = .None
+}
+
+/// The connection one serving loop answers.
+priv struct SignerSession {
+    relays: Vec<nostr.RelayUrl>
+    /// Clients that have shown the secret.
+    connected: std.BTreeSet<nostr.PublicKey>
+}
+
+/// Requests are answered only if dated after the server's start: a client whose clock runs behind is
+/// ignored for that long after it.
+///
+/// Runs `body` while requests to the key `keys` are answered with the ambient `nostr.Signer`, each
+/// after [[Approval]]. `body` gets the `bunker://` URI to hand to clients; `keys` identify the
+/// signer to them and need not be the user's.
+///
+/// ```blood
+/// nostr.client.serve_signer(keys, relays: [url]) { uri =>
+///     std.sys.Stdio.write_out_bytes(uri.to_uri().expose_bytes())?
+///     wait_for_interrupt()?
+/// }?
+/// ```
+@inline
+pub fn serve_signer<R: ?Discard>(move keys: nostr.Keys, move config: SignerServiceConfig, body: nostr.nip46.BunkerUri -> R fails E) -> R
+    needs { nostr.Relays, nostr.Signer, Approval, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Signer.Error, E } {
+    let uri = bunker_uri(keys.public_key(), config)
+    defer uri.wipe()
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_client_keys(move own)
+    let secret: std.sync.Mutex<Option<nostr.nip46.Secret>> = std.sync.Mutex.new(take_secret(move config))
+    defer wipe_secret(move secret)
+    let since = nostr.Timestamp.now()
+    let filter = request_filter(uri.signer, since)
+    let requests = listen_for_signing(filter, uri.relays)?
+    defer requests.close()
+    await_later_second(since)
+    let id = requests.id()
+    let relays = uri.relays.clone()
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork {
+            let mine = own.with { k => k.duplicate() }
+            defer mine.wipe()
+            let session = SignerSession { relays: relays.clone(), connected: std.BTreeSet.new() }
+            let inbox = open_inbox(id, filter, relays, .None, since)
+            defer close_inbox(move inbox)
+            while next_request(mut inbox, stopped) is .Some(event) { answer_signing(mut session, mine, secret, stopped, event) }
+        }
+        defer stop_serving(stopped, move serving)
+        body(uri)?
+    }
+}
+
+/// Runs `body` while the client of a `nostrconnect://` URI is served: sends the `connect` response
+/// that echoes the secret of the URI, then answers like [[serve_signer]], that client only.
+@inline
+pub fn serve_invitation<R: ?Discard>(move keys: nostr.Keys, invitation: nostr.nip46.ConnectUri, body: || -> R from { body } fails E) -> R
+    needs { nostr.Relays, nostr.Signer, Approval, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Signer.Error, E } {
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_client_keys(move own)
+    let secret: std.sync.Mutex<Option<nostr.nip46.Secret>> = std.sync.Mutex.new(.None)
+    defer wipe_secret(move secret)
+    let mine = own.with { k => k.duplicate() }
+    defer mine.wipe()
+    let since = nostr.Timestamp.now()
+    let filter = request_filter(mine.public_key(), since)
+    let requests = listen_for_signing(filter, invitation.relays)?
+    defer requests.close()
+    await_later_second(since)
+    accept_invitation(mine, invitation)?
+    let id = requests.id()
+    let client = invitation.client
+    let relays = invitation.relays.clone()
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork {
+            let mine = own.with { k => k.duplicate() }
+            defer mine.wipe()
+            let session = SignerSession { relays: relays.clone(), connected: std.BTreeSet.new() }
+            let inbox = open_inbox(id, filter, relays, .Some(client), since)
+            defer close_inbox(move inbox)
+            while next_request(mut inbox, stopped) is .Some(event) {
+                answer_signing(mut session, mine, secret, stopped, event)
+            }
+        }
+        defer stop_serving(stopped, move serving)
+        body()?
+    }
+}
+
+priv fn take_secret(move config: SignerServiceConfig) -> Option<nostr.nip46.Secret> {
+    let SignerServiceConfig { relays: _, secret } = move config
+    secret
+}
+
+priv fn bunker_uri(signer: nostr.PublicKey, config: SignerServiceConfig) -> nostr.nip46.BunkerUri {
+    let secret: Option<nostr.nip46.Secret> = match config.secret { .Some(value) => .Some(value.duplicate()), .None => .None }
+    nostr.nip46.BunkerUri.new(signer, config.relays.clone(), move secret)
+}
+
+priv fn wipe_secret(move secret: std.sync.Mutex<Option<nostr.nip46.Secret>>) {
+    match move secret.into_inner() {
+        .Some(value) => value.wipe()
+        .None => {}
+    }
+}
+
+/// The requests to the signer made from `since` on.
+priv fn request_filter(signer: nostr.PublicKey, since: nostr.Timestamp) -> nostr.Filter {
+    let filter = nostr.Filter { kinds: .Some([.NostrConnect]), since: .Some(since) }
+    filter.insert_tag(nostr.TagLetter.P, signer.to_hex())
+    filter
+}
+
+priv fn listen_for_signing(filter: nostr.Filter, relays: Vec<nostr.RelayUrl>) -> nostr.Relays.Subscription
+    needs { nostr.Relays } fails { nostr.Signer.Error } {
+    nostr.Relays.subscribe([filter.clone()], .Some(relays)) catch { e => fail relay_failed(e) }
+}
+
+priv fn accept_invitation(keys: nostr.Keys, invitation: nostr.nip46.ConnectUri)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let reply = invitation.secret.echo(fresh_id()?)
+    let event = reply.to_event(keys, invitation.client) catch { e => fail nostr.Signer.Error.Unavailable { reason: "$e" } }
+    let receipt = nostr.Relays.publish(event, .Some(invitation.relays)) catch { e => fail relay_failed(e) }
+    if !may_have_arrived(receipt) { fail .Unavailable { reason: "no relay took the response" } }
+}
+
+/// Answers one event sent to the signer. What is no request for it is skipped, so that nobody can
+/// stop a signer by writing to it.
+priv fn answer_signing(
+    mut session: SignerSession,
+    keys: nostr.Keys,
+    secret: std.sync.Mutex<Option<nostr.nip46.Secret>>,
+    stopped: std.sync.Atomic<bool>,
+    event: nostr.Event,
+) needs { nostr.Relays, nostr.Signer, Approval, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let opened = try nostr.nip46.Call.from_event(event, keys)
+    let .Ok(call) = move opened else { return }
+    let me = keys.public_key()
+    let response: nostr.nip46.Response = match move try call.request() {
+        .Ok(request) => match (refusal(mut session, me, secret, stopped, event.pubkey, call, request)) {
+            .Some(why) => .Failed(why)
+            .None => perform_signing(mut session, event.pubkey, move request)
+        }
+        .Err(e) => .Failed("$e")
+    }
+    let reply = response.to_reply(call.id)
+    let sealed: Option<nostr.Event> = try reply.to_event(keys, event.pubkey)
+    if sealed is .Some(answer) { send_answer(answer, session.relays) }
+}
+
+/// Why the request is not carried out, if it is not. Records the clients that show the secret.
+priv fn refusal(
+    mut session: SignerSession,
+    signer: nostr.PublicKey,
+    secret: std.sync.Mutex<Option<nostr.nip46.Secret>>,
+    stopped: std.sync.Atomic<bool>,
+    client: nostr.PublicKey,
+    call: nostr.nip46.Call,
+    request: nostr.nip46.Request,
+) -> Option<str> needs { Approval, std.tasks.Tasks } {
+    let guarded = secret.with { s => s.is_some() }
+    if request is .Connect { signer: named, .. } {
+        if named != signer { return .Some("wrong remote signer public key") }
+        let shown = secret.with { s => match s { .Some(expected) => expected.opens(call), .None => true } }
+        if !shown { return .Some("wrong secret") }
+    } else if guarded && !(request is .Ping) && !session.connected.contains(client) {
+        return .Some("not connected")
+    }
+    if !approved(client, request, stopped) { return .Some("rejected") }
+    if guarded && request is .Connect { .. } { let _ = session.connected.insert(client) }
+    .None
+}
+
+/// Asks [[Approval]], which may wait for a user; the wait is cancelled, and the request refused,
+/// once the server stops.
+priv fn approved(client: nostr.PublicKey, request: nostr.nip46.Request, stopped: std.sync.Atomic<bool>) -> bool
+    needs { Approval, std.tasks.Tasks } {
+    race {
+        Approval.approves(client, request),
+        {
+            while !stopped.load(.SeqCst) {
+                std.tasks.sleep(std.time.nanos(SERVE_TICK_NS)) catch { std.tasks.Cancelled { .. } => break }
+            }
+            false
+        },
+    }
+}
+
+priv fn perform_signing(mut session: SignerSession, client: nostr.PublicKey, move request: nostr.nip46.Request) -> nostr.nip46.Response
+    needs { nostr.Signer } {
+    match move request {
+        .Connect { .. } => .Ack
+        .Logout => {
+            let _ = session.connected.remove(client)
+            .Ack
+        }
+        .Ping => .Pong
+        // The relays in use stay.
+        .SwitchRelays => .Relays(.None)
+        .GetPublicKey => match (try nostr.Signer.public_key()) {
+            .Ok(key) => .PublicKey(key)
+            .Err(e) => .Failed("$e")
+        }
+        .SignEvent { draft, author } => match (try sign_for_author(move draft, author)) {
+            .Ok(found) => if found is .Some(event) { .Signed(event.clone()) } else { .Failed("the event names another author") }
+            .Err(e) => .Failed("$e")
+        }
+        .Encrypt { cipher, peer, plaintext } => match move try nostr.Signer.encrypt(peer, plaintext, cipher) {
+            .Ok(payload) => .Encrypted(move payload)
+            .Err(e) => .Failed("$e")
+        }
+        .Decrypt { cipher, peer, payload } => match move try nostr.Signer.decrypt(peer, payload, cipher) {
+            .Ok(plaintext) => .Decrypted(move plaintext)
+            .Err(e) => .Failed("$e")
+        }
+    }
+}
+
+/// The signed draft; `.None` when it names an author who is not the signer's user.
+priv fn sign_for_author(move draft: nostr.Draft, author: Option<nostr.PublicKey>) -> Option<nostr.Event>
+    needs { nostr.Signer } fails { nostr.Signer.Error } {
+    if author is .Some(named) && named != nostr.Signer.public_key()? { return .None }
+    .Some(nostr.Signer.sign(move draft)?)
+}
+
+/// Publishes an answer of a serving loop. When no relay takes it, the client only sees a timeout.
+priv fn send_answer(answer: nostr.Event, relays: Vec<nostr.RelayUrl>) needs { nostr.Relays, std.Log } {
+    let _ = nostr.Relays.publish(answer, .Some(relays)) catch { e => {
+        std.Log.log(.Warn, "nostr.client", "cannot answer a request: $e")
+        return
+    } }
+}

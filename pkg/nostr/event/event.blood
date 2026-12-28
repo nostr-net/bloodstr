@@ -1,0 +1,160 @@
+namespace nostr
+
+/// A signed event. Parsing does not verify it: call [[Event.verify]].
+///
+/// Events order newest first, then by ID.
+@derive(Eq, Hash, Show)
+pub struct Event {
+    pub id: EventId
+    /// Author.
+    pub pubkey: PublicKey
+    pub created_at: Timestamp
+    pub kind: Kind
+    pub tags: Tags
+    pub content: str
+    pub sig: Signature
+}
+
+/// Checks that the ID is the hash of the fields and that the author signed it.
+pub fn Event.verify(e: Event) fails { Error } {
+    if EventId.compute(e.pubkey, e.created_at, e.kind, e.tags, e.content) != e.id { fail .IdMismatch }
+    if !bip340.verify(e.pubkey.bytes, e.id.bytes, e.sig.bytes) { fail .BadSignature }
+}
+
+/// Whether a NIP-40 `expiration` tag names a time before `now`.
+pub fn Event.is_expired(e: Event, now: Timestamp) -> bool {
+    match e.tags.expiration() { .Some(at) => at < now, .None => false }
+}
+
+/// Whether the event has the NIP-70 `["-"]` tag.
+pub fn Event.is_protected(e: Event) -> bool {
+    for i in 0..e.tags.len() { if e.tags.at(i).is_protected() { return true } }
+    false
+}
+
+/// The address of a replaceable or addressable event. Only addressable kinds have an identifier:
+/// the `d` tag, empty without one.
+pub fn Event.address(e: Event) -> Option<Address> {
+    if e.kind.is_replaceable() { return .Some(Address { kind: e.kind, pubkey: e.pubkey }) }
+    if !e.kind.is_addressable() { return .None }
+    .Some(Address { kind: e.kind, pubkey: e.pubkey, identifier: (e.tags.identifier() ?? "").to_owned() })
+}
+
+/// The event without its signature.
+pub fn Event.into_rumor(move e: Event) -> Rumor {
+    Rumor { id: e.id, pubkey: e.pubkey, created_at: e.created_at, kind: e.kind, tags: move e.tags, content: move e.content }
+}
+
+impl Ord for Event {
+    fn cmp(a: Event, b: Event) -> Ordering {
+        if a.created_at != b.created_at { return b.created_at.cmp(a.created_at) }
+        a.id.cmp(b.id)
+    }
+    fn unordered(_v: Event) -> bool { false }
+}
+
+impl std.Json for Event {
+    fn to_json(x: Event, mut out: [u8], mut at: u64) {
+        // `std.json.encode` measures with a small buffer first: adding up the parts is much
+        // cheaper than writing them nowhere.
+        if at + MIN_EVENT_JSON > out.len() {
+            at += event_json_len(x)
+            return
+        }
+        put_bytes(mut out, mut at, b"{\"id\":")
+        put_hex(mut out, mut at, x.id.bytes)
+        put_fields(x.pubkey, x.created_at, x.kind, x.tags, x.content, mut out, mut at)
+        put_bytes(mut out, mut at, b",\"sig\":")
+        put_hex(mut out, mut at, x.sig.bytes)
+        put_bytes(mut out, mut at, b"}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Event fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Event fails { std.json.Bad } {
+        let f = read_event_fields(bytes, mut at)?
+        Event {
+            id: f.id ?? fail json_missing("id"),
+            pubkey: f.pubkey ?? fail json_missing("pubkey"),
+            created_at: f.created_at ?? fail json_missing("created_at"),
+            kind: f.kind ?? fail json_missing("kind"),
+            tags: move f.tags ?? fail json_missing("tags"),
+            content: move f.content ?? fail json_missing("content"),
+            sig: f.sig ?? fail json_missing("sig"),
+        }
+    }
+    fn absent() -> Event fails { std.json.Bad } { fail json_missing("an event") }
+}
+
+/// The length of an event's JSON without its numbers, tags and content.
+priv const EVENT_JSON_FRAME: u64 = 327
+/// No event is shorter: one digit for both numbers, no tags, no content.
+priv const MIN_EVENT_JSON: u64 = 333
+
+priv fn event_json_len(e: Event) -> u64 {
+    EVENT_JSON_FRAME + std.text.decimal_len(e.created_at.secs) + std.text.decimal_len(e.kind.to_u16().to_u64())
+        + tags_json_len(e.tags) + std.json.str_encoded_len(e.content)
+}
+
+/// Writes `,"pubkey":..` to `,"content":..`, the fields an event and a rumor share.
+priv fn put_fields(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tags: Tags, content: str, mut out: [u8], mut at: u64) {
+    put_bytes(mut out, mut at, b",\"pubkey\":")
+    put_hex(mut out, mut at, pubkey.bytes)
+    put_bytes(mut out, mut at, b",\"created_at\":")
+    put_u64(mut out, mut at, created_at.secs)
+    put_bytes(mut out, mut at, b",\"kind\":")
+    put_u64(mut out, mut at, kind.to_u16().to_u64())
+    put_bytes(mut out, mut at, b",\"tags\":")
+    std.Json.to_json(tags, mut out, mut at)
+    put_bytes(mut out, mut at, b",\"content\":")
+    std.json.put_str(mut out, mut at, content)
+}
+
+/// The fields of an event as found. Unknown keys are skipped, repeated ones refused.
+priv struct EventFields {
+    id: Option<EventId> = .None
+    pubkey: Option<PublicKey> = .None
+    created_at: Option<Timestamp> = .None
+    kind: Option<Kind> = .None
+    tags: Option<Tags> = .None
+    content: Option<str> = .None
+    sig: Option<Signature> = .None
+}
+
+priv const EVENT_KEYS: [str; 7] = ["id", "pubkey", "created_at", "kind", "tags", "content", "sig"]
+
+priv fn read_event_fields(bytes: [u8], mut at: u64) -> EventFields fails { std.json.Bad } {
+    let f = EventFields {}
+    json_open(bytes, mut at, '{')?
+    let seen: u64 = 0
+    let first = true
+    while json_more(bytes, mut at, '}', first)? {
+        first = false
+        let p = json_pull(bytes[at..])
+        let key = p.read_str_raw()?
+        at += p.offset()
+        json_open(bytes, mut at, ':')?
+        let index: u64 = 0
+        while index < 7 && !std.json.key_eq(key, EVENT_KEYS[index]) { index += 1 }
+        if index == 7 {
+            std.json.skip_value(bytes, mut at)?
+            continue
+        }
+        if (seen & (1 << index)) != 0 { fail json_duplicate(at, EVENT_KEYS[index]) }
+        seen |= 1 << index
+        match index {
+            0 => f.id = .Some(json_value<EventId>(bytes, mut at)?)
+            1 => f.pubkey = .Some(json_value<PublicKey>(bytes, mut at)?)
+            2 => {
+                at = std.json.skip_ws(bytes, at)
+                f.created_at = .Some(json_value<Timestamp>(bytes, mut at)?)
+            }
+            3 => {
+                at = std.json.skip_ws(bytes, at)
+                f.kind = .Some(json_value<Kind>(bytes, mut at)?)
+            }
+            4 => f.tags = .Some(json_value<Tags>(bytes, mut at)?)
+            5 => f.content = .Some(json_string(bytes, mut at)?)
+            _ => f.sig = .Some(json_value<Signature>(bytes, mut at)?)
+        }
+    }
+    f
+}

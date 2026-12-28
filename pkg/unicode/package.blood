@@ -1,0 +1,9 @@
+/// `unicode`: Unicode 18.0.0 normalization forms NFC, NFD, NFKC and NFKD, and the full lowercase
+/// mapping. Pure Blood, no capabilities.
+Package {
+    name: "unicode"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

@@ -1,0 +1,421 @@
+/// Sockets that are not WebSockets yet: the TLS handshake, the HTTP request and its answer.
+namespace nostr.relay
+
+/// The most one read of a plain request takes.
+priv const REQUEST_CHUNK: u64 = 65_536
+/// The limits on a request that dribbles in: at most this many reads, and after the first few of
+/// them a minimum of bytes per read.
+priv const MAX_REQUEST_READS: u64 = 512
+priv const FREE_REQUEST_READS: u64 = 64
+priv const MIN_REQUEST_READ_BYTES: u64 = 128
+
+priv linear enum Socket {
+    Plain(std.os.Fd)
+    Tls(tls.io.Stream)
+}
+
+/// What follows an answer.
+@derive(Copy, Eq)
+priv enum After { Upgrade, Close }
+
+priv linear enum Pending {
+    /// Held back by `handshake_delay` until `until`.
+    Delayed { fd: std.os.Fd, buffered: Vec<u8>, peer: std.sys.SocketAddr, until: u64, done: Done }
+    /// The TLS handshake runs.
+    Securing { handshake: tls.io.Handshake, raw: i32, peer: std.sys.SocketAddr, deadline: u64 }
+    /// The HTTP request is awaited.
+    Reading {
+        socket: Socket,
+        raw: i32,
+        peer: std.sys.SocketAddr,
+        input: std.bytes.Bytes,
+        reads: u64,
+        deadline: u64,
+    }
+    /// The answer is on its way out, `out` from `at` on.
+    Answering {
+        socket: Socket,
+        raw: i32,
+        peer: std.sys.SocketAddr,
+        out: std.bytes.Bytes,
+        at: u64,
+        after: After,
+        deadline: u64,
+    }
+}
+
+priv fn pending_token(i: u64) -> u64 { i * 2 + 1 }
+
+priv fn close_socket(move socket: Socket) needs { std.sys.Net } {
+    match move socket {
+        .Plain(fd) => std.sys.Net.close_quiet(move fd),
+        .Tls(stream) => stream.close(),
+    }
+}
+
+priv fn add_pending(mut task: Task, move entry: Pending) -> u64 needs { std.sys.Net } {
+    if (try task.free_pending.pop()) is .Ok(i) {
+        put_pending(mut task, i, move entry)
+        return i
+    }
+    task.pending.push_linear(.Some(entry))
+    task.pending.len() - 1
+}
+
+priv fn put_pending(mut task: Task, i: u64, move entry: Pending) needs { std.sys.Net } {
+    match move std.mem.replace(mut task.pending[i], .Some(entry)) {
+        .None => (),
+        .Some(old) => discard_pending(move old),
+    }
+}
+
+priv fn take_pending(mut task: Task, i: u64) -> Option<Pending> {
+    if i >= task.pending.len() { return .None }
+    std.mem.replace(mut task.pending[i], .None)
+}
+
+/// Releases a pending connection without the bookkeeping of [[abandon]], for a task that ends.
+priv fn discard_pending(move entry: Pending) needs { std.sys.Net } {
+    match move entry {
+        .Delayed { fd, buffered: _, peer: _, until: _, done } => {
+            std.sys.Net.close_quiet(move fd)
+            finish(move done, .None)
+        }
+        .Securing { handshake, raw: _, peer: _, deadline: _ } => handshake.close(),
+        .Reading { socket, raw: _, peer: _, input: _, reads: _, deadline: _ } => close_socket(move socket),
+        .Answering { socket, raw: _, peer: _, out: _, at: _, after: _, deadline: _ } => close_socket(move socket),
+    }
+}
+
+/// Gives up the pending connection of slot `i`.
+priv fn abandon(hub: Hub, mut task: Task, i: u64, move entry: Pending) needs { std.sys.Net, std.sys.Poll } {
+    task.free_pending.push(i)
+    match move entry {
+        // Only an upgraded stream has its slot before its delay is over.
+        .Delayed { fd, buffered: _, peer: _, until: _, done } => {
+            if done is .Caller(_) {
+                release_slot(hub)
+            } else {
+                let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+            }
+            std.sys.Net.close_quiet(move fd)
+            finish(move done, .Some(.Closed))
+        }
+        .Securing { handshake, raw, peer: _, deadline: _ } => {
+            unwatch(mut task.poller, raw)
+            handshake.close()
+            release_handshake(hub)
+        }
+        .Reading { socket, raw, peer: _, input: _, reads: _, deadline: _ } => {
+            unwatch(mut task.poller, raw)
+            close_socket(move socket)
+            release_handshake(hub)
+        }
+        .Answering { socket, raw, peer: _, out: _, at: _, after: _, deadline: _ } => {
+            unwatch(mut task.poller, raw)
+            close_socket(move socket)
+            release_handshake(hub)
+        }
+    }
+}
+
+priv fn release_handshake(hub: Hub) {
+    let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+    release_slot(hub)
+}
+
+/// Gives up the pending connection of slot `i`, saying why.
+priv fn refuse(hub: Hub, mut task: Task, i: u64, move entry: Pending, why: str) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    log(.Warn, "WebSocket handshake failed: $why")
+    abandon(hub, mut task, i, move entry)
+}
+
+/// The instant `d` from `now`, in the nanoseconds of `std.sys.Clock.now`.
+priv fn after(now: u64, d: std.time.Duration) -> u64 {
+    now.saturating_add(if d.ns > 0 { d.ns.to_u64() } else { 0 })
+}
+
+/// Starts an accepted connection, or one of [[Relay.serve]], once its delay is over.
+priv fn admit(hub: Hub, mut task: Task, move fd: std.os.Fd, move buffered: Vec<u8>, peer: std.sys.SocketAddr, move done: Done)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    match move done {
+        // An upgraded stream has its slot already.
+        .Caller(reply) => open_upgraded(hub, mut task, move fd, buffered.view_of(), peer, .Caller(reply)),
+        .Nobody => {
+            if !take_slot(hub) {
+                log(.Warn, "Rejecting connection from ${peer.text()}: too many connections")
+                let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+                return std.sys.Net.close_quiet(move fd)
+            }
+            await_request(hub, mut task, move fd, peer)
+        }
+    }
+}
+
+priv fn open_upgraded(hub: Hub, mut task: Task, move fd: std.os.Fd, buffered: [u8], peer: std.sys.SocketAddr, move done: Done)
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let raw = fd.borrow().raw_fd()
+    match move try wsocket.Conn.from_upgraded(move fd, .Server, buffered, websocket_config(hub.rules.limits)) {
+        .Ok(conn) => open_connection(hub, mut task, move conn, raw, peer, false, move done),
+        .Err(cause) => {
+            release_slot(hub)
+            finish(move done, .Some(.WebSocket { cause }))
+        }
+    }
+}
+
+priv linear enum Secured {
+    Securing(tls.io.Handshake)
+    Plain(std.os.Fd)
+    Failed
+}
+
+/// Starts the TLS handshake on a new socket, when the relay has a certificate.
+priv fn secure_server(hub: Hub, move fd: std.os.Fd) -> Secured needs { std.sys.Net, std.sys.Random, std.Log } {
+    hub.tls.with { server =>
+        let .Some(server) = server else { return .Plain(fd) }
+        match try std.sys.Random.bytes(32) {
+            .Ok(random) => {
+                let seed: [u8; 32] = [0; 32]
+                for k in 0..32 { seed[k] = random[k] }
+                .Securing(tls.io.Handshake.server_manual(server, move fd, seed))
+            }
+            .Err(errno) => {
+                log(.Warn, "${Error.Random { errno }}")
+                std.sys.Net.close_quiet(move fd)
+                .Failed
+            }
+        }
+    }
+}
+
+/// Watches a new socket for its TLS handshake or its request.
+priv fn await_request(hub: Hub, mut task: Task, move fd: std.os.Fd, peer: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    let raw = fd.borrow().raw_fd()
+    let deadline = after(std.sys.Clock.now(), hub.rules.limits.handshake_timeout)
+    let entry: Pending = match secure_server(hub, move fd) {
+        .Securing(handshake) => .Securing { handshake, raw, peer, deadline }
+        .Plain(plain) => .Reading { socket: .Plain(plain), raw, peer, input: std.bytes.Bytes.new(), reads: 0, deadline }
+        .Failed => return release_handshake(hub)
+    }
+    let i = add_pending(mut task, move entry)
+    if (try watch(mut task.poller, raw, pending_token(i), readable())) is .Err(cause) {
+        if take_pending(mut task, i) is .Some(entry) { refuse(hub, mut task, i, move entry, "${Error.Events { cause }}") }
+    }
+}
+
+/// Goes on with the pending connection of slot `i`, whose socket is ready.
+priv fn progress(hub: Hub, mut task: Task, i: u64) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let .Some(entry) = take_pending(mut task, i) else { return }
+    match move entry {
+        // A stale event of the slot's earlier use.
+        .Delayed { fd, buffered, peer, until, done } => put_pending(mut task, i, .Delayed { fd, buffered, peer, until, done }),
+        .Securing { handshake, raw, peer, deadline } => secure(hub, mut task, i, move handshake, raw, peer, deadline),
+        .Reading { socket, raw, peer, input, reads, deadline } =>
+            read_request(hub, mut task, i, move socket, raw, peer, move input, reads, deadline),
+        .Answering { socket, raw, peer, out, at, after, deadline } =>
+            send_answer(hub, mut task, i, move socket, raw, peer, move out, at, after, deadline),
+    }
+}
+
+priv fn secure(hub: Hub, mut task: Task, i: u64, move handshake: tls.io.Handshake, raw: i32, peer: std.sys.SocketAddr, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    match move try handshake.advance() {
+        .Ok(drive) => match move drive {
+            .Waiting { hs } => {
+                let interest = if hs.wants_write() { std.sys.Interest.of(.Readable).with(.Writable) } else { readable() }
+                let watched = try rewatch(mut task.poller, raw, pending_token(i), interest)
+                let entry: Pending = .Securing { handshake: hs, raw, peer, deadline }
+                match watched {
+                    .Ok(_) => put_pending(mut task, i, move entry),
+                    .Err(cause) => refuse(hub, mut task, i, move entry, "${Error.Events { cause }}"),
+                }
+            }
+            .Open { stream } => {
+                let entry: Pending = .Reading { socket: .Tls(stream), raw, peer, input: std.bytes.Bytes.new(), reads: 0, deadline }
+                // The request may have come with the last flight.
+                match try rewatch(mut task.poller, raw, pending_token(i), readable()) {
+                    .Ok(_) => {
+                        put_pending(mut task, i, move entry)
+                        task.stirred.push(i)
+                    }
+                    .Err(cause) => refuse(hub, mut task, i, move entry, "${Error.Events { cause }}"),
+                }
+            }
+        }
+        .Err(e) => {
+            log(.Warn, "TLS handshake failed: $e")
+            unwatch(mut task.poller, raw)
+            task.free_pending.push(i)
+            release_handshake(hub)
+        }
+    }
+}
+
+/// What one read brought.
+priv enum Received {
+    Data
+    /// Nothing more to read now.
+    Waiting
+    Failed { why: str }
+}
+
+priv fn receive(move socket: Socket, mut input: std.bytes.Bytes) -> (Socket, Received) needs { std.sys.Net } {
+    match move socket {
+        .Plain(fd) => {
+            let received: Received = match try std.sys.Net.recv_upto(fd, mut input, REQUEST_CHUNK) {
+                .Ok(n) => if n == 0 { .Failed { why: "the client closed the connection" } } else { .Data }
+                .Err(e) => if e.kind is .WouldBlock { .Waiting } else { .Failed { why: "$e" } }
+            }
+            (.Plain(fd), received)
+        }
+        .Tls(stream) => {
+            let (stream, flow) = stream.read(mut input)
+            let received: Received = match flow {
+                .Moved { .. } => .Data
+                .Blocked => .Waiting
+                .Ended => .Failed { why: "the client closed the connection" }
+                .Failed(error) => .Failed { why: "$error" }
+            }
+            (.Tls(stream), received)
+        }
+    }
+}
+
+/// Reads the request and, once it is whole, answers it.
+priv fn read_request(
+    hub: Hub,
+    mut task: Task,
+    i: u64,
+    move from: Socket,
+    raw: i32,
+    peer: std.sys.SocketAddr,
+    move so_far: std.bytes.Bytes,
+    reads_before: u64,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let socket = from
+    let input = so_far
+    let reads = reads_before
+    loop {
+        let seen = input.len()
+        let (back, received) = receive(move socket, mut input)
+        socket = back
+        match received {
+            .Data => (),
+            .Waiting => return put_pending(mut task, i, .Reading { socket, raw, peer, input, reads, deadline }),
+            .Failed { why } =>
+                return refuse(hub, mut task, i, .Reading { socket, raw, peer, input, reads, deadline }, why),
+        }
+        reads += 1
+        if reads > MAX_REQUEST_READS || (reads > FREE_REQUEST_READS && input.len() < reads * MIN_REQUEST_READ_BYTES) {
+            return refuse(hub, mut task, i, .Reading { socket, raw, peer, input, reads, deadline }, "attack attempt detected")
+        }
+        match answer_of(hub, input.view_of(), seen) {
+            .Incomplete => (),
+            .Send { response, after } => {
+                let out = std.bytes.Bytes.new()
+                out.push_str(response)
+                return send_answer(hub, mut task, i, move socket, raw, peer, move out, 0, after, deadline)
+            }
+            .Refuse { why } =>
+                return refuse(hub, mut task, i, .Reading { socket, raw, peer, input, reads, deadline }, why),
+        }
+    }
+}
+
+/// Writes the answer as far as the socket takes it, then upgrades or closes.
+priv fn send_answer(
+    hub: Hub,
+    mut task: Task,
+    i: u64,
+    move from: Socket,
+    raw: i32,
+    peer: std.sys.SocketAddr,
+    move out: std.bytes.Bytes,
+    written: u64,
+    after: After,
+    deadline: u64,
+) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let at = written
+    let done: Result<bool, str> = .Ok(false)
+    let socket: Socket = match move from {
+        .Plain(fd) => {
+            done = match try std.sys.Net.send_from(fd, out, at) {
+                .Ok(sent) => {
+                    at += sent
+                    .Ok(at == out.len())
+                }
+                .Err(e) => if e.kind is .WouldBlock { .Ok(false) } else { .Err("$e") }
+            }
+            .Plain(fd)
+        }
+        .Tls(stream) => {
+            let stream = stream
+            // The stream takes the whole answer once what it had queued is out.
+            if at == 0 {
+                let (back, flow) = stream.write(out.view_of())
+                stream = back
+                match flow {
+                    .Moved { .. } => at = out.len()
+                    .Blocked => (),
+                    .Ended => done = .Err("the client closed the connection")
+                    .Failed(error) => done = .Err("$error")
+                }
+            }
+            if done is .Ok(_) {
+                done = match stream.flush() {
+                    .Done => .Ok(at == out.len())
+                    .Pending => .Ok(false)
+                    .Failed(error) => .Err("$error")
+                }
+            }
+            .Tls(stream)
+        }
+    }
+    match move done {
+        .Err(why) =>
+            refuse(hub, mut task, i, .Answering { socket, raw, peer, out, at, after, deadline }, why),
+        .Ok(false) => {
+            let watched = try rewatch(mut task.poller, raw, pending_token(i), writable())
+            let entry: Pending = .Answering { socket, raw, peer, out, at, after, deadline }
+            match watched {
+                .Ok(_) => put_pending(mut task, i, move entry),
+                .Err(cause) => refuse(hub, mut task, i, move entry, "${Error.Events { cause }}"),
+            }
+        }
+        .Ok(true) => match after {
+            .Upgrade => upgrade(hub, mut task, i, move socket, raw, peer),
+            .Close => {
+                unwatch(mut task.poller, raw)
+                match move socket {
+                    .Plain(fd) => std.sys.Net.close_quiet(move fd),
+                    .Tls(stream) => { let _ = stream.shutdown_write().close() }
+                }
+                task.free_pending.push(i)
+                release_handshake(hub)
+            }
+        }
+    }
+}
+
+/// The `101` answer is out: the socket is a WebSocket now.
+priv fn upgrade(hub: Hub, mut task: Task, i: u64, move socket: Socket, raw: i32, peer: std.sys.SocketAddr)
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    task.free_pending.push(i)
+    let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+    let config = websocket_config(hub.rules.limits)
+    let opened: Result<wsocket.Conn, wsocket.Error> = match move socket {
+        .Plain(fd) => try wsocket.Conn.from_upgraded(move fd, .Server, "", config)
+        .Tls(stream) => .Ok(wsocket.Conn.from_upgraded_tls(move stream, .Server, "", config))
+    }
+    match move opened {
+        .Ok(conn) => open_connection(hub, mut task, move conn, raw, peer, true, .Nobody),
+        .Err(cause) => {
+            log(.Warn, "$cause")
+            unwatch(mut task.poller, raw)
+            release_slot(hub)
+        }
+    }
+}

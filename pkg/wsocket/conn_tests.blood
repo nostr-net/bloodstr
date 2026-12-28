@@ -1,0 +1,466 @@
+/// Connections between this package's client and server, and against servers that misbehave.
+namespace wsocket;
+
+priv fn talk(mut client: Conn, mut server: Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    assert (try client.poll()) is .Ok(.Some(.Text("early")))
+    assert (try client.poll()) is .Ok(.None)
+    assert (try { client.send(.Text("one"))? }) is .Ok
+    assert (try { client.send(.Binary([1, 2, 3]))? }) is .Ok
+    assert (try server.poll()) is .Ok(.Some(.Text("one")))
+    assert (try server.poll()) is .Ok(.Some(.Binary(_)))
+    assert (try server.poll()) is .Ok(.None)
+
+    assert (try { client.send(.Close(.None))? }) is .Ok
+    assert (try server.poll()) is .Ok(.Some(.Close(.None)))
+    assert (try server.poll()) is .Err(.Closed)
+    assert (try client.poll()) is .Ok(.Some(.Close(.None)))
+    assert (try client.poll()) is .Err(.Closed)
+}
+
+test "connections exchange messages, starting with what came with the upgrade" {
+    provide { Sim } {
+        let (dialed, accepted) = std.sim.SimNet.pair()?
+        // The first frame arrived together with the HTTP response.
+        match move try Conn.from_upgraded(move dialed, .Client, [0x81, 0x05, 'e', 'a', 'r', 'l', 'y']) {
+            .Err(e) => {
+                std.sys.Net.close_quiet(move accepted)
+                std.test.fail_msg("$e")
+            }
+            .Ok(client) => {
+                match move try Conn.from_upgraded(move accepted, .Server) {
+                    .Err(e) => std.test.fail_msg("$e"),
+                    .Ok(server) => {
+                        talk(mut client, mut server)
+                        server.abort()
+                    }
+                }
+                client.abort()
+            }
+        }
+    }
+}
+
+// Real threads: eight million bytes are more than the VM of deterministic tests can hold.
+test "echo, ping and the closing handshake on a network that takes writes in pieces" {
+    provide { std.tasks.PoolTasks, Sim } {
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 7 })
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve_echo(ports) }
+            match move dial(url_of("ws", port_from(ports)), Config {}) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => {
+                    assert send_one(mut c, .Text("hello"))
+                    assert read_one(mut c) == "text hello"
+                    // One frame with a 64 bit length.
+                    let big: Vec<u8> = Vec.filled(8_000_000, 42)
+                    assert send_one(mut c, .Binary(big.clone()))
+                    assert (try c.recv(soon())) is .Ok(.Binary(got)) && got == big
+                    assert send_one(mut c, .Ping([1, 2, 3]))
+                    assert read_one(mut c) == "pong 3"
+                    assert send_one(mut c, .Close(.Some(CloseFrame { code: 1000, reason: "bye" })))
+                    assert read_one(mut c) == "close 1000 bye"
+                    assert read_one(mut c) == "error: connection closed"
+                    c.abort()
+                }
+            }
+            assert server.join_ok() == "connection closed"
+        }
+    }
+}
+
+test "a host name is dialed on every address until one answers" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        // The listener is IPv4 only, so an IPv6 address listed first is refused and skipped.
+        std.sys.DnsTable.set("dual.test", ["::1", "127.0.0.1"])
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve_echo(ports) }
+            let port = port_from(ports)
+            match move dial("ws://dual.test:$port/", Config {}) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => c.close(),
+            }
+            assert server.join_ok() == "connection closed"
+        }
+    }
+}
+
+test "a name that does not resolve is reported" {
+    provide { Sim } {
+        assert refusal("ws://nowhere.test/", Config {}) is .Some(.Resolve { .. })
+        std.sys.DnsTable.set("odd.test", ["not-an-address"])
+        assert refusal("ws://odd.test/", Config {}) == .Some(.NoAddress { host: "odd.test" })
+    }
+}
+
+test "close performs the handshake" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve_echo(ports) }
+            match move dial(url_of("ws", port_from(ports)), Config {}) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => c.close(.Some(CloseFrame { code: 1001, reason: "away" })),
+            }
+            assert server.join_ok() == "connection closed"
+        }
+    }
+}
+
+priv fn wait_one(mut c: Conn, mut slot: std.sync.IoSlot, source: std.sync.WaitSource, deadline: Option<u64>) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move try c.wait(mut slot, [source], deadline) {
+        .Ok(.Socket) => "socket",
+        .Ok(.Source(i)) => "source $i",
+        .Ok(.Timeout) => "timeout",
+        .Err(e) => "error: $e",
+    }
+}
+
+priv fn take_command(mut slot: std.sync.IoSlot, commands: std.sync.ChanSource<u64>) -> u64 {
+    match move slot.chan_recv(commands) {
+        .Ok(n) => n,
+        .Err(_) => 0,
+    }
+}
+
+/// Sends two messages back to back, then waits to be told to close.
+priv fn serve_two(ports: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    match move try announce(ports) {
+        .Ok(l) => send_two(move l),
+        .Err(_) => (),
+    }
+}
+
+priv fn send_two(move l: Listener) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    match move try l.accept(soon()) {
+        .Ok(socket) => match move try accept(move socket) {
+            .Ok(c) => {
+                assert read_one(mut c) == "text start"
+                // One write, so the client's first read brings both.
+                assert (try { proto_send(mut c.proto, .Text("one"))? }) is .Ok
+                assert (try { proto_send(mut c.proto, .Text("two"))? }) is .Ok
+                assert (try conn_flush(mut c)) is .Ok(true)
+                assert read_one(mut c) == "text done"
+                c.abort()
+            }
+            .Err(_) => (),
+        },
+        .Err(_) => (),
+    }
+    l.close()
+}
+
+test "wait wakes for a channel while idle and never misses buffered data" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        let commands: std.sync.Channel<u64> = std.sync.Channel.new(4)
+        defer commands.release()
+        scope {
+            let server = fork { serve_two(ports) }
+            match move dial(url_of("ws", port_from(ports)), Config {}) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => {
+                    let slot = std.sync.IoSlot.new()
+                    let source = commands.with_receiver { rx => slot.chan(rx) }
+                    let idle = std.sync.wait_clock_ns() + 30_000_000
+                    assert wait_one(mut c, mut slot, source.source(), .Some(idle)) == "timeout"
+                    assert std.sync.wait_clock_ns() >= idle
+
+                    let producer = fork {
+                        pause(20)
+                        let _ = commands.try_send(7)
+                    }
+                    assert wait_one(mut c, mut slot, source.source(), .None) == "source 0"
+                    assert take_command(mut slot, source) == 7
+                    producer.join_ok()
+
+                    assert send_one(mut c, .Text("start"))
+                    assert wait_one(mut c, mut slot, source.source(), .None) == "socket"
+                    assert read_one(mut c) == "text one"
+                    // The second message is already buffered: nothing more will arrive.
+                    assert wait_one(mut c, mut slot, source.source(), .None) == "socket"
+                    // A ready source is not starved by a busy socket.
+                    let _ = commands.try_send(8)
+                    assert wait_one(mut c, mut slot, source.source(), .None) == "source 0"
+                    assert take_command(mut slot, source) == 8
+                    assert wait_one(mut c, mut slot, source.source(), .None) == "socket"
+                    assert (try c.poll()) is .Ok(.Some(.Text("two")))
+                    assert send_one(mut c, .Text("done"))
+
+                    // The server drops the socket without a Close frame.
+                    assert read_one(mut c) == "error: connection reset without closing handshake"
+                    assert read_one(mut c) == "error: connection closed"
+                    let _ = slot.remove_chan(move source)
+                    let _ = try slot.close()
+                    c.abort()
+                }
+            }
+            server.join_ok()
+        }
+    }
+}
+
+/// Upgrades, sends `frames`, then ends its side of the stream while still reading. A non-empty
+/// `response` replaces the answer to the upgrade request.
+priv fn serve_raw(ports: std.sync.Channel<u16>, response: str, frames: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    match move try raw_listener() {
+        .Ok((l, port)) => {
+            assert ports.try_send(port) is .Ok
+            answer_raw(move l, response, frames)
+        }
+        .Err(e) => std.test.fail_msg("$e"),
+    }
+}
+
+priv fn answer_raw(move l: std.os.Fd, response: str, frames: Vec<u8>) needs { std.sys.Net, std.sys.Poll } {
+    match move try raw_accept(l) {
+        .Ok(fd) => {
+            let reply = raw_upgrade(fd)
+            let _ = try std.sys.Net.send(fd, if response.is_empty() { reply } else { response })
+            if !frames.is_empty() { let _ = try std.sys.Net.send(fd, frames) }
+            let _ = try std.sys.Net.shutdown_write(fd)
+            let rest = std.bytes.Bytes.new()
+            while raw_recv(fd, mut rest, 65_536) > 0 {}
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(_) => (),
+    }
+    std.sys.Net.close_quiet(move l)
+}
+
+priv fn outcome(url: str, config: Config)
+    -> str needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    match move dial(url, config) {
+        .Ok(c) => {
+            let first = read_one(mut c)
+            let second = read_one(mut c)
+            c.abort()
+            "$first; $second"
+        }
+        .Err(e) => "$e",
+    }
+}
+
+test "half closed, truncated and refusing servers" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let cases: [(str, Vec<u8>, str); 4] = [
+            ("", [0x81, 0x02, 'h', 'i'], "text hi; error: connection reset without closing handshake"),
+            ("", [0x81, 0x05, 'h'], "error: connection reset without closing handshake; error: connection closed"),
+            ("HTTP/1.1 404 Not Found\r\n\r\n", [], "HTTP status 404 instead of 101"),
+            ("HTTP/1.1 101", [], "connection closed during the handshake"),
+        ]
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        for i in 0..4 {
+            scope {
+                let server = fork { serve_raw(ports, cases[i].0, cases[i].1.clone()) }
+                assert outcome(url_of("ws", port_from(ports)), Config {}) == cases[i].2
+                server.join_ok()
+            }
+        }
+    }
+}
+
+test "nothing listening and a silent server" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let (gone, gone_port) = raw_listener()?
+        std.sys.Net.close(move gone)?
+        assert refusal(url_of("ws", gone_port), Config {}) is .Some(.Io { .. })
+
+        // Connections are queued and never answered.
+        let (silent, port) = raw_listener()?
+        defer std.sys.Net.close_quiet(move silent)
+        assert refusal(url_of("ws", port), Config { handshake_timeout: .Some(std.time.millis(50)) }) == .Some(.Timeout)
+    }
+}
+
+priv fn dial_into(url: str, result: std.sync.Channel<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    let _ = result.try_send(outcome(url, Config { handshake_timeout: .None }))
+}
+
+// Real threads over the virtual network: a cancel does not reach a waiting VM fiber.
+test "cancelling the task scope ends a dial that waits for the response" {
+    provide { std.tasks.PoolTasks, Sim } {
+        let (silent, port) = raw_listener()?
+        defer std.sys.Net.close_quiet(move silent)
+        let result: std.sync.Channel<str> = std.sync.Channel.new(1)
+        defer result.release()
+        // The peer outlives the dialer: a closed connection is another way to fail.
+        let accepted = scope {
+            let dialer = fork { dial_into(url_of("ws", port), result) }
+            let accepted = try raw_accept(silent)
+            // Once the request is in, the dialer is waiting for the response.
+            if accepted is .Ok(peer) { let _ = raw_head(peer) }
+            dialer.cancel()
+            move accepted
+        }
+        std.sys.Net.close_quiet(move accepted?)
+        assert (result.recv() ?? "nothing") == "cancelled"
+    }
+}
+
+/// A SOCKS5 proxy that is also the destination: after the SOCKS exchange it speaks WebSocket.
+/// It selects `method` and answers the connect request with `reply`.
+priv fn serve_socks(ports: std.sync.Channel<u16>, method: u8, reply: u8) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    match move try raw_listener() {
+        .Ok((l, port)) => {
+            assert ports.try_send(port) is .Ok
+            proxy_one(move l, method, reply)
+        }
+        .Err(e) => "$e",
+    }
+}
+
+priv fn proxy_one(move l: std.os.Fd, method: u8, reply: u8) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let out = match move try raw_accept(l) {
+        .Ok(fd) => {
+            let greeting = raw_read(fd, 3)
+            let _ = try std.sys.Net.send(fd, [5, method])
+            let request = if method == 0 { raw_read(fd, 5) } else { [] }
+            let rest: Vec<u8> = if request.len() == 5 { raw_read(fd, request[4].to_u64() + 2) } else { [] }
+            if method == 0 { let _ = try std.sys.Net.send(fd, [5, reply, 0, 1, 0, 0, 0, 0, 0, 0]) }
+            let asked: str = if greeting == [5, 1, 0] && request.len() == 5 && request[3] == 3 && rest.len() >= 2 {
+                let host = std.bytes.to_str(rest.view_of()[..rest.len() - 2]) ?? ""
+                let port = (rest[rest.len() - 2].to_u16() << 8) | rest[rest.len() - 1].to_u16()
+                "$host:$port"
+            } else {
+                "no request"
+            }
+            if method == 0 && reply == 0 {
+                match move try accept(move fd) {
+                    .Ok(c) => {
+                        let _ = echo_until_end(mut c)
+                        c.abort()
+                    }
+                    .Err(_) => (),
+                }
+            } else {
+                std.sys.Net.close_quiet(move fd)
+            }
+            asked
+        }
+        .Err(e) => "$e",
+    }
+    std.sys.Net.close_quiet(move l)
+    out
+}
+
+priv fn through(port: u16) -> Config {
+    Config { proxy: .Some(std.sys.SocketAddr.localhost(port)) }
+}
+
+test "SOCKS5 sends the host name to the proxy" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let proxy = fork { serve_socks(ports, 0, 0) }
+            match move dial("ws://relayexample.onion/", through(port_from(ports))) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => {
+                    assert send_one(mut c, .Text("over socks"))
+                    assert read_one(mut c) == "text over socks"
+                    c.close()
+                }
+            }
+            assert proxy.join_ok() == "relayexample.onion:80"
+        }
+    }
+}
+
+test "SOCKS5 refusals are reported" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let proxy = fork { serve_socks(ports, 0, 5) }
+            assert refusal("ws://relayexample.onion:7000/", through(port_from(ports))) == .Some(.ProxyRefused { code: 5 })
+            assert proxy.join_ok() == "relayexample.onion:7000"
+        }
+        scope {
+            let proxy = fork { serve_socks(ports, 0xff, 0) }
+            assert refusal("ws://relayexample.onion/", through(port_from(ports))) == .Some(.ProxyAuthentication)
+            assert proxy.join_ok() == "no request"
+        }
+    }
+}
+
+test "poll returns under a flood of empty fragments" {
+    provide { Sim } {
+        let (dialed, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        // A text message is opened and never finished, and more of it is waiting than three
+        // polls read.
+        let flood: Vec<u8> = Vec.filled(4_000_000, 0)
+        flood[0] = 0x01
+        assert (try std.sys.Net.send(server, flood)) is .Ok
+        let c = Conn.from_upgraded(move dialed, .Client)?
+        for _ in 0..3 {
+            assert (try c.poll()) is .Ok(.None)
+        }
+        c.abort()
+    }
+}
+
+/// Upgrades, then keeps sending pings until the client is gone.
+priv fn ping_for_ever(ports: std.sync.Channel<u16>) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    match move try raw_listener() {
+        .Ok((l, port)) => {
+            assert ports.try_send(port) is .Ok
+            match move try raw_accept(l) {
+                .Ok(fd) => {
+                    let _ = try std.sys.Net.send(fd, raw_upgrade(fd))
+                    let pings: Vec<u8> = []
+                    for _ in 0..16 { pings.push_bytes([0x89, 0x00]) }
+                    while (try std.sys.Net.send(fd, pings)) is .Ok { pause(1) }
+                    std.sys.Net.close_quiet(move fd)
+                }
+                .Err(_) => (),
+            }
+            std.sys.Net.close_quiet(move l)
+        }
+        .Err(e) => std.test.fail_msg("$e"),
+    }
+}
+
+test "close gives up on a peer that keeps sending pings" {
+    provide { std.tasks.Tasks.Deterministic, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { ping_for_ever(ports) }
+            match move dial(url_of("ws", port_from(ports)), Config {}) {
+                .Err(e) => std.test.fail_msg("$e"),
+                .Ok(c) => {
+                    let started = std.sync.wait_clock_ns()
+                    c.close(.None, std.time.millis(200))
+                    assert std.sync.wait_clock_ns() - started < 1_000_000_000
+                }
+            }
+            server.join_ok()
+        }
+    }
+}
+
+test "a listener nobody dials times out" {
+    provide { Sim } {
+        let l = listen(std.sys.SocketAddr.localhost(0))?
+        defer l.close()
+        assert l.local_addr().port() != 0
+        match move try l.accept(.Some(std.time.millis(10))) {
+            .Ok(socket) => {
+                std.sys.Net.close_quiet(move socket)
+                std.test.fail_msg("accepted a connection nobody made")
+            }
+            .Err(e) => assert e == .Timeout,
+        }
+    }
+}

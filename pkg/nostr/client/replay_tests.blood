@@ -1,0 +1,114 @@
+/// What a serving loop does with requests replayed to it, on a clock the test moves.
+namespace nostr.client
+
+priv const SIM_SECOND: u64 = 1_000_000_000
+
+priv bundle Sim = {
+    std.sim.SimClockStore, std.sim.SimClock, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, nostr.Store.Memory, nostr.Relays.Memory,
+}
+
+
+/// A `get_balance` request of `app`, dated `ahead` seconds from now.
+priv fn dated(uri: nostr.nip47.Uri, app: nostr.Keys, ahead: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.nip47.Error } {
+    let call: nostr.nip47.Request = .GetBalance
+    let signed = call.sign(uri, .Nip44)?
+    let at = nostr.Timestamp { secs: nostr.Timestamp.now().secs + ahead }
+    nostr.Draft { kind: signed.kind, content: signed.content.clone(), tags: signed.tags.clone(), created_at: .Some(at) }.sign(app)?
+}
+
+/// The request answered next within `patience` nanoseconds.
+priv fn answered(id: u64, patience: u64) -> Option<nostr.EventId> needs { nostr.Relays, std.sys.Clock } fails { nostr.Relays.Error } {
+    let .Some(answer) = next_event(id, std.sys.Clock.now() + patience)? else { return .None }
+    let named = answer.tags.event_ids()
+    if named.is_empty() { .None } else { .Some(named[0]) }
+}
+
+test "a request dated ahead waits for its time and is not carried out again after a restart" {
+    provide { Sim } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let url = wallet_relay()?
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        defer uri.wipe()
+        let answers = nostr.Relays.subscribe([nostr.Filter { kinds: .Some([.WalletConnectResponse]) }])?
+        defer answers.close()
+        provide { Wallet.Fake } {
+            let kept: Vec<nostr.Event> = []
+            serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
+                let far = dated(uri, app, 120)?
+                let near = dated(uri, app, 30)?
+                assert nostr.Relays.publish(far)?.is_accepted() && nostr.Relays.publish(near)?.is_accepted()
+                assert answered(answers.id(), SIM_SECOND / 5)? == .None
+                std.sim.ClockCtrl.advance(31 * SIM_SECOND)
+                assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(near.id)
+                kept.push(near.clone())
+            }?
+            serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
+                assert nostr.Relays.publish(kept[0])?.is_accepted()
+                let fresh = dated(uri, app, 0)?
+                assert nostr.Relays.publish(fresh)?.is_accepted()
+                assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(fresh.id)
+            }?
+        }
+    }
+}
+
+test "a clock set back does not let a forgotten request in again" {
+    provide { Sim } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let url = wallet_relay()?
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        defer uri.wipe()
+        let answers = nostr.Relays.subscribe([nostr.Filter { kinds: .Some([.WalletConnectResponse]) }])?
+        defer answers.close()
+        provide { Wallet.Fake } {
+            serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
+                let first = dated(uri, app, 0)?
+                assert nostr.Relays.publish(first)?.is_accepted()
+                assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(first.id)
+                std.sim.ClockCtrl.advance(400 * SIM_SECOND)
+                // Dated after the step back below, as far as the server has seen.
+                let second = dated(uri, app, 0)?
+                let third = dated(uri, app, 0)?
+                assert nostr.Relays.publish(second)?.is_accepted()
+                assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(second.id)
+                std.sim.ClockCtrl.set_wall_skew(-400_000_000_000)
+                assert nostr.Relays.publish(first)?.is_accepted() && nostr.Relays.publish(third)?.is_accepted()
+                assert answered(answers.id(), 5 * SIM_SECOND)? == .Some(third.id)
+            }?
+        }
+    }
+}
+
+test "a full record of handled requests refuses what it would forget" {
+    provide { std.sim.SimClockStore, std.sim.SimClock, std.sys.Random.Live } {
+        std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000)
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let since = nostr.Timestamp { secs: 1_699_999_000 }
+        let event = nostr.Draft { kind: .TextNote, content: "", created_at: .Some(nostr.Timestamp { secs: 1_699_999_900 }) }.sign(keys)?
+        let inbox = open_inbox(1, nostr.Filter {}, [], .None, since)
+        let oldest = event.clone()
+        assert admit(mut inbox, oldest)
+        event.created_at.secs += 1
+        for i in 0..HANDLED_MAX {
+            event.id.bytes[0] = (i % 256).to_u8()
+            event.id.bytes[1] = (i / 256).to_u8()
+            assert admit(mut inbox, event)
+        }
+        // Forgotten, and refused all the same, as is anything else as old.
+        assert inbox.handled.len() == HANDLED_MAX && !admit(mut inbox, oldest)
+        let Inbox {
+            filter: _, relays: _, author: _, id: _, open: _, reopened, retry_at: _, pause_ns: _, floor: _, latest: _, handled: _, held: _,
+        } = move inbox
+        reopened.drain_with { move subscription => provide { nostr.Relays.Memory } { subscription.close() } }
+    }
+}

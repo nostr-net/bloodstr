@@ -1,0 +1,15 @@
+/// `nostr.relay`: a relay that runs inside a program.
+Package {
+    name: "nostr.relay"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["getpeername"] }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "wsocket", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "negentropy" }
+        Dep { name: "ratelimit", source: .Blood, caps: [] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,26 @@
+/// Prints new notes as they arrive for ten seconds: `blood run examples.subscribe.main -- wss://nos.lol`.
+namespace examples.subscribe
+
+/// Prints what comes until `deadline`, in the nanoseconds of the clock.
+fn follow(deadline: u64) needs { nostr.Relays, std.sys.Stdio } fails { nostr.Relays.Error, std.sys.IoError } {
+    let notes = nostr.Relays.subscribe([nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(3) }])?
+    defer notes.close()
+    while notes.next(.Some(deadline))? is .Some(update) {
+        match update {
+            .Event { event, .. } => std.sys.Stdio.write_out("${event.pubkey}: ${event.content}\n")?
+            .CaughtUp => std.sys.Stdio.write_out("--- new notes ---\n")?
+            .Closed { relay, refusal } => std.sys.Stdio.write_out("$relay ended the subscription: $refusal\n")?
+            .Lagged { missed } => std.sys.Stdio.write_out("missed $missed notes\n")?
+        }
+    }
+}
+
+pub fn main() fails { nostr.client.Error, nostr.Relays.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.client.Defaults } {
+        let args = std.os.args()
+        let relay = if args.is_empty() { "wss://nos.lol" } else { args[0].clone() }
+        nostr.client.run(relays: [relay]) { client =>
+            provide { nostr.client.Live(client) } { follow(std.sys.Clock.now() + 10_000_000_000)? }
+        }?
+    }
+}

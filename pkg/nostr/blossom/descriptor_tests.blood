@@ -1,0 +1,21 @@
+namespace nostr.blossom
+
+test "a descriptor with NIP-94 tags and a large size decodes" {
+    let text = """
+        {"url":"https://cdn.example.com/b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553.bin","sha256":"b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553","size":4294967296,
+         "type":"application/octet-stream","uploaded":1725909682,"magnet":"ignored",
+         "nip94":[["m","application/octet-stream"]]}
+        """
+    let descriptor: Descriptor = std.json.decode(text)?
+    assert descriptor.size == std.u32.MAX.to_u64() + 1
+    assert descriptor.mime_type == "application/octet-stream"
+    assert descriptor.nip94.map { move tags => tags.len() } == .Some(1)
+}
+
+test "a descriptor without a MIME type is refused" {
+    let text = """
+        {"url":"https://cdn.example.com/b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553.bin","sha256":"b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553","size":1,"uploaded":1725909682}
+        """
+    let result: Result<Descriptor, std.json.Bad> = try std.json.decode(text)
+    assert result.is_err()
+}

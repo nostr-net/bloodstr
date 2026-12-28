@@ -1,0 +1,85 @@
+namespace nostr
+
+priv const AUTHOR: str = "00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9"
+
+priv fn profile(json: str) -> Metadata fails { std.json.Bad } { std.json.decode(json)? }
+
+test "decode a profile" {
+    assert profile(r#"{"name":"myname","about":"Description","display_name":""}"#)?
+        == Metadata { name: .Some("myname"), about: .Some("Description"), display_name: .Some("") }
+
+    let custom = Metadata { name: .Some("myname"), about: .Some("Description") }
+    custom.custom.insert("displayName", .Str("Jack"))
+    assert profile(r#"{"name":"myname","about":"Description","displayName":"Jack"}"#)? == custom
+}
+
+test "unknown profile fields are kept" {
+    let metadata = profile(r#"{"lud16":"thesimplekid@cln.thesimplekid.com","nip05":"_@thesimplekid.com","display_name":"thesimplekid","about":"Wannabe open source dev","name":"thesimplekid","username":"thesimplekid","displayName":"thesimplekid","lud06":"","reactions":false,"damus_donation_v2":0}"#)?
+    let expected = Metadata {
+        name: .Some("thesimplekid"),
+        display_name: .Some("thesimplekid"),
+        about: .Some("Wannabe open source dev"),
+        nip05: .Some("_@thesimplekid.com"),
+        lud06: .Some(""),
+        lud16: .Some("thesimplekid@cln.thesimplekid.com"),
+    }
+    expected.custom.insert("username", .Str("thesimplekid"))
+    expected.custom.insert("displayName", .Str("thesimplekid"))
+    expected.custom.insert("reactions", std.json.decode<std.json.Value>("false")?)
+    expected.custom.insert("damus_donation_v2", std.json.decode<std.json.Value>("0")?)
+    assert metadata == expected
+    assert metadata == profile(std.json.encode(metadata))?
+}
+
+test "a repeated profile field is refused" {
+    assert (try profile(r#"{"name":"a","name":"b"}"#)) is .Err(_)
+}
+
+test "a profile travels in a kind 0 event" {
+    provide { std.sys.Host } {
+        let keys = Keys.generate()?
+        defer Keys.wipe(move keys)
+        let metadata = Metadata { name: .Some("username"), about: .Some("Description") }
+        let event = metadata.to_draft().sign(keys)?
+        assert event.kind == .Metadata
+        assert event.content == r#"{"name":"username","about":"Description"}"#
+        assert Metadata.parse(event)? == metadata
+        let note = Draft { kind: .TextNote, content: "{}" }.sign(keys)?
+        let refused: Option<Metadata> = try Metadata.parse(note)
+        assert refused.is_none()
+    }
+}
+
+test "parse an address" {
+    let key = PublicKey.from_hex("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")?
+    let a = Address.parse("30023:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:ipsum")?
+    assert a.kind.to_u16() == 30023 && a.pubkey == key && a.identifier == "ipsum"
+    let a = Address.parse("20500:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:")?
+    assert a.kind.to_u16() == 20500 && a.pubkey == key && a.identifier == ""
+    assert std.json.decode<Address>(std.json.encode(a))? == a
+}
+
+priv fn valid(text: str) -> bool fails { Error } { Address.parse(text)?.is_valid() }
+
+test "which addresses are valid" {
+    assert valid("15000:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:")?
+    assert valid("30023:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:ipsum")?
+    assert !valid("20500:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:")?
+    assert !valid("11111:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:test")?
+    assert valid("30023:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:")?
+}
+
+test "an address with colons in its identifier" {
+    let text = "30023:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:https://example.com:8080/post"
+    let a = Address.parse(text)?
+    assert a.kind == .LongFormTextNote && a.identifier == "https://example.com:8080/post"
+    assert "$a" == text
+}
+
+test "show an address" {
+    let pubkey = PublicKey.from_hex(AUTHOR)?
+    let repository = Address { kind: .GitRepoAnnouncement, pubkey, identifier: "n34" }
+    assert "$repository" == "30617:00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9:n34"
+    let mutes = Address { kind: .MuteList, pubkey }
+    assert "$mutes" == "10000:00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9:"
+}

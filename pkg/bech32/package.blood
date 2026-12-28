@@ -1,0 +1,9 @@
+/// `bech32`: BIP-173 and BIP-350 string encoding, for strings of at most 1023 characters.
+/// No capabilities.
+Package {
+    name: "bech32"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

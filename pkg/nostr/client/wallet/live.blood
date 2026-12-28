@@ -1,0 +1,188 @@
+/// The wallet of a `nostr+walletconnect://` URI.
+namespace nostr.client
+
+@derive(Copy)
+pub struct WalletConfig {
+    /// How long each request may take.
+    pub timeout: std.time.Duration = std.time.seconds(60)
+    /// The encryption to use whatever the wallet says. `.None`: what its info event names, which
+    /// is NIP-44 where it can.
+    pub cipher: Option<nostr.Cipher> = .None
+}
+
+/// Asks the wallet of `uri`, over the relays it names. No request is made until the first
+/// operation; requests may be made from several tasks at once.
+///
+/// ```blood
+/// let uri = nostr.nip47.Uri.parse(text)?
+/// provide { nostr.client.Wallet.Live(move uri, .{}) } {
+///     let balance = nostr.client.Wallet.balance()?
+/// }
+/// ```
+pub layer Wallet.Live(move uri: nostr.nip47.Uri, move config: WalletConfig): Wallet
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } {
+    let held: std.sync.Mutex<nostr.nip47.Uri> = std.sync.Mutex.new(move uri)
+    defer wipe_connection(move held)
+    // The cipher in use, once it is known.
+    let negotiated: std.sync.Mutex<Option<nostr.Cipher>> = std.sync.Mutex.new(.None)
+    defer forget_cipher(move negotiated)
+    let listening: std.sync.Mutex<Vec<nostr.Relays.Subscription>> = std.sync.Mutex.new(Vec.new_linear())
+    defer close_listening(move listening)
+
+    fn info() -> nostr.nip47.Info fails { Wallet.Error } { request_wallet<nostr.nip47.Info>(held, negotiated, config, .GetInfo)? }
+    fn balance() -> u64 fails { Wallet.Error } {
+        let found = request_wallet<nostr.nip47.Balance>(held, negotiated, config, .GetBalance)?
+        found.balance
+    }
+    fn pay_invoice(payment: nostr.nip47.PayInvoice) -> nostr.nip47.Payment fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Payment>(held, negotiated, config, .PayInvoice(payment.clone()))?
+    }
+    fn pay_keysend(payment: nostr.nip47.PayKeysend) -> nostr.nip47.Payment fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Payment>(held, negotiated, config, .PayKeysend(payment.clone()))?
+    }
+    fn make_invoice(invoice: nostr.nip47.MakeInvoice) -> nostr.nip47.Invoice fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Invoice>(held, negotiated, config, .MakeInvoice(invoice.clone()))?
+    }
+    fn lookup_invoice(lookup: nostr.nip47.LookupInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Transaction>(held, negotiated, config, .LookupInvoice(lookup.clone()))?
+    }
+    fn list_transactions(query: nostr.nip47.ListTransactions) -> Vec<nostr.nip47.Transaction> fails { Wallet.Error } {
+        let found = request_wallet<nostr.nip47.Transactions>(held, negotiated, config, .ListTransactions(query.clone()))?
+        found.transactions.clone()
+    }
+    fn make_hold_invoice(invoice: nostr.nip47.MakeHoldInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Transaction>(held, negotiated, config, .MakeHoldInvoice(invoice.clone()))?
+    }
+    fn cancel_hold_invoice(hold: nostr.nip47.CancelHoldInvoice) fails { Wallet.Error } {
+        let _ = request_wallet<nostr.nip47.Done>(held, negotiated, config, .CancelHoldInvoice(hold.clone()))?
+    }
+    fn settle_hold_invoice(hold: nostr.nip47.SettleHoldInvoice) fails { Wallet.Error } {
+        let _ = request_wallet<nostr.nip47.Done>(held, negotiated, config, .SettleHoldInvoice(hold.clone()))?
+    }
+    fn pay(payment: nostr.nip47.Pay) -> nostr.nip47.Bip321Payment fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Bip321Payment>(held, negotiated, config, .Pay(payment.clone()))?
+    }
+    fn receive(request: nostr.nip47.Receive) -> nostr.nip47.Bip321Uri fails { Wallet.Error } {
+        request_wallet<nostr.nip47.Bip321Uri>(held, negotiated, config, .Receive(request.clone()))?
+    }
+
+    fn open_notifications() -> u64 fails { Wallet.Error } {
+        // A wallet sends each notification in both ciphers; only one of the two is asked for.
+        let kind: nostr.Kind = match wallet_cipher(held, negotiated, config)? {
+            .Nip04 => .WalletConnectNotification
+            .Nip44 => .WalletConnectNotificationNip44V2
+        }
+        let uri = held.with { u => u.duplicate() }
+        defer uri.wipe()
+        let filter = nostr.Filter { authors: .Some([uri.wallet]), kinds: .Some([kind]), limit: .Some(0) }
+        filter.insert_tag(nostr.TagLetter.P, uri.secret.public_key().to_hex())
+        let opened = nostr.Relays.subscribe([filter], .Some(uri.relays)) catch { e => fail unavailable(e) }
+        let id = opened.id()
+        // The closure cannot take the subscription by value, so it takes it out of this slot.
+        let slot: Option<nostr.Relays.Subscription> = .Some(move opened)
+        listening.with { mut all => if std.mem.take(mut slot) is .Some(one) { all.push_linear(move one) } }
+        if move slot is .Some(unused) { unused.close() }
+        id
+    }
+
+    fn next_notification(id: u64, deadline: Option<u64>) -> Option<nostr.nip47.Notification> fails { Wallet.Error } {
+        loop {
+            let next = nostr.Relays.receive(id, deadline) catch { e => fail unavailable(e) }
+            let .Some(update) = move next else { return .None }
+            let .Event { event, .. } = move update else { continue }
+            let uri = held.with { u => u.duplicate() }
+            defer uri.wipe()
+            if event.pubkey != uri.wallet { continue }
+            let notification = nostr.nip47.Notification.parse(uri, event) catch { _ => fail Wallet.Error.BadResponse }
+            return .Some(move notification)
+        }
+    }
+
+    fn close_notifications(id: u64) {
+        let closed: Vec<nostr.Relays.Subscription> = Vec.new_linear()
+        listening.with { mut all =>
+            for i in 0..all.len() {
+                if all[i].id() == id {
+                    match move try all.swap_remove(i) {
+                        .Ok(found) => closed.push_linear(move found)
+                        .Err(_) => {}
+                    }
+                    break
+                }
+            }
+        }
+        closed.drain_with { move subscription => subscription.close() }
+    }
+}
+
+priv fn wipe_connection(move held: std.sync.Mutex<nostr.nip47.Uri>) { held.into_inner().wipe() }
+
+priv fn forget_cipher(move negotiated: std.sync.Mutex<Option<nostr.Cipher>>) { let _ = negotiated.into_inner() }
+
+priv fn close_listening(move listening: std.sync.Mutex<Vec<nostr.Relays.Subscription>>) needs { nostr.Relays } {
+    listening.into_inner().drain_with { move subscription => subscription.close() }
+}
+
+priv fn unavailable(e: nostr.Relays.Error) -> Wallet.Error { .Unavailable { reason: "$e" } }
+
+/// The configured cipher, or else what the wallet's info event says, which is kept.
+priv fn wallet_cipher(held: std.sync.Mutex<nostr.nip47.Uri>, negotiated: std.sync.Mutex<Option<nostr.Cipher>>, config: WalletConfig)
+    -> nostr.Cipher needs { nostr.Relays } fails { Wallet.Error } {
+    if config.cipher is .Some(forced) { return forced }
+    if (negotiated.with { c => c }) is .Some(known) { return known }
+    let (wallet, relays) = held.with { u => (u.wallet, u.relays.clone()) }
+    let filter = nostr.Filter { authors: .Some([wallet]), kinds: .Some([.WalletConnectInfo]), limit: .Some(1) }
+    let events = nostr.Relays.fetch([filter], .Some(relays)) catch { e => fail unavailable(e) }
+    // A wallet that says nothing knows NIP-04 only.
+    let found: nostr.Cipher = .Nip04
+    for event in events {
+        if event.pubkey != wallet { continue }
+        let parsed = try nostr.nip47.InfoEvent.parse(event)
+        let .Ok(info) = move parsed else { continue }
+        found = info.cipher() ?? fail Wallet.Error.UnsupportedEncryption
+        break
+    }
+    negotiated.with { mut c => c = .Some(found) }
+    found
+}
+
+/// Whether the event answers this request: it names the request, which is new every time, so an
+/// old answer cannot pass. The `p` tag is optional.
+priv fn answers_request(response: nostr.Event, request: nostr.EventId, client: nostr.PublicKey) -> bool {
+    if !response.tags.event_ids().contains(request) { return false }
+    let addressed = response.tags.public_keys()
+    addressed.is_empty() || addressed[0] == client
+}
+
+/// Publishes a request and waits for the response to it.
+priv fn request_wallet<T: std.Json + nostr.nip47.Answer>(
+    held: std.sync.Mutex<nostr.nip47.Uri>,
+    negotiated: std.sync.Mutex<Option<nostr.Cipher>>,
+    config: WalletConfig,
+    request: nostr.nip47.Request,
+) -> T needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { Wallet.Error } {
+    let cipher = wallet_cipher(held, negotiated, config)?
+    let method = request.method()
+    let uri = held.with { u => u.duplicate() }
+    defer uri.wipe()
+    let signed: Option<nostr.Event> = try request.sign(uri, cipher)
+    let .Some(event) = move signed else { fail .Unavailable { reason: "the request could not be signed" } }
+    let filter = nostr.Filter { authors: .Some([uri.wallet]), kinds: .Some([.WalletConnectResponse]), limit: .Some(0) }
+    filter.insert_tag(nostr.TagLetter.E, event.id.to_hex())
+    // Listening before the request goes out: responses are ephemeral.
+    let replies = nostr.Relays.subscribe([filter], .Some(uri.relays)) catch { e => fail unavailable(e) }
+    defer replies.close()
+    let receipt = nostr.Relays.publish(event, .Some(uri.relays)) catch { e => fail unavailable(e) }
+    if !may_have_arrived(receipt) { fail .Unavailable { reason: "no relay took the request" } }
+    let deadline = std.sys.Clock.now().saturating_add(config.timeout.ns.to_u64())
+    loop {
+        let found = next_event(replies.id(), deadline) catch { e => fail unavailable(e) }
+        let .Some(response) = move found else { fail .TimedOut }
+        if response.pubkey != uri.wallet || !answers_request(response, event.id, uri.secret.public_key()) { continue }
+        let read = nostr.nip47.Response.parse<T>(uri, response, cipher) catch { _ => fail Wallet.Error.BadResponse }
+        return read.into_result<T>(method) catch {
+            nostr.nip47.Error.Refused(refusal) => fail Wallet.Error.Refused(refusal)
+            _ => fail Wallet.Error.BadResponse
+        }
+    }
+}

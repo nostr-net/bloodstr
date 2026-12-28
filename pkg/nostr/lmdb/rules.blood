@@ -1,0 +1,156 @@
+/// What writing does: the storage rules of NIP-01, NIP-09, NIP-40 and NIP-62.
+namespace nostr.lmdb
+
+/// Removes the event and its index entries. `false` when it is not stored.
+priv fn remove_event(mut w: lmdb.WriteTxn, dbs: Dbs, id: [u8], mut key: std.bytes.Bytes) -> bool
+    fails { lmdb.Error }
+{
+    // A copy, since the pages it lies in change below.
+    let .Some(stored) = w.as_read().get(dbs.events, id)? else { return false }
+    let bytes: Vec<u8> = stored.to_vec()
+    let e = decode_event(bytes)?
+    let _ = w.delete(dbs.events, id)?
+    index_event(mut w, dbs, e, mut key, true)?
+    true
+}
+
+priv fn remove_all(mut w: lmdb.WriteTxn, dbs: Dbs, ids: [nostr.EventId], mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    for id in ids { let _ = remove_event(mut w, dbs, id.bytes, mut key)? }
+}
+
+priv fn store_event(mut w: lmdb.WriteTxn, dbs: Dbs, event: nostr.Event, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    let buffer = std.bytes.Bytes.new()
+    let start = encode_event(event, mut buffer)
+    let bytes: [u8] = buffer.view_of()[start..]
+    w.put(dbs.events, event.id.bytes, bytes)?
+    index_event(mut w, dbs, decode_event(bytes)?, mut key, false)?
+}
+
+/// Removes the versions of a replaceable or addressable event up to `until`.
+priv fn remove_versions(mut w: lmdb.WriteTxn, dbs: Dbs, address: nostr.Address, until: u64, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    let found: Vec<nostr.EventId> = []
+    each_version(w.as_read(), dbs, address, until) { e =>
+        found.push(event_id_of(e))
+        true
+    }?
+    remove_all(mut w, dbs, found.view_of(), mut key)?
+}
+
+/// Whether the stored version wins over `event`: it is newer, or as new with a lower ID (NIP-01).
+priv fn supersedes(t: lmdb.ReadTxn, dbs: Dbs, address: nostr.Address, event: nostr.Event) -> bool
+    fails { lmdb.Error }
+{
+    let found = false
+    each_version(t, dbs, address, std.u64.MAX) { e =>
+        let at = event.created_at.secs
+        found = e.created_at > at || (e.created_at == at && event_id_of(e) < event.id)
+        // The first version is the newest.
+        false
+    }?
+    found
+}
+
+/// Applies a deletion request (NIP-09). `false`, with nothing written, when it names an event or
+/// an address of another author.
+priv fn apply_deletion(mut w: lmdb.WriteTxn, dbs: Dbs, request: nostr.Event, mut key: std.bytes.Bytes) -> bool
+    fails { lmdb.Error }
+{
+    let addresses = request.tags.addresses()
+    for address in addresses { if address.pubkey != request.pubkey { return false } }
+    let known: Vec<nostr.EventId> = []
+    let unknown: Vec<nostr.EventId> = []
+    for id in request.tags.event_ids() {
+        match load(w.as_read(), dbs, id.bytes)? {
+            .Some(e) => {
+                if !std.bytes.eq(pubkey_of(e), request.pubkey.bytes) { return false }
+                // Deleting a deletion request has no effect.
+                if e.kind != nostr.Kind.Deletion.to_u16() { known.push(id) }
+            }
+            // Scoped to the requester, so another author cannot keep the event out.
+            .None => unknown.push(id)
+        }
+    }
+    for id in unknown { mark_deleted_by_author(mut w, dbs, id, request.pubkey, mut key)? }
+    for id in known {
+        mark_deleted(mut w, dbs, id)?
+        let _ = remove_event(mut w, dbs, id.bytes, mut key)?
+    }
+    let until = request.created_at.secs
+    for address in addresses {
+        // Regular kinds have no address, nor has a replaceable kind one with an identifier.
+        let named = if address.kind.is_replaceable() { address.identifier.is_empty() } else { address.kind.is_addressable() }
+        if !named { continue }
+        mark_address_deleted(mut w, dbs, address, until, mut key)?
+        remove_versions(mut w, dbs, address, until, mut key)?
+    }
+    true
+}
+
+/// Records the author as vanished and removes its events and the gift wraps sent to it (NIP-62).
+priv fn vanish(mut w: lmdb.WriteTxn, dbs: Dbs, author: nostr.PublicKey, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    mark_vanished(mut w, dbs, author)?
+    let _ = delete_matching(mut w, dbs, nostr.Filter { authors: .Some([author]) }, mut key)?
+    let wraps = nostr.Filter { kinds: .Some([.GiftWrap]) }
+    wraps.insert_tag(nostr.TagLetter.P, author.to_hex())
+    let _ = delete_matching(mut w, dbs, wraps, mut key)?
+}
+
+/// What an event replaces under. A missing `d` tag reads as an empty identifier; replaceable
+/// kinds have none, whatever their tags say.
+priv fn address_of(event: nostr.Event) -> Option<nostr.Address> {
+    if event.kind.is_replaceable() { return .Some(nostr.Address { kind: event.kind, pubkey: event.pubkey }) }
+    event.address()
+}
+
+priv fn save(mut w: lmdb.WriteTxn, store: State, event: nostr.Event, now: nostr.Timestamp, mut key: std.bytes.Bytes)
+    -> nostr.Store.Outcome
+    fails { lmdb.Error }
+{
+    let dbs = store.dbs
+    let kind = event.kind
+    if load(w.as_read(), dbs, event.id.bytes)?.is_some() { return .Rejected(.Duplicate) }
+    if is_deleted(w.as_read(), dbs, event.id)? { return .Rejected(.Deleted) }
+    // A request for an event that was not stored yet counts once its author is known to match.
+    if store.options.apply_deletions && kind != .Deletion
+        && is_deleted_by_author(w.as_read(), dbs, event.id, event.pubkey, mut key)? {
+        mark_deleted(mut w, dbs, event.id)?
+        return .Rejected(.Deleted)
+    }
+    if is_vanished(w.as_read(), dbs, event.pubkey)? { return .Rejected(.Vanished) }
+    let address = address_of(event)
+    if address is .Some(a) {
+        if address_deleted_at(w.as_read(), dbs, a, mut key)? is .Some(until) && event.created_at.secs <= until {
+            return .Rejected(.Deleted)
+        }
+    }
+    if event.is_expired(now) { return .Rejected(.Expired) }
+    if address is .Some(a) {
+        if supersedes(w.as_read(), dbs, a, event)? { return .Rejected(.Superseded) }
+    }
+    if store.options.apply_deletions && kind == .Deletion {
+        if !apply_deletion(mut w, dbs, event, mut key)? { return .Rejected(.ForeignDeletion) }
+    } else if store.options.apply_vanish_requests && kind == .RequestToVanish
+        && nostr.nip62.applies_to(event.tags, store.options.relay_url) {
+        vanish(mut w, dbs, event.pubkey, mut key)?
+    }
+    if address is .Some(a) { remove_versions(mut w, dbs, a, std.u64.MAX, mut key)? }
+    store_event(mut w, dbs, event, mut key)?
+    .Stored
+}
+
+/// Removes the matching events and answers how many. They are not marked as deleted.
+priv fn delete_matching(mut w: lmdb.WriteTxn, dbs: Dbs, filter: nostr.Filter, mut key: std.bytes.Bytes) -> u64
+    fails { lmdb.Error }
+{
+    let hits = select(w.as_read(), dbs, filter, 0)?
+    for hit in hits { let _ = remove_event(mut w, dbs, hit.id.bytes, mut key)? }
+    hits.len()
+}

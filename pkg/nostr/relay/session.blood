@@ -1,0 +1,129 @@
+/// What the relay remembers about one connection. It travels to a worker with each slow message.
+namespace nostr.relay
+
+/// Challenges a connection may leave unanswered before they are forgotten.
+priv const MAX_CHALLENGES: u64 = 20
+/// How far the `created_at` of an `AUTH` event may be from now, in seconds.
+priv const AUTH_WINDOW_SECS: u64 = 120
+
+priv struct Session {
+    peer: std.sys.SocketAddr
+    /// The key the client authenticated with.
+    public_key: Option<nostr.PublicKey> = .None
+    /// Sent and not yet answered.
+    challenges: Vec<str> = []
+    subscriptions: Vec<Subscription> = []
+    subscription_bytes: u64 = 0
+    syncs: Vec<Sync> = []
+    /// The number of the first publication that the message now handled may not have seen.
+    horizon: u64 = 0
+    messages: ratelimit.Limiter
+    events: ratelimit.Limiter
+    queries: ratelimit.Limiter
+    sync_messages: ratelimit.Limiter
+    auth: ratelimit.Limiter
+}
+
+priv struct Subscription {
+    id: nostr.SubscriptionId
+    /// An `EVENT` frame of this subscription up to the event.
+    prefix: str
+    matchers: Vec<nostr.Filter.Matcher>
+    /// The first publication delivered live; earlier ones were for the stored answer.
+    from: u64
+    /// Length of the `REQ` message.
+    size: u64
+}
+
+/// A NIP-77 reconciliation.
+priv struct Sync {
+    id: nostr.SubscriptionId
+    responder: negentropy.Responder
+    items: u64
+}
+
+priv fn new_session(rates: Rates, peer: std.sys.SocketAddr) -> Session {
+    Session {
+        peer,
+        messages: ratelimit.Limiter.new(rates.messages),
+        events: ratelimit.Limiter.new(rates.events),
+        queries: ratelimit.Limiter.new(rates.queries),
+        sync_messages: ratelimit.Limiter.new(rates.sync_messages),
+        auth: ratelimit.Limiter.new(rates.auth),
+    }
+}
+
+priv fn policy_context(s: Session) -> Policy.Context { Policy.Context { peer: s.peer, public_key: s.public_key } }
+
+/// A new challenge for the client to answer.
+priv fn new_challenge(mut s: Session) -> str needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(16) catch { errno => fail Error.Random { errno } }
+    let challenge = std.enc.hex_str(bytes.view_of())
+    // A client that never answers must not grow the list.
+    if s.challenges.len() > MAX_CHALLENGES { s.challenges.clear() }
+    s.challenges.push(challenge.clone())
+    challenge
+}
+
+/// Authenticates the connection when `event` answers one of its challenges; `.Some` says why not.
+priv fn authenticate(mut s: Session, event: nostr.Event, url: nostr.RelayUrl) -> Option<str>
+    needs { std.sys.Clock } {
+    if event.kind != .Authentication { return .Some("invalid authentication event kind") }
+    let .Some(challenge) = event.tags.value("challenge") else { return .Some("challenge not found") }
+    let answered = challenge.to_owned()
+    if !s.challenges.contains(answered) { return .Some("received invalid challenge") }
+    let now = nostr.Timestamp.now().secs
+    let created = event.created_at.secs
+    let age = if now > created { now - created } else { created - now }
+    if age > AUTH_WINDOW_SECS { return .Some("challenge is too old (max allowed 2 min)") }
+    if (try event.verify()) is .Err(e) { return .Some("$e") }
+    if !nostr.nip42.answers(event, url, answered) { return .Some("invalid authentication event") }
+    // Used up only now, so that a malformed answer leaves the challenge open.
+    s.challenges.retain { c => c != answered }
+    s.public_key = .Some(event.pubkey)
+    .None
+}
+
+priv fn subscription_index(s: Session, id: nostr.SubscriptionId) -> Option<u64> {
+    for i in 0..s.subscriptions.len() {
+        if s.subscriptions[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether a `REQ` of `size` bytes under `id` keeps the connection within `max`; the subscription
+/// it replaces gives its bytes back.
+priv fn subscription_fits(s: Session, id: nostr.SubscriptionId, size: u64, max: u64) -> bool {
+    let replaced: u64 = match subscription_index(s, id) { .Some(i) => s.subscriptions[i].size, .None => 0 }
+    s.subscription_bytes.saturating_sub(replaced).saturating_add(size) <= max
+}
+
+priv fn subscribe(mut s: Session, move subscription: Subscription) {
+    unsubscribe(mut s, subscription.id)
+    s.subscription_bytes = s.subscription_bytes.saturating_add(subscription.size)
+    s.subscriptions.push(subscription)
+}
+
+priv fn unsubscribe(mut s: Session, id: nostr.SubscriptionId) {
+    if subscription_index(s, id) is .Some(i) {
+        s.subscription_bytes = s.subscription_bytes.saturating_sub(s.subscriptions[i].size)
+        s.subscriptions.retain { other => other.id != id }
+    }
+}
+
+/// Ends every subscription and hands them over.
+priv fn end_subscriptions(mut s: Session) -> Vec<Subscription> {
+    s.subscription_bytes = 0
+    std.mem.replace(mut s.subscriptions, [])
+}
+
+priv fn sync_index(s: Session, id: nostr.SubscriptionId) -> Option<u64> {
+    for i in 0..s.syncs.len() {
+        if s.syncs[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn end_sync(mut s: Session, id: nostr.SubscriptionId) {
+    s.syncs.retain { other => other.id != id }
+}

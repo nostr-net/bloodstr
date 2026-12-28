@@ -1,0 +1,292 @@
+/// What the messages of a relay do to its connection.
+namespace nostr.client
+
+/// IDs of events whose signature was already checked, so that an event several relays send is
+/// checked once.
+priv const VERIFIED_EVENTS: u64 = 128_000
+
+priv fn new_verified() -> std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>> {
+    let verified = cache.Lru.new<nostr.EventId, nostr.Signature>(VERIFIED_EVENTS) catch {
+        cache.Error.InvalidConfig => assert false
+    }
+    std.sync.Mutex.new(move verified)
+}
+
+/// Whether the ID and the signature of `event` are right. Only checked events enter the cache.
+priv fn is_authentic(verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>, event: nostr.Event) -> bool {
+    // The ID does not cover the signature, so both have to match.
+    let known: Option<nostr.Signature> = verified.with { mut c => c.get(event.id) }
+    if known == .Some(event.sig) {
+        return nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content) == event.id
+    }
+    if (try event.verify()) is .Err(_) { return false }
+    verified.with { mut c => let _ = c.put(event.id, event.sig) }
+    true
+}
+
+/// One text message of the relay.
+priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>)
+    needs { Admission, nostr.Outbox, std.Log } {
+    r.stats.bytes_received += text.len()
+    r.changed = true
+    if text.len() > r.settings.limits.max_message_bytes {
+        log_relay(.Error, r.url, "Dropped a message that is too large.")
+        return
+    }
+    if std.Log.enabled(.Debug, LOG) { log_relay(.Debug, r.url, "Received a message.", text) }
+    let message: nostr.RelayMessage = match move try std.json.decode<nostr.RelayMessage>(text.trim()) {
+        .Ok(message) => message
+        .Err(e) => {
+            if std.Log.enabled(.Error, LOG) { log_relay(.Error, r.url, "Dropped a message that cannot be read.", "$e") }
+            return
+        }
+    }
+    match move message {
+        .Event { subscription_id, event } => on_event(mut r, subscription_id.as_str(), move event, at, verified)
+        .Eose { subscription_id, .. } => on_eose(mut r, subscription_id.as_str())
+        .Ok { event_id, accepted, message } => on_ok(mut r, event_id, accepted, message, now)
+        .Closed { subscription_id, message } => on_closed(mut r, subscription_id.as_str(), message, now)
+        .Auth { challenge } => {
+            // A new challenge replaces the previous one and reopens the question (NIP-42).
+            r.challenge = .Some(challenge.clone())
+            r.anonymous = false
+        }
+        .Count { subscription_id, count } => {
+            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Count {
+                let key = r.key
+                reply(mut r, r.requests[i].ticket, .Count { from: key, count })
+                queue_frame(mut r, close_frame(r.requests[i]))
+                r.requests.retain { q => q.id != subscription_id.as_str() }
+            }
+        }
+        .NegMsg { subscription_id, message } => {
+            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. }
+                && r.requests[i].expected > 0 {
+                r.requests[i].expected -= 1
+                let key = r.key
+                reply(mut r, r.requests[i].ticket, .Negentropy { from: key, message: message.clone() })
+            }
+        }
+        .NegErr { subscription_id, message } => {
+            if find_request(r, subscription_id.as_str()) is .Some(i) && r.requests[i].mode is .Sync { .. } {
+                end_request(mut r, i, .Some(nostr.Relays.Refusal.rejected(message)))
+            }
+        }
+        .Notice(notice) => {
+            log_relay(.Warn, r.url, "Notice from the relay.", notice)
+            // A relay without NIP-77 answers `NEG-OPEN` with a notice.
+            let key = r.key
+            for i in 0..r.requests.len() {
+                if r.requests[i].mode is .Sync { .. } { reply(mut r, r.requests[i].ticket, .Notice { from: key, message: notice.clone() }) }
+            }
+        }
+    }
+}
+
+priv fn too_large(limits: Limits, event: nostr.Event) -> bool {
+    let max_tags = if event.kind == .FollowList { limits.max_follow_list_tags } else { limits.max_tags }
+    if max_tags is .Some(max) && event.tags.len() > max { return true }
+    if limits.max_event_bytes is .Some(max) && std.json.encode(event).len() > max { return true }
+    false
+}
+
+/// Whether the event answers the request: it matches a filter and, until `EOSE`, stays within the
+/// limit of a single filter.
+priv fn fits(mut q: Request, event: nostr.Event) -> bool {
+    if !q.eose && q.filters.len() == 1 && q.filters[0].limit is .Some(limit) && q.received > limit { return false }
+    for matcher in q.matchers {
+        if matcher.matches(event) { return true }
+    }
+    false
+}
+
+priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Timestamp,
+    verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>) needs { Admission, nostr.Outbox, std.Log } {
+    let .Some(i) = find_request(r, id) else { return }
+    // A count or a reconciliation is no subscription: nothing was asked for that could answer it.
+    if !(r.requests[i].mode is .Live | .Stored { .. }) { return }
+    if too_large(r.settings.limits, event) {
+        log_relay(.Error, r.url, "Dropped an event that is too large.")
+        return
+    }
+    r.requests[i].received += 1
+    if r.settings.filter_check != .Trust {
+        if !fits(mut r.requests[i], event) {
+            log_relay(.Warn, r.url, "The relay sent an event its subscription did not ask for.")
+            if r.settings.filter_check == .Ban { stop(mut r, .Banned, "banned") }
+            return
+        }
+    }
+    if event.is_expired(at) || !is_authentic(verified, event) {
+        log_relay(.Warn, r.url, "Dropped an expired or forged event.")
+        return
+    }
+    if !Admission.event(r.url, event) { return }
+    // A fetch takes each event once, however often the relay sends it.
+    if r.requests[i].mode is .Stored { .. } {
+        if r.requests[i].accepted.contains(event.id) { return }
+        r.requests[i].accepted.insert(event.id, ())
+    }
+    if (try nostr.Outbox.learn(event, .Some(r.url.clone()))) is .Err(e) && std.Log.enabled(.Error, LOG) {
+        log_relay(.Error, r.url, "The outbox cannot learn from an event.", "$e")
+    }
+    let key = r.key
+    reply(mut r, r.requests[i].ticket, .Event { from: key, event: move event })
+    // One more than the fetch takes, so that it sees it was too many.
+    if r.requests[i].mode is .Stored { limit } && limit < r.requests[i].accepted.len() {
+        queue_frame(mut r, close_frame(r.requests[i]))
+        end_request(mut r, i, .None)
+    }
+}
+
+priv fn on_eose(mut r: Relay, id: str) {
+    let .Some(i) = find_request(r, id) else { return }
+    match r.requests[i].mode {
+        .Live => {
+            r.requests[i].eose = true
+            let key = r.key
+            reply(mut r, r.requests[i].ticket, .Eose { from: key })
+        }
+        .Stored { .. } => {
+            queue_frame(mut r, close_frame(r.requests[i]))
+            end_request(mut r, i, .None, true)
+        }
+        .Count | .Sync { .. } => {}
+    }
+}
+
+priv fn on_ok(mut r: Relay, event_id: nostr.EventId, accepted: bool, message: str, now: u64) needs { std.Log } {
+    if r.awaiting is .Some((awaited, _)) && awaited == event_id {
+        r.awaiting = .None
+        if accepted {
+            r.authenticated = true
+            log_relay(.Info, r.url, "Authenticated.")
+            resend_waiting(mut r, now)
+        } else {
+            authentication_failed(mut r, message)
+        }
+        return
+    }
+    let found: Option<u64> = publishing_of(r, event_id)
+    let .Some(i) = found else { return }
+    if accepted {
+        end_publishing(mut r, i, .None)
+    } else if nostr.RelayMessage.Prefix.parse(message) is .Some(.AuthRequired) && r.publishing[i].retry is .First && !r.anonymous {
+        if r.authenticated {
+            r.publishing[i].retry = .Retried
+            send_publishing(mut r, i)
+        } else {
+            r.publishing[i].retry = .Waiting { until: now.saturating_add(r.settings.auth_timeout), message: message.clone() }
+            r.publishing[i].sent = false
+        }
+    } else {
+        end_publishing(mut r, i, .Some(nostr.Relays.Refusal.rejected(message)))
+    }
+}
+
+/// The first publication of the event that was sent and not answered: relays answer in order, and
+/// one that waits for an authentication has had its answer.
+priv fn publishing_of(r: Relay, event_id: nostr.EventId) -> Option<u64> {
+    for i in 0..r.publishing.len() {
+        if r.publishing[i].event_id == event_id && r.publishing[i].sent { return .Some(i) }
+    }
+    .None
+}
+
+priv fn on_closed(mut r: Relay, id: str, message: str, now: u64) needs { std.Log } {
+    let .Some(i) = find_request(r, id) else { return }
+    let prefix = nostr.RelayMessage.Prefix.parse(message)
+    let live = r.requests[i].mode is .Live
+    match prefix {
+        .Some(.AuthRequired) if r.requests[i].retry is .First && !r.anonymous => {
+            r.requests[i].sent = false
+            if r.authenticated {
+                r.requests[i].retry = .Retried
+                send_request(mut r, i)
+            } else {
+                r.requests[i].retry = .Waiting { until: now.saturating_add(r.settings.auth_timeout), message: message.clone() }
+            }
+        }
+        // Asked again on the next connection.
+        .Some(.RateLimited) if live => {
+            r.requests[i].sent = false
+            let key = r.key
+            reply(mut r, r.requests[i].ticket, .Unavailable { from: key })
+        }
+        _ => {
+            // Without a prefix it is no error: the relay has nothing more for a finite request.
+            let done = prefix is .None && r.requests[i].mode is .Stored { .. }
+            let refusal: Option<nostr.Relays.Refusal> = if done { .None } else { .Some(nostr.Relays.Refusal.rejected(message)) }
+            log_relay(.Debug, r.url, "The relay closed a subscription.", message)
+            end_request(mut r, i, move refusal)
+        }
+    }
+}
+
+/// Sends again what was refused as `auth-required`.
+priv fn resend_waiting(mut r: Relay, now: u64) {
+    for i in 0..r.requests.len() {
+        if r.requests[i].retry is .Waiting { .. } {
+            r.requests[i].retry = .Retried
+            if r.requests[i].mode is .Stored { .. } | .Count { r.requests[i].deadline = deadline_after(now, r.settings.fetch_timeout) }
+            send_request(mut r, i)
+        }
+    }
+    for i in 0..r.publishing.len() {
+        if r.publishing[i].retry is .Waiting { .. } {
+            r.publishing[i].retry = .Retried
+            r.publishing[i].deadline = deadline_after(now, r.settings.publish_timeout)
+            send_publishing(mut r, i)
+        }
+    }
+}
+
+/// Refuses what waits for an authentication that will not come, with the relay's words.
+priv fn authentication_failed(mut r: Relay, detail: str) needs { std.Log } {
+    log_relay(.Error, r.url, "Cannot authenticate.", detail)
+    r.anonymous = true
+    let i: u64 = 0
+    while i < r.publishing.len() {
+        if r.publishing[i].retry is .Waiting { message, .. } {
+            end_publishing(mut r, i, .Some(nostr.Relays.Refusal.rejected(message)))
+        } else {
+            i += 1
+        }
+    }
+    let j: u64 = 0
+    while j < r.requests.len() {
+        if r.requests[j].retry is .Waiting { message, .. } {
+            end_request(mut r, j, .Some(nostr.Relays.Refusal.rejected(message)))
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// The signed answer to the challenge being signed.
+priv fn signed(mut r: Relay, move event: Option<nostr.Event>, now: u64) needs { std.Log } {
+    let asked: Option<str> = std.mem.replace(mut r.signing, .None)
+    let .Some(challenge) = asked else { return }
+    // A newer challenge is waiting: this signature answers nothing.
+    if r.status != .Connected || r.challenge is .Some(_) { return }
+    match move event {
+        .None => authentication_failed(mut r, "no authentication for this relay")
+        .Some(answer) => {
+            if !nostr.nip42.answers(answer, r.url, challenge) {
+                authentication_failed(mut r, "the signed event does not answer the challenge")
+                return
+            }
+            r.awaiting = .Some((answer.id, now.saturating_add(r.settings.auth_timeout)))
+            r.authenticated = false
+            queue_frame(mut r, std.json.encode(nostr.ClientMessage.Auth(move answer)))
+        }
+    }
+}
+
+/// The challenge to hand to [[Admission.authenticate]], one at a time.
+priv fn take_challenge(mut r: Relay) -> Option<str> {
+    if r.status != .Connected || r.signing is .Some(_) || r.awaiting is .Some(_) { return .None }
+    let challenge: Option<str> = std.mem.replace(mut r.challenge, .None)
+    if challenge is .Some(text) { r.signing = .Some(text.clone()) }
+    challenge
+}

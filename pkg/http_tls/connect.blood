@@ -1,0 +1,223 @@
+/// New connections: resolving, dialing and the TLS handshakes.
+namespace http_tls
+
+priv fn dial_one(addr: str, port: u16, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let text: str = if addr.contains(":") && !addr.starts_with("[") { "[$addr]:$port" } else { "$addr:$port" }
+    let target: std.sys.SocketAddr = try {
+        std.sys.SocketAddr.parse(text)?
+    } catch { std.Malformed { .. } => fail Fault.Connect { detail: "unusable address $addr" } }
+    if expired(deadline) { fail Fault.Timeout { phase: .Connect } }
+    let started: std.os.TcpConnectStart = try {
+        std.sys.Net.connect_start(target)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Connect { detail: "$addr: $kind" },
+    }
+    match move started {
+        .Connected { fd } => fd,
+        .InProgress { fd } => {
+            try {
+                wait_ready(fd.borrow(), .Writable, deadline, .Connect)?
+                finish_connect(fd, addr)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                }
+            }
+            fd
+        }
+    }
+}
+
+priv fn finish_connect(fd: std.os.Fd, addr: str) needs { std.sys.Net } fails { Fault } {
+    try { std.sys.Net.connect_finish(fd)? } catch {
+        std.sys.IoError { kind, .. } => fail Fault.Connect { detail: "$addr: $kind" },
+    }
+}
+
+/// A socket to the first address that answers.
+priv fn dial(addrs: Vec<str>, port: u16, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let last: str = "no address"
+    for i in 0..addrs.len() {
+        try {
+            return dial_one(addrs[i], port, deadline)?
+        } catch {
+            Fault.Connect { detail } => { last = detail.clone() }
+            e => fail e
+        }
+    }
+    fail Fault.Connect { detail: last }
+}
+
+priv fn random32() -> [u8; 32] needs { std.sys.Random } fails { Fault } {
+    let bytes: std.bytes.Bytes = try {
+        std.bytes.Bytes.from_vec(std.sys.Random.bytes(32)?)
+    } catch { std.os.Errno { .. } => fail Fault.Tls { kind: .Handshake, detail: "no random bytes" } }
+    let out: [u8; 32] = tls.array32(bytes.view_of())
+    bytes.zeroize()
+    out
+}
+
+priv fn cert_fault(fault: tls.CertError) -> Fault {
+    let kind: http.TlsErrorKind = match fault {
+        tls.CertError.UnknownIssuer => .UnknownCa
+        tls.CertError.NameMismatch | tls.CertError.NameConstraints => .HostnameMismatch
+        tls.CertError.Expired | tls.CertError.NotYetValid => .Expired
+        _ => .BadCert
+    }
+    Fault.Tls { kind, detail: "certificate refused: $fault" }
+}
+
+/// A TLS 1.3 failure as a fault. A certificate fault keeps its kind.
+priv fn fault13(e: tls.Error) -> Fault {
+    match e {
+        tls.Error.Cert { fault, .. } => cert_fault(fault)
+        tls.Error.Alert { code, .. } => Fault.Tls { kind: .Handshake, detail: "TLS alert $code" }
+        tls.Error.Truncated { .. } => Fault.Tls { kind: .Closed, detail: "connection ended without close_notify" }
+        tls.Error.Protocol { rule, .. } => Fault.Tls { kind: .Protocol, detail: "$rule" }
+        tls.Error.Io { fault } => io_fault(fault)
+    }
+}
+
+priv fn fault12(e: tls12.Error) -> Fault {
+    match e {
+        tls12.Error.Cert { fault, .. } => cert_fault(fault)
+        tls12.Error.Alert { code } => Fault.Tls { kind: .Handshake, detail: "TLS alert $code" }
+        tls12.Error.Protocol { rule } => Fault.Tls { kind: .Protocol, detail: "$rule" }
+        tls12.Error.Truncated | tls12.Error.Closed => Fault.Tls { kind: .Closed, detail: "$e" }
+        tls12.Error.Timeout => Fault.Timeout { phase: .Connect }
+        tls12.Error.Cancelled => Fault.Cancelled
+        tls12.Error.InvalidAlpn { .. } | tls12.Error.Random => Fault.Tls { kind: .Handshake, detail: "$e" }
+        tls12.Error.Io { fault } => io_fault(fault)
+    }
+}
+
+priv enum Tls13 {
+    Open { stream: tls.io.Stream }
+    Old
+}
+
+priv fn handshake13(move fd: std.os.Fd, roots: std.sync.Shared<tls.TrustStore>, name: tls.ServerName, deadline: Option<u64>) -> Tls13
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let seed: [u8; 32] = try {
+        random32()?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let client: tls.Client = tls.Client.from_shared(name.clone(), std.sync.Shared.share(roots), ["http/1.1"], [])
+    let initial: tls.io.Handshake = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    loop (hs: tls.io.Handshake = initial) {
+        let drive: tls.io.Drive = try {
+            hs.advance()?
+        } catch {
+            e => {
+                if tls12.is_version_refusal(e) { return Tls13.Old }
+                fail fault13(e)
+            }
+        }
+        match drive {
+            tls.io.Drive.Open { stream } => return Tls13.Open { stream }
+            tls.io.Drive.Waiting { hs: next } => {
+                try {
+                    wait_ready(next.borrow_fd(), if next.wants_write() { .Writable } else { .Readable }, deadline, .Connect)?
+                } catch {
+                    e => {
+                        next.close()
+                        fail e
+                    }
+                }
+                continue(next)
+            }
+        }
+    }
+}
+
+priv fn connect12(move fd: std.os.Fd, name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, deadline: Option<u64>) -> tls12.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { tls12.Error } {
+    let left = remaining(deadline)
+    // The callback that lends the store cannot move captured values, only take them out.
+    let lent: Option<(std.os.Fd, tls.ServerName)> = .Some((fd, name.clone()))
+    let connected: Option<Result<tls12.Stream, tls12.Error>> = std.sync.Shared.with(roots) { store =>
+        match move std.mem.replace(mut lent, .None) {
+            .Some((socket, server)) => .Some(try tls12.connect(move socket, move server, store, alpn: ["http/1.1"], timeout: left)),
+            .None => .None,
+        }
+    }
+    if move lent is .Some((unused, _)) { std.sys.Net.close_quiet(move unused) }
+    let .Some(result) = connected else { fail tls12.Error.Closed }
+    match move result {
+        .Ok(stream) => stream,
+        .Err(e) => fail e,
+    }
+}
+
+/// A handle on the trust anchors, loading the system's if the layer was given none.
+priv fn anchors(state: std.sync.Mutex<State>) -> std.sync.Shared<tls.TrustStore> needs { std.sys.TlsRoots } fails { Fault } {
+    let held: Option<std.sync.Shared<tls.TrustStore>> = std.sync.Mutex.with(state, |mut s: State| -> Option<std.sync.Shared<tls.TrustStore>> {
+        match s.roots {
+            .Some(roots) => .Some(std.sync.Shared.share(roots)),
+            .None => .None,
+        }
+    })
+    if move held is .Some(roots) { return roots }
+    let loaded: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+        e => fail Fault.Tls { kind: .BadCert, detail: "cannot load system roots: $e" }
+    }
+    let shared = std.sync.Shared.new(move loaded)
+    let out = std.sync.Shared.share(shared)
+    let lost: Option<std.sync.Shared<tls.TrustStore>> = std.sync.Mutex.with(state, |mut s: State| -> Option<std.sync.Shared<tls.TrustStore>> {
+        std.mem.replace(mut s.roots, .Some(shared))
+    })
+    // Another task loaded them at the same time.
+    if move lost is .Some(other) { std.sync.Shared.release(move other) }
+    out
+}
+
+/// A new connection to `url`'s origin. An origin that once needed TLS 1.2 is tried with it at
+/// once; `tls12`'s downgrade sentinel check sends it back to 1.3 if it can do better.
+priv fn connect(state: std.sync.Mutex<State>, url: http.Url, origin: str, deadline: Option<u64>) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fault } {
+    let addrs: Vec<str> = try {
+        http.HostLookup.resolve(url.host)?
+    } catch { _ => fail Fault.Dns { host: url.host.clone() } }
+    if expired(deadline) { fail Fault.Timeout { phase: .Connect } }
+    if url.scheme is http.Scheme.Http { return Wire.Plain { fd: dial(addrs, url.port, deadline)? } }
+    let name: tls.ServerName = try {
+        tls.ServerName.parse(url.host)?
+    } catch { tls.BadServerName { .. } => fail Fault.Url { detail: "invalid host ${url.host}" } }
+    let roots = anchors(state)?
+    let wire: Result<Wire, Fault> = try connect_tls(state, addrs, url.port, origin, name, roots, deadline)
+    std.sync.Shared.release(move roots)
+    wire?
+}
+
+priv fn connect_tls(state: std.sync.Mutex<State>, addrs: Vec<str>, port: u16, origin: str, name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, deadline: Option<u64>) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Fault } {
+    if remembers(state, origin) {
+        let fd: std.os.Fd = dial(addrs, port, deadline)?
+        try {
+            return Wire.Tls12 { stream: connect12(move fd, name, roots, deadline)? }
+        } catch {
+            e => {
+                if !(e == tls12.Error.Protocol(.Downgrade) || e == tls12.Error.Alert(70)) { fail fault12(e) }
+                forget(state, origin)
+            }
+        }
+    }
+    match handshake13(dial(addrs, port, deadline)?, roots, name, deadline)? {
+        Tls13.Open { stream } => Wire.Tls13 { stream }
+        Tls13.Old => {
+            let fd: std.os.Fd = dial(addrs, port, deadline)?
+            let stream: tls12.Stream = try {
+                connect12(move fd, name, roots, deadline)?
+            } catch { e => fail fault12(e) }
+            // Remembered only once a certificate has been verified over 1.2.
+            remember(state, origin)
+            Wire.Tls12 { stream }
+        }
+    }
+}

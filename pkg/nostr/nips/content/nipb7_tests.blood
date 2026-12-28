@@ -1,0 +1,28 @@
+namespace nostr.nipb7
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a server list is written as normalized server tags" {
+    let list: Vec<nostr.Url> = [nostr.Url.parse("https://a.example.com")?, nostr.Url.parse("https://b.example.com/x")?]
+    let draft = server_list(list)
+    assert draft.kind == .BlossomServerList
+    assert draft.tags == nostr.Tags.from_rows([["server", "https://a.example.com/"], ["server", "https://b.example.com/x"]])?
+    assert servers(event_of(draft))? == list
+}
+
+test "server tags that are no URL are skipped" {
+    let tags = nostr.Tags.from_rows([["server", "nope"], ["server"], ["server", "https://blossom.example.com/"]])?
+    let expected: Vec<nostr.Url> = [nostr.Url.parse("https://blossom.example.com")?]
+    assert servers(event_of(nostr.Draft { kind: .BlossomServerList, tags }))? == expected
+    assert (try servers(event_of(nostr.Draft { kind: .TextNote }))) is .Err(.WrongKind { .. })
+}

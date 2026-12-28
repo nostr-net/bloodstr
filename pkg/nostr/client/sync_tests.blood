@@ -1,0 +1,671 @@
+/// NIP-77: reconciling the program's store with relays.
+namespace nostr.client
+
+/// Saves `n` notes of `keys` to the store and gives them back.
+priv fn save_notes(keys: nostr.Keys, name: str, n: u64) -> Vec<nostr.Event>
+    needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let out: Vec<nostr.Event> = []
+    for i in 0..n {
+        let event = note(keys, "$name $i")?
+        let _ = nostr.Store.save(event)?
+        out.push(event)
+    }
+    out
+}
+
+/// Gives the relay at `text` `n` notes of `keys`.
+priv fn relay_notes(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, keys: nostr.Keys, name: str, n: u64)
+    -> Vec<nostr.Event> needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let out: Vec<nostr.Event> = []
+    for i in 0..n {
+        let event = note(keys, "$name $i")?
+        keep_event(net, text, event)?
+        out.push(event)
+    }
+    out
+}
+
+priv fn sorted(ids: [nostr.EventId]) -> Vec<str> {
+    let out: Vec<str> = ["$id" for id in ids]
+    out.sort()
+    out
+}
+
+priv fn ids_of(events: [nostr.Event]) -> Vec<str> { sorted([e.id for e in events]) }
+
+priv fn count_stored() -> u64 needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.count(nostr.Filter {})?
+}
+
+/// A network of one relay that has three notes while the store has two others, and one both have.
+priv fn differing_sides(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, keys: nostr.Keys) -> (Vec<nostr.Event>, Vec<nostr.Event>)
+    needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let shared = save_notes(keys, "shared", 1)?
+    keep_event(net, A, shared[0].clone())?
+    let ours = save_notes(keys, "ours", 2)?
+    let theirs = relay_notes(net, A, keys, "theirs", 3)?
+    (ours, theirs)
+}
+
+test "syncing down fetches what only the relay has" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let (ours, theirs) = differing_sides(net, keys)?
+            run(relays: [A]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert sorted(report.local.view_of()) == ids_of(ours.view_of())
+                assert sorted(report.remote.view_of()) == ids_of(theirs.view_of())
+                assert sorted(report.received.view_of()) == ids_of(theirs.view_of())
+                assert report.sent.is_empty()
+                assert report.failed.is_empty()
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"NEG-CLOSE\"")? == 1
+                assert count_frames(net, A, "[\"EVENT\"")? == 0
+            }?
+            assert count_stored()? == 6
+        }
+    }
+}
+
+test "syncing up publishes what only the store has" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let (ours, _) = differing_sides(net, keys)?
+            run(relays: [A]) { client =>
+                let report = client.sync(kind_filter(.TextNote), direction: .Up)?
+                assert sorted(report.sent.view_of()) == ids_of(ours.view_of())
+                assert report.received.is_empty()
+                assert report.failed.is_empty()
+                assert count_frames(net, A, "[\"EVENT\"")? == 2
+                assert count_frames(net, A, "[\"REQ\"")? == 0
+            }?
+            assert count_stored()? == 3
+        }
+    }
+}
+
+test "syncing both ways moves everything, and comparing moves nothing" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let (ours, theirs) = differing_sides(net, keys)?
+            run(relays: [A]) { client =>
+                let compared = client.sync(kind_filter(.TextNote), direction: .Compare)?
+                assert sorted(compared.local.view_of()) == ids_of(ours.view_of())
+                assert sorted(compared.remote.view_of()) == ids_of(theirs.view_of())
+                assert compared.sent.is_empty() && compared.received.is_empty()
+                assert count_frames(net, A, "[\"EVENT\"")? == 0
+                let both = client.sync(kind_filter(.TextNote), direction: .Both)?
+                assert both.sent.len() == 2 && both.received.len() == 3
+                let again = client.sync(kind_filter(.TextNote), direction: .Both)?
+                assert again.local.is_empty() && again.remote.is_empty()
+            }?
+            assert count_stored()? == 6
+        }
+    }
+}
+
+test "what only the relay has is asked for in batches, one at a time" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 250)?
+            run(relays: [A]) { client =>
+                let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(256)
+                defer progress.release()
+                let report = client.sync(kind_filter(.TextNote), progress: .Some(progress))?
+                assert report.received.len() == 250
+                assert count_frames(net, A, "[\"REQ\"")? == 3
+                let last: SyncProgress = SyncProgress {}
+                while progress.try_recv() is .Ok(update) {
+                    assert update.done >= last.done && update.total >= update.done
+                    last = update
+                }
+                assert last == SyncProgress { total: 250, done: 250 }
+            }?
+        }
+    }
+}
+
+test "a download the relay closes without a word is complete once everything arrived" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 3)?
+            script(net, A) { mut r => r.download_end = .Some("") }?
+            run(relays: [A]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert report.received.len() == 3
+                assert report.failed.is_empty()
+            }?
+        }
+    }
+}
+
+/// What a sync reports of a relay that answers downloads as `end` and `withholds` say, after
+/// `good` batches.
+priv fn download_failure(end: str, withholds: bool, good: u64, notes: u64) -> (u64, Vec<str>)
+    needs { std.tasks.Tasks, Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nostr.Store, std.sim.ClockCtrl }
+    fails { nostr.Error, Error } {
+    let net = new_net([A])?
+    defer close_net(move net)
+    provide { Transport.Fake(net.share()) } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let _ = relay_notes(net, A, keys, "theirs", notes)?
+        script(net, A) { mut r =>
+            r.download_end = .Some(end.clone())
+            r.withholds = withholds
+            r.good_downloads = good
+        }?
+        run(relays: [A]) { client =>
+            let report = client.sync(kind_filter(.TextNote))?
+            (report.received.len(), ["${f.refusal}" for f in report.failed])
+        }?
+    }
+}
+
+test "a download closed before all its events arrived fails the relay" {
+    provide { Virtual } {
+        set_date()
+        provide { nostr.Store.Memory } {
+            assert download_failure("", true, 0, 3)?
+                == (0, ["the relay refused: the download was closed before all requested events arrived"])
+        }
+    }
+}
+
+test "a download closed with an error fails the relay even when everything arrived" {
+    provide { Virtual } {
+        set_date()
+        provide { nostr.Store.Memory } {
+            assert download_failure("error: shutting down", false, 0, 3)? == (3, ["the relay refused: error: shutting down"])
+        }
+    }
+}
+
+test "a rejected later batch keeps what the earlier one brought" {
+    provide { Virtual } {
+        set_date()
+        provide { nostr.Store.Memory } {
+            assert download_failure("error: too much", true, 1, 150)? == (100, ["the relay refused: error: too much"])
+            assert count_stored()? == 100
+        }
+    }
+}
+
+test "a relay that does not speak NIP-77 fails at once" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.negentropy_notice = "ERROR: negentropy error: negentropy query missing elements" }?
+        script(net, B) { mut r => r.refuse_requests = "blocked: no negentropy here" }?
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A, B]) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                let started = now()
+                let report = client.sync(kind_filter(.TextNote))?
+                let failures: Vec<str> = ["${f.relay} ${f.refusal}" for f in report.failed]
+                failures.sort()
+                assert failures == [
+                    "wss://a.example the relay refused: negentropy not supported: ERROR: negentropy error: negentropy query missing elements",
+                    "wss://b.example the relay refused: blocked: no negentropy here",
+                ]
+                assert now() - started < 1_000_000_000
+            }?
+        }
+    }
+}
+
+test "a failed relay keeps none of the others from syncing" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 3)?
+            script(net, B) { mut r => r.refuse_requests = "blocked: no" }?
+            run(relays: [A, B]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert report.received.len() == 3
+                assert [f.relay.clone() for f in report.failed] == [url(B)?]
+            }?
+        }
+    }
+}
+
+test "syncing with no relay to ask is an error" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A]) { client =>
+                let refused = try { client.sync(kind_filter(.TextNote), to: .Some([]))? }
+                assert refused is .Err(.NoRelays)
+            }?
+        }
+    }
+}
+
+/// What a relay does besides answering.
+priv enum Meddling {
+    /// A `NOTICE` every tenth of a second, for the first minute.
+    Chatter
+    /// Reads and answers nothing after `NEG-OPEN`, and hangs up at the first frame with `verb`.
+    Cut { verb: str }
+    /// Loses its events once it answered `NEG-OPEN`.
+    Forget
+}
+
+priv fn has_frame(r: FakeRelay, verb: str) -> bool {
+    for frame in r.received { if frame.starts_with("[\"$verb\"") { return true } }
+    false
+}
+
+priv fn meddle(mut r: FakeRelay, how: Meddling, at: u64) {
+    match how {
+        .Chatter => if at < 60_000_000_000 {
+            for i in 0..r.links.len() { r.links[i].pipe.deliver(.Text(frame(.Notice("still here")))) }
+        }
+        .Cut { verb } => {
+            if !has_frame(r, "NEG-OPEN") { return }
+            r.silent = true
+            // Only the first connection, so that the next one stays.
+            if r.opened == 1 && has_frame(r, verb) {
+                for i in 0..r.links.len() { r.links[i].pipe.end(.Closed) }
+            }
+        }
+        .Forget => if has_frame(r, "NEG-OPEN") { r.events.clear() }
+    }
+}
+
+/// The network around it, in which the first relay meddles.
+priv layer Transport.Meddled(move net: std.sync.Shared<std.sync.Mutex<FakeNet>>, move how: Meddling): Transport
+    needs { Transport, std.sys.Clock, std.sim.ClockCtrl } {
+    defer close_net(move net)
+
+    fn turn(timeout: std.time.Duration) {
+        let at = std.sys.Clock.now()
+        net.with_mutex { mut n => meddle(mut n.relays[0], how, at) }
+        // A talking relay leaves the network no quiet turn to pass the time in.
+        if how is .Chatter { std.sim.ClockCtrl.advance(100_000_000) }
+        Transport.turn(timeout)
+    }
+    ..
+}
+
+priv fn failures_of(report: SyncReport) -> Vec<str> {
+    let out: Vec<str> = ["${f.relay} ${f.refusal}" for f in report.failed]
+    out.sort()
+    out
+}
+
+test "every relay that lacks an event gets it" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let ours = save_notes(keys, "ours", 2)?
+            run(relays: [A, B]) { client =>
+                let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                defer progress.release()
+                let report = client.sync(kind_filter(.TextNote), direction: .Up, progress: .Some(progress))?
+                assert count_frames(net, A, "[\"EVENT\"")? == 2
+                assert count_frames(net, B, "[\"EVENT\"")? == 2
+                assert sorted(report.local.view_of()) == ids_of(ours.view_of())
+                assert sorted(report.sent.view_of()) == ids_of(ours.view_of())
+                assert report.failed.is_empty()
+                let last = SyncProgress {}
+                while progress.try_recv() is .Ok(update) { last = update }
+                assert last == SyncProgress { total: 4, done: 4 }
+            }?
+        }
+    }
+}
+
+test "what a failing relay was asked for is asked of the others" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, A) { mut r =>
+            r.download_end = .Some("error: broken")
+            r.withholds = true
+        }?
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            for event in relay_notes(net, A, keys, "theirs", 3)? { keep_event(net, B, event)? }
+            run(relays: [A, B]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert report.received.len() == 3
+                assert failures_of(report) == ["wss://a.example the relay refused: error: broken"]
+            }?
+            assert count_stored()? == 3
+        }
+    }
+}
+
+test "an event one relay delivered is not asked of another" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let theirs = relay_notes(net, A, keys, "theirs", 3)?
+            for event in theirs { keep_event(net, B, event)? }
+            run(relays: [A, B]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert sorted(report.remote.view_of()) == ids_of(theirs.view_of())
+                assert sorted(report.received.view_of()) == ids_of(theirs.view_of())
+                assert report.failed.is_empty()
+                assert count_frames(net, A, "[\"REQ\"")? + count_frames(net, B, "[\"REQ\"")? == 1
+            }?
+        }
+    }
+}
+
+test "events a relay announced and did not deliver are reported" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            provide { Transport.Meddled(net.share(), .Forget), nostr.Store.Memory } {
+                let keys = nostr.Keys.generate()?
+                defer keys.wipe()
+                let theirs = relay_notes(net, A, keys, "theirs", 2)?
+                run(relays: [A]) { client =>
+                    let report = client.sync(kind_filter(.TextNote))?
+                    assert report.received.is_empty()
+                    let undelivered: Vec<nostr.EventId> = []
+                    for failure in report.failed {
+                        assert "${failure.refusal}" == "the relay refused: the event did not arrive"
+                        if failure.id is .Some(id) { undelivered.push(id) }
+                    }
+                    assert sorted(undelivered.view_of()) == ids_of(theirs.view_of())
+                }?
+            }
+        }
+    }
+}
+
+/// A store whose `ids` works only once.
+priv layer nostr.Store.OneRead: nostr.Store needs { nostr.Store } {
+    let reads: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        if reads.fetch_add(1, .Relaxed) > 0 { fail nostr.Store.Error { kind: .Backend } }
+        nostr.Store.ids(filter)?
+    }
+    ..
+}
+
+test "a store that fails while a sync begins leaves no relay with an open request" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A, B]) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                provide { nostr.Store.OneRead } {
+                    let failed = try { client.sync(kind_filter(.TextNote))? }
+                    assert failed is .Err(.Store { .. })
+                }
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"NEG-OPEN\"")? == count_frames(net, A, "[\"NEG-CLOSE\"")?
+                assert count_frames(net, B, "[\"NEG-OPEN\"")? == count_frames(net, B, "[\"NEG-CLOSE\"")?
+            }?
+        }
+    }
+}
+
+/// A store that cannot save.
+priv layer nostr.Store.ReadOnly: nostr.Store needs { nostr.Store } {
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
+        fail nostr.Store.Error { kind: .Backend, detail: "read-only ${event.id}" }
+    }
+    ..
+}
+
+test "a store that fails during a download ends the sync and takes its requests back" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 150)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.ReadOnly } {
+                    let failed = try { client.sync(kind_filter(.TextNote))? }
+                    assert failed is .Err(.Store { .. })
+                }
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"REQ\"")? == 1
+                assert count_frames(net, A, "[\"CLOSE\"")? == 1
+                assert count_frames(net, A, "[\"NEG-CLOSE\"")? == 1
+            }?
+        }
+    }
+}
+
+/// Fills the command queue of the client's relay, so that it refuses the next request.
+priv fn clog(client: Client) {
+    client.hub.with { h =>
+        let key = role_targets(h, Roles.READ_WRITE)[0].key
+        while send_to(h, key, .Reissue { id: "none" }) {}
+    }
+}
+
+/// Clogs the queue when the sync reads an event to upload.
+priv layer nostr.Store.CloggingRead(client: Client): nostr.Store needs { nostr.Store } {
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        clog(client)
+        nostr.Store.event(id)?
+    }
+    ..
+}
+
+/// Clogs the queue when the sync saves the last event of its first batch.
+priv layer nostr.Store.CloggingSave(client: Client): nostr.Store needs { nostr.Store } {
+    let saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
+        if saved.fetch_add(1, .Relaxed) + 1 == DOWNLOAD_BATCH { clog(client) }
+        nostr.Store.save(event)?
+    }
+    ..
+}
+
+test "an upload that cannot be queued is not reported as done" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = save_notes(keys, "ours", 1)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.CloggingRead(client) } {
+                    let report = client.sync(kind_filter(.TextNote), direction: .Up)?
+                    assert report.sent.is_empty()
+                    assert failures_of(report) == ["wss://a.example the relay is unreachable: too many queued requests"]
+                }
+                assert count_frames(net, A, "[\"EVENT\"")? == 0
+            }?
+        }
+    }
+}
+
+test "a download that cannot be queued is not reported as done" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 150)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.CloggingSave(client) } {
+                    let report = client.sync(kind_filter(.TextNote))?
+                    assert report.received.len() == 100
+                    assert failures_of(report) == ["wss://a.example the relay is unreachable: too many queued requests"]
+                }
+            }?
+        }
+    }
+}
+
+test "a relay that keeps talking without getting anywhere is given up in time" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            provide { Transport.Meddled(net.share(), .Chatter), nostr.Store.Memory } {
+                script(net, A) { mut r => r.silent = true }?
+                run(relays: [A]) { client =>
+                    let _ = client.wait_connected(seconds(1))?
+                    let started = now()
+                    let report = client.sync(kind_filter(.TextNote))?
+                    assert failures_of(report) == ["wss://a.example the relay did not answer in time"]
+                    assert now() - started < 15_000_000_000
+                }?
+            }
+        }
+    }
+}
+
+/// What a sync in `direction` reports when the relay hangs up at the first frame with `verb`.
+priv fn cut_off_at(verb: str, direction: SyncDirection) -> SyncReport
+    needs { std.tasks.Tasks, Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, nostr.Store, std.sim.ClockCtrl }
+    fails { nostr.Error, Error, nostr.Store.Error } {
+    let net = new_net([A])?
+    defer close_net(move net)
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let _ = save_notes(keys, "ours", 2)?
+    let _ = relay_notes(net, A, keys, "theirs", 2)?
+    provide { Transport.Fake(net.share()) } {
+        provide { Transport.Meddled(net.share(), .Cut { verb: verb.clone() }) } {
+            run(relays: [A]) { client =>
+                client.sync(kind_filter(.TextNote), direction: direction)?
+            }?
+        }
+    }
+}
+
+test "a connection that ends in the middle of a download or an upload is reported" {
+    provide { Virtual } {
+        set_date()
+        provide { nostr.Store.Memory } {
+            let down = cut_off_at("REQ", .Down)?
+            assert down.received.is_empty()
+            assert failures_of(down)
+                == ["wss://a.example the connection was lost before the relay answered: connection closed"]
+        }
+        provide { nostr.Store.Memory } {
+            let up = cut_off_at("EVENT", .Up)?
+            assert up.sent.is_empty()
+            let lost = "wss://a.example the connection was lost before the relay answered: connection closed"
+            assert failures_of(up) == [lost.clone(), lost.clone()]
+            assert [f.id is .Some(_) for f in up.failed] == [true, true]
+        }
+    }
+}
+
+test "a relay that wants authentication the client cannot give leaves its events to the others" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.auth_reads = true }?
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            for event in relay_notes(net, A, keys, "theirs", 3)? { keep_event(net, B, event)? }
+            run(relays: [A, B]) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert report.received.len() == 3
+                assert failures_of(report) == ["wss://a.example the relay refused: auth-required: log in"]
+            }?
+        }
+    }
+}
+
+test "events nobody asked for are not stored, even from a trusted relay" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 2)?
+            let stranger = note(keys, "nobody asked")?
+            let extra = frame(.Event { subscription_id: nostr.SubscriptionId.new("SUB"), event: stranger.clone() })
+            script(net, A) { mut r => r.injected = [extra.clone(), extra.clone()] }?
+            run(relays: [A], filter_check: .Trust) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert report.received.len() == 2
+                assert report.failed.is_empty()
+            }?
+            assert count_stored()? == 2
+            assert nostr.Store.event(stranger.id)? is .None
+        }
+    }
+}
+
+test "the limit of a fetch does not cut a download short" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let theirs = relay_notes(net, A, keys, "theirs", 3)?
+            run(relays: [A], max_fetched_events: 1) { client =>
+                let report = client.sync(kind_filter(.TextNote))?
+                assert sorted(report.received.view_of()) == ids_of(theirs.view_of())
+                assert report.failed.is_empty()
+            }?
+        }
+    }
+}

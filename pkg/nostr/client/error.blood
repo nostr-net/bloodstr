@@ -1,0 +1,44 @@
+namespace nostr.client
+
+/// Why a call on a [[Client]] failed.
+pub enum Error {
+    /// A relay URL of the configuration is no `ws` or `wss` URL.
+    InvalidUrl { url: str }
+    /// The relay was never added, or was removed.
+    UnknownRelay { url: nostr.RelayUrl }
+    /// [[Admission]] does not let the relay in.
+    Refused { url: nostr.RelayUrl }
+    Banned { url: nostr.RelayUrl }
+    /// [[Config]]`.max_relays` relays are there already.
+    TooManyRelays { max: u64 }
+    /// The relay could not be connected.
+    Unreachable { url: nostr.RelayUrl, detail: str }
+    TimedOut
+    /// There is no relay to send the request to.
+    NoRelays
+    /// The subscription is closed, or belongs to another layer.
+    UnknownSubscription
+    /// Too many requests are running at once.
+    Busy
+    Store { cause: nostr.Store.Error }
+    Outbox { cause: nostr.Outbox.Error }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidUrl { url } => s.push("`$url` is no relay URL")
+            .UnknownRelay { url } => s.push("the relay $url was never added")
+            .Refused { url } => s.push("the admission policy refuses $url")
+            .Banned { url } => s.push("the relay $url is banned")
+            .TooManyRelays { max } => s.push("there are $max relays already")
+            .Unreachable { url, detail } => s.push("$url is unreachable: $detail")
+            .TimedOut => s.push("the relay did not answer in time")
+            .NoRelays => s.push("no relay to ask")
+            .UnknownSubscription => s.push("no such subscription")
+            .Busy => s.push("too many requests are running")
+            .Store { cause } => s.push("$cause")
+            .Outbox { cause } => s.push("$cause")
+        }
+    }
+}

@@ -1,0 +1,164 @@
+/// Why a connection operation failed.
+namespace wsocket;
+
+@derive(std.Eq)
+pub enum Error {
+    /// The URL's scheme is neither `ws` nor `wss`.
+    UnsupportedScheme { scheme: str },
+    /// The URL has no host, or its host or path holds a space or a control character.
+    InvalidUrl,
+    /// The host of a `wss://` URL is neither a DNS name nor an IP literal.
+    InvalidServerName { host: str },
+    /// A header of [[Config]] would break the upgrade request.
+    InvalidHeader { name: str },
+    Resolve { host: str, cause: std.sys.DnsError },
+    /// The name resolved to no IP address.
+    NoAddress { host: str },
+    Io { fault: std.sys.IoError },
+    Tls { fault: tls.Error },
+    Tls12 { fault: tls12.Error },
+    /// The system's trust anchors cannot be loaded.
+    SystemRoots { fault: tls.Error },
+    /// The SOCKS5 proxy accepts no connection without authentication.
+    ProxyAuthentication,
+    /// The proxy answered the connect request with this RFC 1928 reply code.
+    ProxyRefused { code: u8 },
+    /// The proxy's answer is not SOCKS5.
+    ProxyReply,
+    ProxyClosed,
+    /// SOCKS5 carries host names of at most 255 bytes.
+    ProxyHostTooLong { len: u64 },
+    /// The server answered the upgrade request with a status other than 101.
+    Status { status: u16 },
+    ClosedInHandshake,
+    HeadTooLarge,
+    TooManyHeaders,
+    /// The request or response head is not UTF-8, or a line of it is malformed.
+    MalformedHead,
+    /// The peer speaks HTTP/1.0.
+    HttpVersion,
+    /// The upgrade request is not a `GET`.
+    Method,
+    /// A header the upgrade needs is missing or has another value.
+    MissingHeader { name: str },
+    /// `Sec-WebSocket-Accept` does not answer the key that was sent.
+    AcceptMismatch,
+    /// The server chose a subprotocol that was not offered, or none although one was.
+    Subprotocol,
+    /// The client sent bytes before it had the answer to its upgrade request.
+    EarlyData,
+    /// A frame from a client was not masked.
+    Unmasked,
+    /// A frame from a server was masked.
+    Masked,
+    ReservedBits,
+    UnknownOpcode { opcode: u8 },
+    FragmentedControl,
+    /// Control frames carry at most 125 bytes.
+    ControlTooLarge { len: u64 },
+    UnexpectedContinuation,
+    ExpectedContinuation,
+    /// A text message or a close reason is not UTF-8.
+    InvalidUtf8,
+    /// A Close frame with one byte of payload.
+    InvalidClose,
+    FrameAfterClose,
+    /// The transport ended without the closing handshake.
+    Reset,
+    TooLarge { len: u64, max: u64 },
+    /// The connection is closed or closing.
+    Closed,
+    Timeout,
+    Cancelled,
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .UnsupportedScheme { scheme } => s.push("unsupported URL scheme $scheme"),
+            .InvalidUrl => s.push("invalid host or path in the URL"),
+            .InvalidServerName { host } => s.push("invalid TLS server name $host"),
+            .InvalidHeader { name } => s.push("invalid request header $name"),
+            .Resolve { host, cause } => s.push("cannot resolve $host: $cause"),
+            .NoAddress { host } => s.push("$host has no addresses"),
+            .Io { fault } => s.push("I/O error: $fault"),
+            .Tls { fault } => s.push("TLS error: $fault"),
+            .Tls12 { fault } => s.push("TLS error: $fault"),
+            .SystemRoots { fault } => s.push("cannot load system roots: $fault"),
+            .ProxyAuthentication => s.push("the SOCKS5 proxy requires authentication"),
+            .ProxyRefused { code } => s.push("SOCKS5 proxy: ${proxy_reply_text(code)}"),
+            .ProxyReply => s.push("invalid SOCKS5 reply"),
+            .ProxyClosed => s.push("the SOCKS5 proxy closed the connection"),
+            .ProxyHostTooLong { len } => s.push("host name of $len bytes is too long for SOCKS5"),
+            .Status { status } => s.push("HTTP status $status instead of 101"),
+            .ClosedInHandshake => s.push("connection closed during the handshake"),
+            .HeadTooLarge => s.push("HTTP head is too large"),
+            .TooManyHeaders => s.push("too many HTTP headers"),
+            .MalformedHead => s.push("malformed HTTP head"),
+            .HttpVersion => s.push("HTTP version must be 1.1 or higher"),
+            .Method => s.push("the upgrade request is not a GET"),
+            .MissingHeader { name } => s.push("missing or wrong $name header"),
+            .AcceptMismatch => s.push("Sec-WebSocket-Accept mismatch"),
+            .Subprotocol => s.push("subprotocol mismatch"),
+            .EarlyData => s.push("data before the upgrade was answered"),
+            .Unmasked => s.push("unmasked frame from the client"),
+            .Masked => s.push("masked frame from the server"),
+            .ReservedBits => s.push("reserved bits are set"),
+            .UnknownOpcode { opcode } => s.push("unknown opcode $opcode"),
+            .FragmentedControl => s.push("fragmented control frame"),
+            .ControlTooLarge { len } => s.push("control frame of $len bytes, the limit is 125"),
+            .UnexpectedContinuation => s.push("continuation frame with nothing to continue"),
+            .ExpectedContinuation => s.push("expected a continuation frame"),
+            .InvalidUtf8 => s.push("invalid UTF-8"),
+            .InvalidClose => s.push("invalid close frame"),
+            .FrameAfterClose => s.push("frame after the closing handshake"),
+            .Reset => s.push("connection reset without closing handshake"),
+            .TooLarge { len, max } => s.push("message of $len bytes, the limit is $max"),
+            .Closed => s.push("connection closed"),
+            .Timeout => s.push("timed out"),
+            .Cancelled => s.push("cancelled"),
+        }
+    }
+}
+
+/// The meaning of an RFC 1928 reply code.
+priv fn proxy_reply_text(code: u8) -> str {
+    match code {
+        1 => "general server failure",
+        2 => "connection not allowed by ruleset",
+        3 => "network unreachable",
+        4 => "host unreachable",
+        5 => "connection refused",
+        6 => "TTL expired",
+        7 => "command not supported",
+        8 => "address type not supported",
+        _ => "unknown reply code $code",
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error {
+    if e.kind is .Other { code } && code == std.os.ECANCELED { return .Cancelled }
+    .Io { fault: e.clone() }
+}
+
+priv fn tls_error(e: tls.Error) -> Error {
+    match e {
+        .Io { fault } => io_error(fault),
+        other => .Tls { fault: other.clone() },
+    }
+}
+
+priv fn tls12_error(e: tls12.Error) -> Error {
+    match e {
+        .Io { fault } => io_error(fault),
+        .Timeout => .Timeout,
+        .Cancelled => .Cancelled,
+        other => .Tls12 { fault: other.clone() },
+    }
+}
+
+priv fn random_bytes(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Error } {
+    try { std.sys.Random.bytes(n)? } catch {
+        e => fail .Io { fault: std.sys.io_of(e.code, "random") },
+    }
+}

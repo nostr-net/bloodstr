@@ -1,0 +1,15 @@
+/// One `nostr.client` program in a browser: relay, subscriptions, sync, NIP-42, reconnection and a
+/// wallet request. `../sdk.mjs` builds it and runs it against real relays.
+Package {
+    name: "wasm_check.sdk"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["app_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "nostr.client", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "nostr.browser", caps: [.Clock, .Fs, .Net, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,562 @@
+// The B+tree: search, copy-on-write, insertion with page splits, deletion with borrowing and
+// merging. A branch page's first key is empty and stands for "lower than everything"; every branch
+// keeps at least two children, as C LMDB asserts.
+namespace lmdb;
+
+priv const MAX_DEPTH: u64 = 32
+/// Pages less full than this many thousandths are merged or refilled (C's `FILL_THRESHOLD`).
+priv const FILL_THRESHOLD: u64 = 250
+
+/// The pages and item positions from a tree's root down to one item.
+priv struct Path {
+    priv pg: [u64; 32]
+    priv ix: [u64; 32]
+    priv n: u64
+}
+
+priv fn empty_path() -> Path { Path { pg: [0u64; 32], ix: [0u64; 32], n: 0 } }
+
+priv fn push_level(mut path: Path, pg: u64, ix: u64) fails { Error } {
+    if path.n >= MAX_DEPTH { fail .Corrupted }
+    path.pg[path.n] = pg
+    path.ix[path.n] = ix
+    path.n += 1
+}
+
+/// The checked bytes of a branch or leaf page.
+priv fn tree_page(t: ReadTxn, pgno: u64) -> [u8] from { t } fails { Error } {
+    let p: [u8] = page(t, pgno)?
+    check_page(p)?
+    p
+}
+
+/// The child of a branch page under which `key` belongs.
+priv fn branch_index(p: [u8], cmp: Compare, key: [u8]) -> u64 fails { Error } {
+    let lo: u64 = 1
+    let hi: u64 = nkeys(p)
+    if hi == 0 { fail .Corrupted }
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        let n = node(p, mid)?
+        if compare(cmp, key, node_key(p, n)) is .Less { hi = mid } else { lo = mid + 1 }
+    }
+    lo - 1
+}
+
+/// The first position of a leaf whose key is not below `key`, and whether it equals `key`.
+priv fn leaf_index(p: [u8], cmp: Compare, key: [u8]) -> (u64, bool) fails { Error } {
+    let lo: u64 = 0
+    let hi: u64 = nkeys(p)
+    while lo < hi {
+        let mid: u64 = (lo + hi) >> 1
+        match compare(cmp, key, key_at(p, mid)?) {
+            .Less => hi = mid,
+            .Greater => lo = mid + 1,
+            .Equal => return (mid, true),
+        }
+    }
+    (lo, false)
+}
+
+/// Positions `path` at `key`, or where it would be inserted. Answers whether it is there.
+priv fn descend(t: ReadTxn, tree: Tree, cmp: Compare, key: [u8], mut path: Path) -> bool fails { Error } {
+    path.n = 0
+    if tree.root == NO_PAGE { return false }
+    let pg: u64 = tree.root
+    loop {
+        let p: [u8] = tree_page(t, pg)?
+        if (page_flags(p) & P_BRANCH) != 0 {
+            let i: u64 = branch_index(p, cmp, key)?
+            push_level(mut path, pg, i)?
+            pg = node_child(node(p, i)?)
+        } else {
+            match leaf_index(p, cmp, key)? {
+                (i, exact) => {
+                    push_level(mut path, pg, i)?
+                    return exact
+                },
+            }
+        }
+    }
+}
+
+/// Extends `path` from page `pg` down to the first or last item under it.
+priv fn descend_edge(t: ReadTxn, pg: u64, last: bool, mut path: Path) fails { Error } {
+    let at: u64 = pg
+    loop {
+        let p: [u8] = tree_page(t, at)?
+        let n: u64 = nkeys(p)
+        if n == 0 { fail .Corrupted }
+        let i: u64 = if last { n - 1 } else { 0 }
+        push_level(mut path, at, i)?
+        if (page_flags(p) & P_BRANCH) == 0 { break }
+        at = node_child(node(p, i)?)
+    }
+}
+
+/// Positions `path` at the first or last item of the tree. False for an empty tree.
+priv fn seek_edge(t: ReadTxn, tree: Tree, last: bool, mut path: Path) -> bool fails { Error } {
+    path.n = 0
+    if tree.root == NO_PAGE { return false }
+    descend_edge(t, tree.root, last, mut path)?
+    true
+}
+
+/// Moves a leaf position to the next or previous item. False (leaving `path` alone) at the end.
+priv fn step(t: ReadTxn, mut path: Path, forward: bool) -> bool fails { Error } {
+    if path.n == 0 { return false }
+    let level: u64 = path.n
+    while level > 0 {
+        level -= 1
+        let p: [u8] = tree_page(t, path.pg[level])?
+        let i: u64 = path.ix[level]
+        let movable: bool = if forward { i + 1 < nkeys(p) } else { i > 0 }
+        if !movable { continue }
+        let j: u64 = if forward { i + 1 } else { i - 1 }
+        path.ix[level] = j
+        if level + 1 < path.n {
+            let child: u64 = node_child(node(p, j)?)
+            path.n = level + 1
+            descend_edge(t, child, !forward, mut path)?
+        }
+        return true
+    }
+    false
+}
+
+/// Whether a path built by `descend` points at an item, moving on to the next leaf when the
+/// position is past the end of its page.
+priv fn settle(t: ReadTxn, mut path: Path) -> bool fails { Error } {
+    if path.n == 0 { return false }
+    let level: u64 = path.n - 1
+    let p: [u8] = tree_page(t, path.pg[level])?
+    let count: u64 = nkeys(p)
+    if path.ix[level] < count { return true }
+    if count == 0 { return false }
+    path.ix[level] = count - 1
+    if step(t, mut path, true)? { return true }
+    path.ix[level] = count
+    false
+}
+
+// ---------------------------------------------------------------------------------------------
+// Modification
+
+/// Counters of a tree come from the file, which may be damaged: they stop at their bounds.
+priv fn grow(mut counter: u64, by: u64) { counter = std.u64.saturating_add(counter, by) }
+
+priv fn shrink(mut counter: u64, by: u64) { counter = std.u64.saturating_sub(counter, by) }
+
+/// Makes every page of `path` writable, copying the clean ones to new page numbers.
+priv fn touch(mut t: ReadTxn, mut tree: Tree, mut path: Path) fails { Error } {
+    for level in 0..path.n {
+        let pg: u64 = path.pg[level]
+        if is_dirty(t, pg) { continue }
+        let new: u64 = copy_page(mut t, pg)?
+        if level == 0 {
+            tree.root = new
+        } else {
+            let parent: u64 = dirty_slot(t, path.pg[level - 1])?
+            set_child(mut t.st.pages[parent], path.ix[level - 1], new)?
+        }
+        path.pg[level] = new
+    }
+}
+
+/// Makes child `i` of the dirty branch page `parent` writable and answers its page number.
+priv fn touch_child(mut t: ReadTxn, parent: u64, i: u64) -> u64 fails { Error } {
+    let p: [u8] = tree_page(t, parent)?
+    let pg: u64 = node_child(node(p, i)?)
+    if is_dirty(t, pg) { return pg }
+    let new: u64 = copy_page(mut t, pg)?
+    let slot: u64 = dirty_slot(t, parent)?
+    set_child(mut t.st.pages[slot], i, new)?
+    new
+}
+
+/// Encodes a leaf node into `out`, replacing its contents.
+priv fn leaf_item(mut out: std.bytes.Bytes, flags: u16, key: [u8], data: [u8], dsize: u64) {
+    out.clear()
+    out.push_u32_le(dsize.to_u32())
+    out.push_u16_le(flags)
+    out.push_u16_le(key.len().to_u16())
+    out.push_bytes(key)
+    out.push_bytes(data)
+}
+
+/// Encodes a branch node into `out`.
+priv fn branch_item(mut out: std.bytes.Bytes, child: u64, key: [u8]) {
+    out.clear()
+    out.push_u32_le((child & 0xffffffff).to_u32())
+    out.push_u16_le((child >> 32).to_u16())
+    out.push_u16_le(key.len().to_u16())
+    out.push_bytes(key)
+}
+
+priv fn item_child(item: [u8]) -> u64 {
+    std.bytes.load_u32_le(item, 0).to_u64() | (get_u16(item, 4) << 32)
+}
+
+priv fn insert_raw(mut p: std.bytes.Bytes, i: u64, item: [u8]) -> bool {
+    if (page_flags(p.view_of()) & P_LEAF2) != 0 {
+        leaf2_insert(mut p, i, item)
+    } else {
+        insert_copy(mut p, i, item, 0, item.len())
+    }
+}
+
+priv fn remove_item(mut p: std.bytes.Bytes, i: u64) fails { Error } {
+    if (page_flags(p.view_of()) & P_LEAF2) != 0 {
+        leaf2_remove(mut p, i)?
+    } else {
+        remove_node(mut p, i)?
+    }
+}
+
+/// Copies item `i` of page `pg` (node or `LEAF2` item) into `out`.
+priv fn copy_item(t: ReadTxn, pg: u64, i: u64, mut out: std.bytes.Bytes) fails { Error } {
+    let p: [u8] = tree_page(t, pg)?
+    out.clear()
+    if (page_flags(p) & P_LEAF2) != 0 {
+        out.push_bytes(leaf2_item(p, i)?)
+    } else {
+        let size: u64 = node_size(p, i)?
+        let off: u64 = node(p, i)?.off
+        out.push_bytes(p[off..std.num.min(off + size, p.len())])
+    }
+}
+
+/// The key of an encoded node, or the item itself for a `LEAF2` tree.
+priv fn item_key(item: [u8], leaf2: bool) -> [u8] from { item } {
+    if leaf2 { return item }
+    item[8..8 + get_u16(item, 6)]
+}
+
+/// Whether the page at `level` of `path` is the last one of its depth.
+priv fn rightmost(t: ReadTxn, path: Path, level: u64) -> bool fails { Error } {
+    for l in 0..level {
+        let p: [u8] = tree_page(t, path.pg[l])?
+        if path.ix[l] + 1 != nkeys(p) { return false }
+    }
+    true
+}
+
+/// Bytes item `k` takes in the page being split, where `item` goes in at `at`.
+priv fn split_size(src: [u8], item: [u8], at: u64, k: u64) -> u64 fails { Error } {
+    let leaf2: bool = (page_flags(src) & P_LEAF2) != 0
+    if leaf2 { return item.len() }
+    if k == at { return even(item.len()) + 2 }
+    node_size(src, if k < at { k } else { k - 1 })? + 2
+}
+
+/// Where to cut `n + 1` items: after the old ones when appending at the end of the tree, so that
+/// sorted loads fill their pages, else as evenly by size as fits.
+priv fn split_point(src: [u8], item: [u8], at: u64, append: bool) -> u64 fails { Error } {
+    let n: u64 = nkeys(src)
+    let total: u64 = n + 1
+    let min: u64 = if (page_flags(src) & P_BRANCH) != 0 { 2 } else { 1 }
+    let cap: u64 = src.len() - PAGE_HDR
+    let sum: u64 = 0
+    for k in 0..total { sum += split_size(src, item, at, k)? }
+    let left: u64 = 0
+    let best: u64 = 0
+    let best_side: u64 = std.u64.MAX
+    for k in 0..total {
+        left += split_size(src, item, at, k)?
+        let s: u64 = k + 1
+        if s < min || s + min > total || left > cap || sum - left > cap { continue }
+        if append && s + min == total { return s }
+        let side: u64 = std.num.max(left, sum - left)
+        if side < best_side {
+            best = s
+            best_side = side
+        }
+    }
+    if best == 0 { fail .Corrupted }
+    best
+}
+
+/// Splits the full page at `level` while inserting `item` at its position in `path`.
+priv fn split(mut t: ReadTxn, mut tree: Tree, mut path: Path, level: u64, item: [u8]) fails { Error } {
+    let pg: u64 = path.pg[level]
+    let slot: u64 = dirty_slot(t, pg)?
+    let psize: u64 = t.st.psize
+    let src: std.bytes.Bytes = t.st.pages[slot].clone()
+    let old: [u8] = src.view_of()
+    let flags: u16 = page_flags(old)
+    let leaf2: bool = (flags & P_LEAF2) != 0
+    let branch: bool = (flags & P_BRANCH) != 0
+    let at: u64 = path.ix[level]
+    let append: bool = at == nkeys(old) && rightmost(t, path, level)?
+    let cut: u64 = split_point(old, item, at, append)?
+
+    let right: u64 = alloc(mut t, 1)?
+    let rbytes = std.bytes.Bytes.zeroed(psize)
+    init_page(mut rbytes, right, flags)
+    let lbytes = std.bytes.Bytes.zeroed(psize)
+    init_page(mut lbytes, pg, flags)
+    if leaf2 {
+        let pad: u16 = std.bytes.load_u16_le(old, 8)
+        rbytes.put_u16_le(8, pad)
+        lbytes.put_u16_le(8, pad)
+    }
+    let sep = std.bytes.Bytes.new()
+    let moved = std.bytes.Bytes.new()
+    for k in 0..nkeys(old) + 1 {
+        moved.clear()
+        if k == at {
+            moved.push_bytes(item)
+        } else if leaf2 {
+            moved.push_bytes(leaf2_item(old, if k < at { k } else { k - 1 })?)
+        } else {
+            let j: u64 = if k < at { k } else { k - 1 }
+            let size: u64 = node_size(old, j)?
+            let off: u64 = node(old, j)?.off
+            moved.push_bytes(old[off..std.num.min(off + size, old.len())])
+        }
+        if k == cut {
+            sep.push_bytes(item_key(moved.view_of(), leaf2))
+            if branch {
+                let child: u64 = item_child(moved.view_of())
+                branch_item(mut moved, child, "")
+            }
+        }
+        let ok: bool = if k < cut {
+            insert_raw(mut lbytes, k, moved.view_of())
+        } else {
+            insert_raw(mut rbytes, k - cut, moved.view_of())
+        }
+        if !ok { fail .Corrupted }
+    }
+    t.st.pages[slot] = lbytes
+    add_dirty(mut t, right, move rbytes)
+    if branch { grow(mut tree.branch, 1) } else { grow(mut tree.leaf, 1) }
+
+    if level == 0 {
+        let root: u64 = alloc(mut t, 1)?
+        let top = std.bytes.Bytes.zeroed(psize)
+        init_page(mut top, root, P_BRANCH)
+        let _ = insert_branch(mut top, 0, pg, "")
+        let _ = insert_branch(mut top, 1, right, sep.view_of())
+        add_dirty(mut t, root, move top)
+        tree.root = root
+        tree.depth = std.u16.saturating_add(tree.depth, 1)
+        grow(mut tree.branch, 1)
+    } else {
+        let up = std.bytes.Bytes.new()
+        branch_item(mut up, right, sep.view_of())
+        path.ix[level - 1] += 1
+        insert_at(mut t, mut tree, mut path, level - 1, up.view_of())?
+    }
+}
+
+/// Inserts the encoded `item` at the position `path` names on `level`, splitting as needed.
+/// The pages of `path` are dirty; afterwards `path` no longer describes a position.
+priv fn insert_at(mut t: ReadTxn, mut tree: Tree, mut path: Path, level: u64, item: [u8]) fails { Error } {
+    let slot: u64 = dirty_slot(t, path.pg[level])?
+    check_page(t.st.pages[slot].view_of())?
+    if !insert_raw(mut t.st.pages[slot], path.ix[level], item) {
+        split(mut t, mut tree, mut path, level, item)?
+    }
+}
+
+/// Starts an empty tree with one leaf holding `item`.
+priv fn insert_root(mut t: ReadTxn, mut tree: Tree, item: [u8]) fails { Error } {
+    let pg: u64 = alloc(mut t, 1)?
+    let p = std.bytes.Bytes.zeroed(t.st.psize)
+    let leaf2: bool = is_leaf2(tree)
+    init_page(mut p, pg, if leaf2 { P_LEAF | P_LEAF2 } else { P_LEAF })
+    if leaf2 { p.put_u16_le(8, tree.pad.to_u16()) }
+    if !insert_raw(mut p, 0, item) { fail .Corrupted }
+    add_dirty(mut t, pg, move p)
+    tree.root = pg
+    tree.depth = 1
+    grow(mut tree.leaf, 1)
+}
+
+/// Removes the item `path` names on `level` and restores the fill and child-count invariants.
+priv fn remove_at(mut t: ReadTxn, mut tree: Tree, mut path: Path, level: u64) fails { Error } {
+    let slot: u64 = dirty_slot(t, path.pg[level])?
+    check_page(t.st.pages[slot].view_of())?
+    remove_item(mut t.st.pages[slot], path.ix[level])?
+    rebalance(mut t, mut tree, mut path, level)?
+}
+
+priv fn underfull(p: [u8], min: u64) -> bool {
+    nkeys(p) < min || used(p) * 1000 < (p.len() - PAGE_HDR) * FILL_THRESHOLD
+}
+
+priv fn rebalance(mut t: ReadTxn, mut tree: Tree, mut path: Path, level: u64) fails { Error } {
+    let pg: u64 = path.pg[level]
+    let p: [u8] = tree_page(t, pg)?
+    let branch: bool = (page_flags(p) & P_BRANCH) != 0
+    let count: u64 = nkeys(p)
+    if level == 0 {
+        if !branch && count == 0 {
+            free_pages(mut t, pg, 1)
+            tree.root = NO_PAGE
+            tree.depth = 0
+            shrink(mut tree.leaf, 1)
+        } else if branch && count == 1 {
+            tree.root = node_child(node(p, 0)?)
+            free_pages(mut t, pg, 1)
+            if tree.depth > 0 { tree.depth -= 1 }
+            shrink(mut tree.branch, 1)
+        }
+        return
+    }
+    let min: u64 = if branch { 2 } else { 1 }
+    if !underfull(p, min) { return }
+
+    let parent: u64 = path.pg[level - 1]
+    let pi: u64 = path.ix[level - 1]
+    if nkeys(tree_page(t, parent)?) < 2 { fail .Corrupted }
+    let li: u64 = if pi == 0 { 0 } else { pi - 1 }
+    let ri: u64 = li + 1
+    let left: u64 = touch_child(mut t, parent, li)?
+    let right: u64 = touch_child(mut t, parent, ri)?
+    let sep = std.bytes.Bytes.new()
+    sep.push_bytes(key_at(tree_page(t, parent)?, ri)?)
+
+    let lp: [u8] = tree_page(t, left)?
+    let rp: [u8] = tree_page(t, right)?
+    // Siblings of a damaged tree may be one page, or pages of different kinds.
+    let kind: u16 = P_BRANCH | P_LEAF | P_LEAF2
+    if left == right || (page_flags(lp) & kind) != (page_flags(rp) & kind) { fail .Corrupted }
+    if (page_flags(lp) & P_LEAF2) != 0 && get_u16(lp, 8) != get_u16(rp, 8) { fail .Corrupted }
+    let extra: u64 = if branch { even(8 + sep.len()) - 8 } else { 0 }
+    let merge: bool = used(lp) + used(rp) + extra <= lp.len() - PAGE_HDR
+    if merge {
+        merge_pages(mut t, left, right, sep.view_of(), branch)?
+        free_pages(mut t, right, 1)
+        if branch { shrink(mut tree.branch, 1) } else { shrink(mut tree.leaf, 1) }
+        path.ix[level - 1] = ri
+        remove_at(mut t, mut tree, mut path, level - 1)?
+    } else {
+        if !refill(mut t, left, right, mut sep, pi == li, branch, min)? { return }
+        let slot: u64 = dirty_slot(t, parent)?
+        remove_node(mut t.st.pages[slot], ri)?
+        let up = std.bytes.Bytes.new()
+        branch_item(mut up, right, sep.view_of())
+        path.ix[level - 1] = ri
+        insert_at(mut t, mut tree, mut path, level - 1, up.view_of())?
+    }
+}
+
+/// Appends every item of `right` to `left`; a branch's first item takes the separator as its key.
+priv fn merge_pages(mut t: ReadTxn, left: u64, right: u64, sep: [u8], branch: bool) fails { Error } {
+    let slot: u64 = dirty_slot(t, left)?
+    let item = std.bytes.Bytes.new()
+    for i in 0..nkeys(tree_page(t, right)?) {
+        copy_item(t, right, i, mut item)?
+        if branch && i == 0 {
+            let child: u64 = item_child(item.view_of())
+            branch_item(mut item, child, sep)
+        }
+        let end: u64 = nkeys(t.st.pages[slot].view_of())
+        if !insert_raw(mut t.st.pages[slot], end, item.view_of()) { fail .Corrupted }
+    }
+}
+
+/// Moves items into the underfull one of two siblings that do not fit in one page, updating `sep`,
+/// the lowest key of `right`. Answers whether anything moved.
+priv fn refill(mut t: ReadTxn, left: u64, right: u64, mut sep: std.bytes.Bytes, into_left: bool, branch: bool, min: u64) -> bool fails { Error } {
+    let ls: u64 = dirty_slot(t, left)?
+    let rs: u64 = dirty_slot(t, right)?
+    let under: u64 = if into_left { ls } else { rs }
+    let donor: u64 = if into_left { rs } else { ls }
+    let item = std.bytes.Bytes.new()
+    let moved: bool = false
+    while underfull(t.st.pages[under].view_of(), min) && nkeys(t.st.pages[donor].view_of()) > min {
+        let leaf2: bool = (page_flags(t.st.pages[donor].view_of()) & P_LEAF2) != 0
+        if into_left {
+            copy_item(t, right, 0, mut item)?
+            if branch {
+                let child: u64 = item_child(item.view_of())
+                branch_item(mut item, child, sep.view_of())
+            }
+            let end: u64 = nkeys(t.st.pages[ls].view_of())
+            if !insert_raw(mut t.st.pages[ls], end, item.view_of()) { fail .Corrupted }
+            remove_item(mut t.st.pages[rs], 0)?
+            copy_item(t, right, 0, mut item)?
+            sep.clear()
+            sep.push_bytes(item_key(item.view_of(), leaf2))
+            if branch {
+                let child: u64 = item_child(item.view_of())
+                branch_item(mut item, child, "")
+                remove_item(mut t.st.pages[rs], 0)?
+                if !insert_raw(mut t.st.pages[rs], 0, item.view_of()) { fail .Corrupted }
+            }
+        } else {
+            let last: u64 = nkeys(t.st.pages[ls].view_of()) - 1
+            if branch {
+                // The old first child of `right` gets its real key before something precedes it.
+                copy_item(t, right, 0, mut item)?
+                let child: u64 = item_child(item.view_of())
+                branch_item(mut item, child, sep.view_of())
+                remove_item(mut t.st.pages[rs], 0)?
+                if !insert_raw(mut t.st.pages[rs], 0, item.view_of()) { fail .Corrupted }
+            }
+            copy_item(t, left, last, mut item)?
+            sep.clear()
+            sep.push_bytes(item_key(item.view_of(), leaf2))
+            if branch {
+                let child: u64 = item_child(item.view_of())
+                branch_item(mut item, child, "")
+            }
+            if !insert_raw(mut t.st.pages[rs], 0, item.view_of()) { fail .Corrupted }
+            remove_item(mut t.st.pages[ls], last)?
+        }
+        moved = true
+    }
+    moved
+}
+
+/// How deep trees nest: the main database, a named one in it, the values of a key in that.
+priv const MAX_NESTING: u64 = 2
+
+/// Frees every page of `tree`, including overflow pages and the trees stored in its leaves, and
+/// empties its counts.
+priv fn free_tree(mut t: ReadTxn, mut tree: Tree) fails { Error } {
+    let seen: Set<u64> = Set.new()
+    free_nested(mut t, mut tree, 0, mut seen)?
+}
+
+/// `seen` holds every page met in this tree and those around it: meeting one twice means the
+/// file is damaged, and following it could go on for ever or free a page twice.
+priv fn free_nested(mut t: ReadTxn, mut tree: Tree, nesting: u64, mut seen: Set<u64>) fails { Error } {
+    if tree.root != NO_PAGE {
+        let todo: Vec<u64> = [tree.root]
+        let subtrees: Vec<Tree> = []
+        while (try todo.pop()).ok() is .Some(pg) {
+            if !seen.insert(pg) { fail .Corrupted }
+            let p: [u8] = tree_page(t, pg)?
+            let overflow: Vec<u64> = []
+            if (page_flags(p) & P_BRANCH) != 0 {
+                for i in 0..nkeys(p) { todo.push(node_child(node(p, i)?)) }
+            } else if (page_flags(p) & P_LEAF2) == 0 {
+                for i in 0..nkeys(p) {
+                    let n = node(p, i)?
+                    if (n.flags & F_BIGDATA) != 0 {
+                        overflow.push(get_u64(node_data(p, n)?, 0))
+                    } else if (n.flags & F_SUBDATA) != 0 {
+                        let data: [u8] = node_data(p, n)?
+                        if data.len() != DB_RECORD { fail .Corrupted }
+                        subtrees.push(tree_read(data, 0))
+                    }
+                }
+            }
+            for first in overflow {
+                if !seen.insert(first) { fail .Corrupted }
+                free_overflow(mut t, first)?
+            }
+            free_pages(mut t, pg, 1)
+        }
+        if subtrees.len() > 0 && nesting == MAX_NESTING { fail .Corrupted }
+        for sub in subtrees {
+            let gone: Tree = sub
+            free_nested(mut t, mut gone, nesting + 1, mut seen)?
+        }
+    }
+    tree = Tree { pad: tree.pad, flags: tree.flags }
+}

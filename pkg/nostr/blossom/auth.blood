@@ -1,0 +1,74 @@
+// Authorization (BUD-11): a signed event of kind 24242 in the `Authorization` header.
+namespace nostr.blossom
+
+/// What an authorization allows: the value of its `t` tag.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Get
+    Upload
+    List
+    Delete
+    /// Media processing (BUD-05).
+    Media
+}
+
+pub fn Action.as_str(a: Action) -> str {
+    match a {
+        .Get => "get"
+        .Upload => "upload"
+        .List => "list"
+        .Delete => "delete"
+        .Media => "media"
+    }
+}
+
+/// What an authorization event says.
+@derive(Eq, Show)
+pub struct Authorization {
+    pub action: Action
+    /// Tells the signing user what the event is for.
+    pub content: str
+    pub expiration: nostr.Timestamp
+    /// Domains of the servers it is valid on; empty is every server.
+    pub servers: Vec<str> = []
+    /// Blobs it is valid for; empty is every blob.
+    pub hashes: Vec<nostr.Sha256Hash> = []
+}
+
+/// The event to sign.
+pub fn Authorization.to_draft(a: Authorization) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for domain in a.servers {
+        let lower = std.text.ascii_lower_str(domain)
+        tags.push_row(["server", lower])
+    }
+    for hash in a.hashes {
+        let hex = hash.to_hex()
+        tags.push_row(["x", hex])
+    }
+    let expiration = "${a.expiration.secs}"
+    tags.push_row(["expiration", expiration])
+    tags.push_row(["t", a.action.as_str()])
+    nostr.Draft { kind: .BlossomAuth, content: a.content.clone(), tags }
+}
+
+/// Decides how requests are authorized. The default sends no `Authorization` and needs no signer;
+/// provide [[Authorizer.Signed]] to act as a user.
+pub shareable service Authorizer default Authorizer.None {
+    /// The event to send with a request, or `.None` to send it without authorization.
+    fn authorize(authorization: Authorization) -> Option<nostr.Event> fails { nostr.Signer.Error }
+}
+
+pub layer Authorizer.None: Authorizer {
+    fn authorize(authorization: Authorization) -> Option<nostr.Event> fails { nostr.Signer.Error } {
+        let _ = authorization
+        .None
+    }
+}
+
+/// Signs, with the ambient signer, every request that BUD-11 has an action for.
+pub layer Authorizer.Signed: Authorizer needs { nostr.Signer } {
+    fn authorize(authorization: Authorization) -> Option<nostr.Event> fails { nostr.Signer.Error } {
+        .Some(nostr.Signer.sign(authorization.to_draft())?)
+    }
+}

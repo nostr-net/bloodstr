@@ -1,0 +1,151 @@
+/// The HTTP side of the proxy: the page, its script and the two endpoints the script calls.
+namespace nostr.signer_proxy
+
+/// Placeholder in [[SCRIPT]], replaced with the session token.
+priv const TOKEN_PLACEHOLDER: str = "__NIP07_PROXY_TOKEN__"
+
+priv struct Router {
+    proxy: view Proxy
+    /// The `Host` header every request must carry.
+    host: str
+    origin: str
+    /// Secret of this session, only known to the served script.
+    token: str
+    script: str
+    page: str
+    now_ns: u64
+}
+
+priv fn new_router(proxy: view Proxy, host: str, token: str, move page: str) -> Router from { proxy } {
+    Router {
+        proxy,
+        host: host.clone(),
+        origin: "http://$host",
+        token: token.clone(),
+        script: SCRIPT.replace(TOKEN_PLACEHOLDER, token),
+        page,
+        now_ns: 0,
+    }
+}
+
+impl http.Handler for Router {
+    // Everything is decided on the head, so that nothing of a refused request's body is buffered.
+    fn check_head(mut h: Router, head: http.RequestHead, rx: [u8], date: [u8], mut tx: std.bytes.Bytes) -> bool {
+        let .Some(response) = refusal(h, head, rx) else { return true }
+        http.write_response(mut tx, move response, date, true, .Full)
+        false
+    }
+
+    fn handle(mut h: Router, req: http.WireRequest, rx: [u8], date: [u8], close: bool, mut tx: std.bytes.Bytes) {
+        let response = route(mut h, req, rx)
+        let body: http.BodyMode = if req.head.method is .Head { .HeadOnly } else { .Full }
+        http.write_response(mut tx, move response, date, close, body)
+    }
+}
+
+/// The answer to a request that is turned away, if it is.
+priv fn refusal(h: Router, head: http.RequestHead, rx: [u8]) -> Option<http.Response> {
+    let req = http.WireRequest { head, body: std.bytes.Span { off: 0, len: 0 } }
+    // Blocks DNS rebinding and cross-site reads of the token.
+    if !is_trusted_request(h, req, rx) { return .Some(forbidden()) }
+    let path = http.path_bytes(rx, head)
+    let answering = head.method is .Post && path == b"/api/response"
+    if (answering || (head.method is .Get && path == b"/api/pending")) && !has_token(h, req, rx) { return .Some(forbidden()) }
+    // Only the page's answer has a body.
+    if !answering && (head.chunked || head.content_length > 0) { return .Some(http.Response.text(413, "Payload Too Large")) }
+    .None
+}
+
+/// Answers a request that passed [[refusal]].
+priv fn route(mut h: Router, req: http.WireRequest, rx: [u8]) -> http.Response {
+    let method = req.head.method
+    let path = http.path_bytes(rx, req.head)
+    if method is .Get && path == b"/" {
+        return reply("text/html", h.page.clone())
+    }
+    if method is .Get && path == b"/proxy.js" {
+        // Cross-origin pages must not load this script as a `<script>` tag and read the token.
+        return reply("application/javascript", h.script.clone())
+            .with_header("Cross-Origin-Resource-Policy", "same-origin")
+    }
+    if method is .Get && path == b"/api/pending" {
+        return reply("application/json", take_pending(h.proxy, h.now_ns))
+    }
+    if method is .Post && path == b"/api/response" {
+        let from = req.body.off.to_u64()
+        return accept_answer(h.proxy, rx[from..from + req.body.len.to_u64()])
+    }
+    http.Response.text(404, "Not Found")
+}
+
+priv fn reply(content_type: str, move body: str) -> http.Response {
+    http.Response.text(200, move body)
+        .with_content_type(content_type)
+        .with_header("X-Content-Type-Options", "nosniff")
+}
+
+priv fn forbidden() -> http.Response { http.Response.text(403, "Forbidden") }
+
+/// The requests the page has not fetched yet, which are then forgotten.
+priv fn take_pending(proxy: Proxy, now_ns: u64) -> str {
+    proxy.requests.with_mutex { mut r =>
+        r.polled = .Some(now_ns)
+        let json = "{\"requests\":[${std.text.join(r.outgoing, ",")}]}"
+        r.outgoing.clear()
+        json
+    }
+}
+
+/// What the page posts to `/api/response`.
+@derive(std.Json)
+priv struct Answer {
+    id: str
+    @std.Json(default)
+    error: Option<str>
+    @std.Json(default)
+    result: Option<std.json.Value>
+}
+
+priv fn accept_answer(proxy: Proxy, body: [u8]) -> http.Response {
+    let answer: Answer = std.json.decode_bytes<Answer>(body) catch { std.json.Bad { .. } => return http.Response.text(400, "Invalid JSON") }
+    let reply: Reply = if answer.error is .Some(reason) {
+        .Refused(reason.clone())
+    } else {
+        .Result(answer.result.clone() ?? .Null)
+    }
+    // An answer nobody waits for, because it timed out or never existed, is dropped. Ids start at 1.
+    let id = std.num.parse_u64(answer.id) ?? 0
+    let waiting = proxy.requests.with_mutex { mut r => take_waiter(mut r, id) }
+    if move waiting is .Some(waiter) { answer_waiter(move waiter, move reply) }
+    http.Response.text(200, "OK")
+}
+
+/// The value of a header, if it is printable ASCII.
+priv fn header(req: http.WireRequest, rx: [u8], name: str) -> Option<str> {
+    let value = http.request_header(req, rx, name)?
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if c != '\t' && (c < 32 || c > 126) { return .None }
+    }
+    .Some(value)
+}
+
+/// Checks the session token in constant time.
+priv fn has_token(h: Router, req: http.WireRequest, rx: [u8]) -> bool {
+    let .Some(given) = header(req, rx, "x-proxy-token") else { return false }
+    std.crypto.ct_eq(given, h.token)
+}
+
+/// The `Host` header must be the bound address (blocks DNS rebinding), and the origin signals of
+/// the browser, when present, must say the request is same-origin (blocks cross-site reads).
+priv fn is_trusted_request(h: Router, req: http.WireRequest, rx: [u8]) -> bool {
+    let .Some(host) = header(req, rx, "host") else { return false }
+    if !host.eq_ignore_ascii_case(h.host) { return false }
+
+    // Browsers send `Sec-Fetch-Site` on almost all fetches.
+    if header(req, rx, "sec-fetch-site") is .Some(site) { if site != "same-origin" && site != "none" { return false } }
+
+    // `Origin` is absent outside CORS and "null" for local HTML files served from `file://`.
+    if header(req, rx, "origin") is .Some(origin) { if origin != "null" && origin != h.origin { return false } }
+    true
+}

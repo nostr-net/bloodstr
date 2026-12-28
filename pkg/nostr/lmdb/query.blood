@@ -1,0 +1,255 @@
+/// Answering filters from the indexes.
+namespace nostr.lmdb
+
+/// Calls `visit` with the event IDs of an index under `prefix`, newest first from `until` back to
+/// `since`, until it answers `false`.
+priv fn walk(t: lmdb.ReadTxn, db: lmdb.Db, prefix: Prefix, since: u64, until: u64, visit: [u8] -> bool fails E)
+    fails { lmdb.Error, E }
+{
+    let key = std.bytes.Bytes.with_capacity(256)
+    start_key(mut key, prefix, until)
+    key.resize(key.len() + 32, 0)
+    let from: Vec<u8> = key.view_of().to_vec()
+    start_key(mut key, prefix, since)
+    key.resize(key.len() + 32, 0xff)
+    let cursor = t.cursor(db, from: .Some(move from), to: .Some(key.into_vec()))
+    defer cursor.close()
+    while cursor.next(t)? is .Some(entry) {
+        if !visit(entry.value)? { break }
+    }
+}
+
+/// The stored event with this ID.
+priv fn load(t: lmdb.ReadTxn, dbs: Dbs, id: [u8]) -> Option<EventView> from { t } fails { lmdb.Error } {
+    let .Some(bytes) = t.get(dbs.events, id)? else { return .None }
+    .Some(decode_event(bytes)?)
+}
+
+/// The event an index entry points at.
+priv fn indexed(t: lmdb.ReadTxn, dbs: Dbs, id: [u8]) -> EventView from { t } fails { lmdb.Error } {
+    let .Some(e) = load(t, dbs, id)? else { fail lmdb.Error.Corrupted }
+    e
+}
+
+priv fn event_id_of(e: EventView) -> nostr.EventId { nostr.EventId { bytes: array_32(id_of(e)) } }
+
+/// Calls `visit` with the stored versions of an address up to `until`, newest first, until it
+/// answers `false`.
+priv fn each_version(t: lmdb.ReadTxn, dbs: Dbs, address: nostr.Address, until: u64, visit: EventView -> bool)
+    fails { lmdb.Error }
+{
+    let replaceable = address.kind.is_replaceable()
+    // An event without a `d` tag has the empty identifier and no entry in the tag index.
+    let by_kind = replaceable || address.identifier.is_empty()
+    let db = if by_kind { dbs.akc } else { dbs.atc }
+    let prefix: Prefix = if by_kind {
+        .AuthorKind(address.pubkey.bytes, address.kind.to_u16())
+    } else {
+        .AuthorTag(address.pubkey.bytes, 'd', address.identifier)
+    }
+    walk(t, db, prefix, 0, until) { id =>
+        let e = indexed(t, dbs, id)?
+        // The tag index holds neither the kind nor more than the start of a long identifier.
+        let same = e.kind == address.kind.to_u16()
+            && (replaceable || std.bytes.eq(first_value_of(e, b"d") ?? b"", address.identifier))
+        if same { visit(e) } else { true }
+    }?
+}
+
+/// A matching event.
+@derive(Copy)
+priv struct Hit {
+    id: nostr.EventId
+    created_at: u64
+    expired: bool
+}
+
+priv fn hit_of(e: EventView, now: u64) -> Hit {
+    Hit { id: event_id_of(e), created_at: e.created_at, expired: now != 0 && expired_at(e, now) }
+}
+
+/// Newest first, then by ID.
+priv fn hit_order(a: Hit, b: Hit) -> std.Ordering {
+    if a.created_at != b.created_at { return b.created_at.cmp(a.created_at) }
+    a.id.cmp(b.id)
+}
+
+/// One query over a snapshot: what matched, and the time before which nothing can still be among
+/// the newest `query.limit`.
+priv struct Search {
+    query: Query
+    /// Time before which an event counts as expired; 0 marks none.
+    now: u64
+    since: u64
+    out: Vec<Hit>
+}
+
+/// Walks one index for up to `query.limit` matches; `visit` stops early when `one` of them is
+/// all the index can hold.
+priv fn scan(t: lmdb.ReadTxn, dbs: Dbs, mut search: Search, db: lmdb.Db, prefix: Prefix, one: bool)
+    fails { lmdb.Error }
+{
+    let count: u64 = 0
+    walk(t, db, prefix, search.since, search.query.until) { id =>
+        let e = indexed(t, dbs, id)?
+        if e.created_at < search.since { false }
+        else if !matches(search.query, e) { true }
+        else {
+            search.out.push(hit_of(e, search.now))
+            count += 1
+            if count >= search.query.limit { search.since = std.num.max(search.since, e.created_at) }
+            count < search.query.limit && !one
+        }
+    }?
+}
+
+/// The events matching `filter`, newest first then by ID, without duplicates, at most its limit.
+/// Hits older than `now` by their expiration tag are marked.
+priv fn select(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> Vec<Hit> fails { lmdb.Error } {
+    let query = compile(filter)
+    if matches_nothing(query) { return [] }
+    let search = Search { query: move query, now, since: 0, out: [] }
+    search.since = search.query.since
+    // Every match has a value of each queried letter, so the values of one letter are enough.
+    let tag = fewest_values(search.query.tags.view_of())
+    // Most ranges of a long list hold nothing: once there are more of them than events, one walk
+    // over everything is cheaper.
+    let walks = walks_of(search.query, tag)
+    if search.query.ids is .None && walks > 64 && walks > t.len(dbs.ci)? {
+        scan(t, dbs, mut search, dbs.ci, .Time, false)?
+        return std.mem.take(mut search.out)
+    }
+    match (search.query.ids.clone(), search.query.authors.clone(), search.query.kinds.clone()) {
+        (.Some(ids), _, _) => {
+            for id in ids {
+                if load(t, dbs, id.bytes)? is .Some(e) && matches(search.query, e) { search.out.push(hit_of(e, now)) }
+            }
+        }
+        (.None, .Some(authors), .Some(kinds)) => {
+            let replaceable = all_replaceable(kinds.view_of())
+            if tag is .Some(i) && !replaceable {
+                scan_author_tags(t, dbs, mut search, authors.view_of(), i)?
+            } else {
+                for author in authors {
+                    for kind in kinds {
+                        let one = nostr.Kind.from_u16(kind).is_replaceable()
+                        scan(t, dbs, mut search, dbs.akc, .AuthorKind(author.bytes, kind), one)?
+                    }
+                }
+            }
+        }
+        (.None, .Some(authors), .None) => {
+            if tag is .Some(i) {
+                scan_author_tags(t, dbs, mut search, authors.view_of(), i)?
+            } else {
+                for author in authors { scan(t, dbs, mut search, dbs.ac, .Author(author.bytes), false)? }
+            }
+        }
+        (.None, .None, .Some(kinds)) => {
+            for kind in kinds {
+                if tag is .Some(i) {
+                    for value in search.query.tags[i].values.clone() {
+                        scan(t, dbs, mut search, dbs.ktc, .KindTag(kind, search.query.tags[i].letter, value), false)?
+                    }
+                } else {
+                    scan(t, dbs, mut search, dbs.kc, .Kind(kind), false)?
+                }
+            }
+        }
+        (.None, .None, .None) => {
+            if tag is .Some(i) {
+                for value in search.query.tags[i].values.clone() {
+                    scan(t, dbs, mut search, dbs.tc, .Tag(search.query.tags[i].letter, value), false)?
+                }
+            } else {
+                // One walk over the time index: already ordered and without duplicates.
+                scan(t, dbs, mut search, dbs.ci, .Time, false)?
+                return std.mem.take(mut search.out)
+            }
+        }
+    }
+    search.out.sort_by { a, b => hit_order(a, b) }
+    search.out.dedup_by { a, b => a.id == b.id }
+    search.out.truncate(search.query.limit)
+    std.mem.take(mut search.out)
+}
+
+/// How many index ranges `select` would walk for a query without ids.
+priv fn walks_of(query: Query, tag: Option<u64>) -> u64 {
+    let values: u64 = match tag { .Some(i) => query.tags[i].values.len(), .None => 1 }
+    match (query.authors.clone(), query.kinds.clone()) {
+        (.Some(authors), .Some(kinds)) => {
+            let by_tag = tag is .Some(_) && !all_replaceable(kinds.view_of())
+            authors.len() * if by_tag { values } else { kinds.len() }
+        }
+        (.Some(authors), .None) => authors.len() * values
+        (.None, .Some(kinds)) => kinds.len() * values
+        (.None, .None) => values
+    }
+}
+
+priv fn scan_author_tags(t: lmdb.ReadTxn, dbs: Dbs, mut search: Search, authors: [nostr.PublicKey], tag: u64)
+    fails { lmdb.Error }
+{
+    let letter = search.query.tags[tag].letter
+    let values = search.query.tags[tag].values.clone()
+    for author in authors {
+        for value in values { scan(t, dbs, mut search, dbs.atc, .AuthorTag(author.bytes, letter, value), false)? }
+    }
+}
+
+priv fn fewest_values(tags: [TagValues]) -> Option<u64> {
+    if tags.is_empty() { return .None }
+    let best: u64 = 0
+    for i in 1..tags.len() { if tags[i].values.len() < tags[best].values.len() { best = i } }
+    .Some(best)
+}
+
+priv fn all_replaceable(kinds: [u16]) -> bool {
+    for kind in kinds { if !nostr.Kind.from_u16(kind).is_replaceable() { return false } }
+    true
+}
+
+priv fn count_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter) -> u64 fails { lmdb.Error } {
+    let by_time_only = filter.ids is .None && filter.authors is .None && filter.kinds is .None
+        && filter.search is .None && filter.tags.is_empty()
+    if !by_time_only { return select(t, dbs, filter, 0)?.len() }
+    let limit = filter.limit ?? std.u64.MAX
+    // With no bound at all the size of the index is the answer.
+    if filter.since is .None && filter.until is .None { return std.num.min(t.len(dbs.ci)?, limit) }
+    let query = compile(filter)
+    let count: u64 = 0
+    if limit > 0 && query.since <= query.until {
+        walk(t, dbs.ci, .Time, query.since, query.until) { _ =>
+            count += 1
+            count < limit
+        }?
+    }
+    count
+}
+
+priv fn status_of(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId) -> nostr.Store.Status fails { lmdb.Error } {
+    if is_deleted(t, dbs, id)? { return .Deleted }
+    if load(t, dbs, id.bytes)? is .Some(_) { return .Stored }
+    .Unknown
+}
+
+priv fn event_of(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId) -> Option<nostr.Event> fails { lmdb.Error } {
+    let .Some(e) = load(t, dbs, id.bytes)? else { return .None }
+    .Some(to_event(e)?)
+}
+
+priv fn events_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter) -> Vec<nostr.Event> fails { lmdb.Error } {
+    let hits = select(t, dbs, filter, 0)?
+    let out: Vec<nostr.Event> = Vec.with_capacity(hits.len())
+    for hit in hits { out.push(to_event(indexed(t, dbs, hit.id.bytes)?)?) }
+    out
+}
+
+priv fn ids_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: nostr.Timestamp)
+    -> Vec<(nostr.EventId, nostr.Timestamp)>
+    fails { lmdb.Error }
+{
+    let hits = select(t, dbs, filter, now.secs)?
+    [(hit.id, nostr.Timestamp.from_secs(hit.created_at)) for hit in hits if !hit.expired]
+}

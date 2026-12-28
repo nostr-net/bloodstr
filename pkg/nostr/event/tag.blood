@@ -1,0 +1,121 @@
+namespace nostr
+
+/// One tag of a list: a name and its values. Copying it copies the view, not the text.
+@derive(Copy)
+pub struct Tag {
+    priv ends: [u32]
+    priv start: u32
+    priv text: view str
+}
+
+/// The fields `first..end` of `w` as a tag.
+priv fn row(w: Tag.Writer, first: u64, end: u64) -> Tag from { w } {
+    let start: u32 = if first == 0 { 0 } else { w.ends[first - 1] }
+    Tag { ends: w.ends.view_of()[first..end], start, text: w.text }
+}
+
+/// How many fields; never zero.
+@inline
+pub fn Tag.len(t: Tag) -> u64 { t.ends.len() }
+
+/// The field at `index`; the name is field 0.
+@inline
+pub fn Tag.get(t: Tag, index: u64) -> Option<view str> {
+    if index >= t.ends.len() { return .None }
+    let from = if index == 0 { t.start } else { t.ends[index - 1] }
+    .Some(t.text[from.to_u64()..t.ends[index].to_u64()])
+}
+
+/// The first field.
+@inline
+pub fn Tag.name(t: Tag) -> view str { t.get(0) ?? "" }
+
+/// The second field.
+@inline
+pub fn Tag.value(t: Tag) -> Option<view str> { t.get(1) }
+
+/// The fields as owned strings.
+pub fn Tag.to_vec(t: Tag) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(t.len())
+    for i in 0..t.len() { out.push((t.get(i) ?? "").to_owned()) }
+    out
+}
+
+/// The name, if it is one ASCII letter, which relays index.
+pub fn Tag.letter(t: Tag) -> Option<TagLetter> { TagLetter.of(t.name()) }
+
+/// Whether this is the NIP-70 `["-"]` tag.
+pub fn Tag.is_protected(t: Tag) -> bool { t.len() == 1 && t.name() == "-" }
+
+/// The field at `index`, which has to be there.
+pub fn Tag.field(t: Tag, index: u64) -> view str fails { Error } {
+    let .Some(field) = t.get(index) else { fail .MissingField { tag: t.name().to_owned(), index } }
+    field
+}
+
+/// The field at `index`, with a missing and an empty one both `.None`.
+pub fn Tag.optional(t: Tag, index: u64) -> Option<view str> {
+    let field = t.get(index)?
+    if field.is_empty() { .None } else { .Some(field) }
+}
+
+/// A hex public key; tags hold no other form.
+pub fn Tag.public_key(t: Tag, index: u64) -> PublicKey fails { Error } { PublicKey.from_hex(t.field(index)?)? }
+/// A hex event ID.
+pub fn Tag.event_id(t: Tag, index: u64) -> EventId fails { Error } { EventId.from_hex(t.field(index)?)? }
+/// A `<kind>:<pubkey>:<identifier>` address.
+pub fn Tag.address(t: Tag, index: u64) -> Address fails { Error } { Address.parse(t.field(index)?.to_owned())? }
+pub fn Tag.relay_url(t: Tag, index: u64) -> RelayUrl fails { Error } { RelayUrl.parse(t.field(index)?)? }
+/// Decimal seconds.
+pub fn Tag.timestamp(t: Tag, index: u64) -> Timestamp fails { Error } { Timestamp.parse(t.field(index)?)? }
+/// A decimal number.
+pub fn Tag.number(t: Tag, index: u64) -> u64 fails { Error } { parse_number(t.field(index)?, std.u64.MAX)? }
+
+/// A hex public key, if the field is there and not empty.
+pub fn Tag.optional_public_key(t: Tag, index: u64) -> Option<PublicKey> fails { Error } {
+    match t.optional(index) { .Some(field) => .Some(PublicKey.from_hex(field)?), .None => .None }
+}
+/// A hex event ID, if the field is there and not empty.
+pub fn Tag.optional_event_id(t: Tag, index: u64) -> Option<EventId> fails { Error } {
+    match t.optional(index) { .Some(field) => .Some(EventId.from_hex(field)?), .None => .None }
+}
+/// An address, if the field is there and not empty.
+pub fn Tag.optional_address(t: Tag, index: u64) -> Option<Address> fails { Error } {
+    match t.optional(index) { .Some(field) => .Some(Address.parse(field.to_owned())?), .None => .None }
+}
+/// A relay URL, if the field is there and not empty.
+pub fn Tag.optional_relay_url(t: Tag, index: u64) -> Option<RelayUrl> fails { Error } {
+    match t.optional(index) { .Some(field) => .Some(RelayUrl.parse(field)?), .None => .None }
+}
+
+impl Eq for Tag {
+    fn eq(a: Tag, b: Tag) -> bool {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() { if (a.get(i) ?? "") != (b.get(i) ?? "") { return false } }
+        true
+    }
+}
+
+priv fn put_tag(t: Tag, mut out: [u8], mut at: u64) {
+    put_bytes(mut out, mut at, b"[")
+    for i in 0..t.len() {
+        if i > 0 { put_bytes(mut out, mut at, b",") }
+        std.json.put_str(mut out, mut at, t.get(i) ?? "")
+    }
+    put_bytes(mut out, mut at, b"]")
+}
+
+impl Show for Tag {
+    fn show(x: Tag, mut s: str) {
+        s.push("[")
+        for i in 0..x.len() {
+            if i > 0 { s.push(",") }
+            s.push(std.json.encode(x.get(i) ?? ""))
+        }
+        s.push("]")
+    }
+}
+
+impl ToTag for Tag {
+    fn write_tag(x: Tag, mut w: Tag.Writer) { for i in 0..x.len() { w.push(x.get(i) ?? "") } }
+}

@@ -1,0 +1,340 @@
+// Range-based set reconciliation: a message is a sequence of ranges of the ordered set, each
+// skipped, summarised by a fingerprint, or listed id by id. A side answers a fingerprint that
+// differs from its own by splitting the range, until the ranges are small enough to list.
+
+namespace negentropy
+
+/// The smallest frame limit a session accepts.
+pub const MIN_FRAME_LIMIT: u64 = 4096
+
+/// Protocol version 1.
+const VERSION: u8 = 0x61
+
+const MODE_SKIP: u64 = 0
+const MODE_FINGERPRINT: u64 = 1
+const MODE_ID_LIST: u64 = 2
+
+/// A range of at least twice this many items is split into this many fingerprints.
+const BUCKETS: u64 = 16
+
+/// The side that starts a reconciliation and learns the difference.
+pub struct Initiator {
+    priv storage: Storage
+    priv frame_limit: Option<u64>
+}
+
+/// The side that answers. It learns nothing.
+pub struct Responder {
+    priv storage: Storage
+    priv frame_limit: Option<u64>
+}
+
+/// The ids only one side holds, as the initiator sees it.
+pub struct Difference {
+    /// Held by the initiator alone.
+    pub have: Vec<Id> = []
+    /// Held by the responder alone.
+    pub need: Vec<Id> = []
+}
+
+priv fn check_limit(frame_limit: Option<u64>) fails { Error } {
+    if frame_limit is .Some(limit) && limit < MIN_FRAME_LIMIT { fail .FrameLimitTooSmall { limit } }
+}
+
+/// `frame_limit` bounds the bytes of each message; without one a message grows with the difference.
+pub fn Initiator.new(move storage: Storage, frame_limit: Option<u64> = .None) -> Initiator fails { Error } {
+    check_limit(frame_limit)?
+    Initiator { storage, frame_limit }
+}
+
+/// The message that opens a reconciliation.
+pub fn Initiator.initiate(i: Initiator) -> Vec<u8> {
+    let out: Vec<u8> = [VERSION]
+    let previous: u64 = 0
+    split_range(i.storage, mut previous, 0, i.storage.len(), Bound.infinity(), mut out)
+    out
+}
+
+/// Reads an answer of the responder, appends what it reveals to `difference`, and returns the next
+/// message to send, or none when the difference is complete. An id can be reported in more than one
+/// round when a frame limit cuts an answer short.
+pub fn Initiator.reconcile(i: Initiator, reply: [u8], mut difference: Difference) -> Option<Vec<u8>> fails { Error } {
+    let version = read_version(reply)?
+    if version != VERSION { fail .UnsupportedVersion { byte: version } }
+    let out = answer(i.storage, i.frame_limit, reply, .Initiator, mut difference)?
+    if out.len() == 1 { .None } else { .Some(out) }
+}
+
+/// `frame_limit` bounds the bytes of each answer; without one an answer grows with the difference.
+pub fn Responder.new(move storage: Storage, frame_limit: Option<u64> = .None) -> Responder fails { Error } {
+    check_limit(frame_limit)?
+    Responder { storage, frame_limit }
+}
+
+/// The answer to a message of the initiator. A message of another protocol version is answered with
+/// the version spoken here.
+pub fn Responder.reply(r: Responder, message: [u8]) -> Vec<u8> fails { Error } {
+    if read_version(message)? != VERSION { return [VERSION] }
+    let none = Difference {}
+    answer(r.storage, r.frame_limit, message, .Responder, mut none)?
+}
+
+priv fn read_version(message: [u8]) -> u8 fails { Error } {
+    let at: u64 = 0
+    let byte = read_bytes(message, mut at, 1)?[0]
+    if byte < 0x60 || byte > 0x6f { fail .InvalidVersion { byte } }
+    byte
+}
+
+/// Whether a message of `len` bytes leaves no room for another range.
+priv fn exceeds(frame_limit: Option<u64>, len: u64) -> bool {
+    frame_limit is .Some(limit) && len > limit - 200
+}
+
+@derive(Copy)
+priv enum Role {
+    Initiator
+    Responder
+}
+
+/// The message that answers `message`, whose version byte has been checked.
+priv fn answer(storage: Storage, frame_limit: Option<u64>, message: [u8], role: Role, mut difference: Difference) -> Vec<u8> fails { Error } {
+    let out: Vec<u8> = [VERSION]
+    let at: u64 = 1
+    let previous_in: u64 = 0
+    let previous_out: u64 = 0
+    let lower: u64 = 0
+    let previous_bound = Bound.before(0)
+    // Whether ranges were passed over since the last one written, which a skip range then covers.
+    let skipped = false
+    // Items below the last bound written to `out` end here.
+    let written: u64 = 0
+
+    // Buffers reused across ranges.
+    let range: Vec<u8> = []
+    let theirs: Vec<Id> = []
+    let matched: Vec<bool> = []
+
+    while at < message.len() {
+        range.clear()
+        let bound = read_bound(message, mut at, mut previous_in)?
+        let mode = read_var_int(message, mut at)
+        if mode > MODE_ID_LIST { fail .UnknownMode { mode } }
+        let upper = lower_bound(storage, lower, bound.item)
+
+        if mode == MODE_SKIP {
+            skipped = true
+        } else if mode == MODE_FINGERPRINT {
+            let theirs_digest = read_bytes(message, mut at, FINGERPRINT_LEN)?
+            if theirs_digest == fingerprint(storage, lower, upper)[..] {
+                skipped = true
+            } else {
+                if skipped {
+                    skipped = false
+                    push_skip(mut range, mut previous_out, previous_bound)
+                }
+                split_range(storage, mut previous_out, lower, upper, bound, mut range)
+            }
+        } else {
+            let count = read_var_int(message, mut at)
+            // The count comes from the peer: check that the message holds that many ids.
+            if count > (message.len() - at) / ID_LEN { fail .Truncated }
+            let listed = read_bytes(message, mut at, count * ID_LEN)?
+            match role {
+                .Initiator => {
+                    skipped = true
+                    compare(storage, lower, upper, listed, mut theirs, mut matched, mut difference)
+                }
+                .Responder => {
+                    if skipped {
+                        skipped = false
+                        push_skip(mut range, mut previous_out, previous_bound)
+                    }
+                    // As many ids as the frame has room for; the rest of the range is answered by the
+                    // fingerprint below.
+                    let end = upper
+                    if frame_limit is .Some(limit) {
+                        let room = if out.len() > limit - 200 { 0 } else { (limit - 200 - out.len()) / ID_LEN + 1 }
+                        end = std.num.min(upper, lower + room)
+                    }
+                    push_bound(mut range, mut previous_out, if end == upper { bound } else { Bound.at(storage.items[end]) })
+                    push_var_int(mut range, MODE_ID_LIST)
+                    push_var_int(mut range, end - lower)
+                    out.push_bytes(range)
+                    for i in lower..end { out.push_bytes(storage.items[i].id.bytes) }
+                    range.clear()
+                    upper = end
+                    written = end
+                }
+            }
+        }
+
+        if exceeds(frame_limit, out.len() + range.len()) {
+            // Stop here and answer with one fingerprint for the remaining range. The receiver reads
+            // that range as starting at the last bound written, so fingerprint from there.
+            let rest = fingerprint(storage, written, storage.len())
+            push_bound(mut out, mut previous_out, Bound.infinity())
+            push_var_int(mut out, MODE_FINGERPRINT)
+            out.push_bytes(rest)
+            break
+        }
+        if !range.is_empty() {
+            written = upper
+            out.push_bytes(range)
+        }
+        lower = upper
+        previous_bound = bound
+    }
+    out
+}
+
+priv fn push_skip(mut out: Vec<u8>, mut previous: u64, bound: Bound) {
+    push_bound(mut out, mut previous, bound)
+    push_var_int(mut out, MODE_SKIP)
+}
+
+/// Sorts the ids of `from..to` into those `listed` by the peer too and those it lacks, and the
+/// listed ones into those we lack. `theirs` and `matched` are scratch space.
+priv fn compare(storage: Storage, from: u64, to: u64, listed: [u8], mut theirs: Vec<Id>, mut matched: Vec<bool>, mut difference: Difference) {
+    // Sorted rather than hashed: ids chosen by a peer cannot degrade the lookups.
+    theirs.clear()
+    let at: u64 = 0
+    while at < listed.len() {
+        let id = Id { bytes: [0; 32] }
+        for i in 0..ID_LEN { id.bytes[i] = listed[at + i] }
+        theirs.push(id)
+        at += ID_LEN
+    }
+    theirs.sort_unstable()
+    theirs.dedup()
+    matched.clear()
+    for _ in 0..theirs.len() { matched.push(false) }
+
+    for i in from..to {
+        let id = storage.items[i].id
+        let found = theirs.binary_search(id) catch { std.NotFound => theirs.len() }
+        if found < theirs.len() && !matched[found] {
+            matched[found] = true
+        } else {
+            difference.have.push(id)
+        }
+    }
+    for i in 0..theirs.len() {
+        if !matched[i] { difference.need.push(theirs[i]) }
+    }
+}
+
+/// Appends the ranges that describe `lower..upper`: the ids themselves if few, else fingerprints of
+/// equal parts.
+priv fn split_range(storage: Storage, mut previous: u64, lower: u64, upper: u64, bound: Bound, mut out: Vec<u8>) {
+    let count = upper - lower
+    if count < BUCKETS * 2 {
+        push_bound(mut out, mut previous, bound)
+        push_var_int(mut out, MODE_ID_LIST)
+        push_var_int(mut out, count)
+        for i in lower..upper { out.push_bytes(storage.items[i].id.bytes) }
+        return
+    }
+    let per_bucket = count / BUCKETS
+    let with_extra = count % BUCKETS
+    let from = lower
+    for bucket in 0..BUCKETS {
+        let to = from + per_bucket + if bucket < with_extra { 1 } else { 0 }
+        let end = if to == upper { bound } else { Bound.between(storage.items[to - 1], storage.items[to]) }
+        push_bound(mut out, mut previous, end)
+        push_var_int(mut out, MODE_FINGERPRINT)
+        out.push_bytes(fingerprint(storage, from, to))
+        from = to
+    }
+}
+
+/// The upper end of a range: an item of which only the first `id_len` bytes of the id are sent,
+/// the others being zero.
+@derive(Copy)
+priv struct Bound {
+    item: Item
+    id_len: u64
+}
+
+/// The bound at exactly `item`.
+priv fn Bound.at(item: Item) -> Bound { Bound { item, id_len: ID_LEN } }
+
+/// The bound below every item of `timestamp`.
+priv fn Bound.before(timestamp: u64) -> Bound {
+    Bound { item: Item { timestamp, id: Id { bytes: [0; 32] } }, id_len: 0 }
+}
+
+/// The bound above every item.
+priv fn Bound.infinity() -> Bound { Bound.before(std.u64.MAX) }
+
+/// The shortest bound that separates `prev` from `next`, its successor in a storage.
+priv fn Bound.between(prev: Item, next: Item) -> Bound {
+    if next.timestamp != prev.timestamp { return Bound.before(next.timestamp) }
+    // Items of one storage are distinct, so ids of one timestamp differ somewhere.
+    let len: u64 = 1
+    while len < ID_LEN && next.id.bytes[len - 1] == prev.id.bytes[len - 1] {
+        len += 1
+    }
+    let bound = Bound.before(next.timestamp)
+    for i in 0..len { bound.item.id.bytes[i] = next.id.bytes[i] }
+    bound.id_len = len
+    bound
+}
+
+/// Appends `n` as a big-endian base-128 number whose bytes all but the last have the high bit set.
+priv fn push_var_int(mut out: Vec<u8>, n: u64) {
+    let shift: u64 = 0
+    while shift < 63 && (n >> (shift + 7)) != 0 {
+        shift += 7
+    }
+    while shift > 0 {
+        out.push((n >> shift).to_u8() | 0x80)
+        shift -= 7
+    }
+    out.push(n.to_u8() & 0x7f)
+}
+
+/// Reads a base-128 number, stopping at the end of the input; bits above 64 are dropped.
+priv fn read_var_int(message: [u8], mut at: u64) -> u64 {
+    let n: u64 = 0
+    while at < message.len() {
+        let byte = message[at]
+        at += 1
+        n = (n << 7) | (byte & 0x7f).to_u64()
+        if (byte & 0x80) == 0 { break }
+    }
+    n
+}
+
+priv fn read_bytes(message: [u8], mut at: u64, len: u64) -> [u8] from { message } fails { Error } {
+    if len > message.len() - at { fail .Truncated }
+    let start = at
+    at += len
+    message[start..at]
+}
+
+/// Timestamps travel as one plus the difference from the previous one; 0 stands for infinity.
+priv fn read_bound(message: [u8], mut at: u64, mut previous: u64) -> Bound fails { Error } {
+    let encoded = read_var_int(message, mut at)
+    let delta = if encoded == 0 { std.u64.MAX } else { encoded - 1 }
+    previous = delta.saturating_add(previous)
+    let len = read_var_int(message, mut at)
+    let prefix = read_bytes(message, mut at, len)?
+    if len > ID_LEN { fail .IdTooLong { len } }
+    let bound = Bound.before(previous)
+    for i in 0..len { bound.item.id.bytes[i] = prefix[i] }
+    bound.id_len = len
+    bound
+}
+
+priv fn push_bound(mut out: Vec<u8>, mut previous: u64, bound: Bound) {
+    let timestamp = bound.item.timestamp
+    if timestamp == std.u64.MAX {
+        push_var_int(mut out, 0)
+    } else {
+        push_var_int(mut out, timestamp.saturating_sub(previous).saturating_add(1))
+    }
+    previous = timestamp
+    push_var_int(mut out, bound.id_len)
+    out.push_bytes(bound.item.id.bytes[..bound.id_len])
+}

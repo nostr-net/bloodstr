@@ -1,0 +1,23 @@
+/// Copies a user's notes into a SQLite file, asking the relay only for what is missing (NIP-77):
+/// `blood run examples.sync.main -- npub1.. notes.db`.
+namespace examples.sync
+
+@derive(Copy)
+pub enum Error { Usage }
+
+impl Show for Error { fn show(_x: Error, mut s: str) { s.push("usage: sync NPUB FILE") } }
+
+pub fn main() fails { Error, nostr.Error, nostr.client.Error, nostr.Store.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.client.Defaults } {
+        let args = std.os.args()
+        if args.len() != 2 { fail .Usage }
+        let notes = nostr.Filter { authors: .Some([nostr.PublicKey.parse(args[0])?]), kinds: .Some([.TextNote]) }
+        provide { nostr.sqlite.Open(args[1].clone()) } {
+            nostr.client.run(relays: ["wss://nos.lol"]) { client =>
+                let report = client.sync(notes)?
+                for failure in report.failed { std.sys.Stdio.write_out("${failure.relay}: ${failure.refusal}\n")? }
+                std.sys.Stdio.write_out("${report.received.len()} new notes, ${nostr.Store.count(notes)?} in the file\n")?
+            }?
+        }
+    }
+}

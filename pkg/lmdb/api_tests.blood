@@ -1,0 +1,513 @@
+// Cursors, ranges, deep trees, database handles, readers beside a writer, and reuse of free pages.
+namespace lmdb;
+
+priv fn be(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(i)
+    out
+}
+
+priv fn be_of(k: [u8]) -> u64 { std.bytes.load_u64_be(k, 0) }
+
+priv fn same(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn be_bounds(from: Option<u64>, to: Option<u64>) -> Bounds {
+    Bounds {
+        from: match from { .Some(v) => .Some(be(v)), .None => .None },
+        to: match to { .Some(v) => .Some(be(v)), .None => .None },
+    }
+}
+
+/// The keys inside the bounds, as numbers, walked upwards or downwards.
+priv fn walk(t: ReadTxn, db: Db, move bounds: Bounds, up: bool) -> Vec<u64> fails { Error } {
+    let out: Vec<u64> = []
+    let c = t.cursor(db, move bounds)
+    defer c.close()
+    loop {
+        let found: Option<Entry> = if up { c.next(t)? } else { c.prev(t)? }
+        let .Some(e) = found else { break }
+        out.push(be_of(e.key))
+    }
+    out
+}
+
+priv fn bounded_cases(mut w: WriteTxn) fails { Error } {
+    let db = w.create_db("r")?
+    for i in [10u64, 20, 30, 40] { w.put(db, be(i), "")? }
+    let t: view ReadTxn = w.as_read()
+    assert same(walk(t, db, .{}, true)?, [10u64, 20, 30, 40])
+    assert same(walk(t, db, .{}, false)?, [40u64, 30, 20, 10])
+    assert same(walk(t, db, be_bounds(.Some(20), .Some(31)), true)?, [20u64, 30])
+    assert same(walk(t, db, be_bounds(.Some(21), .Some(40)), true)?, [30u64])
+    assert same(walk(t, db, be_bounds(.Some(15), .Some(35)), false)?, [30u64, 20])
+    assert same(walk(t, db, be_bounds(.Some(11), .None), false)?, [40u64, 30, 20])
+    assert same(walk(t, db, be_bounds(.None, .Some(30)), false)?, [20u64, 10])
+    assert same(walk(t, db, be_bounds(.None, .Some(99)), false)?, [40u64, 30, 20, 10])
+    assert walk(t, db, be_bounds(.Some(41), .None), true)?.is_empty()
+    assert walk(t, db, be_bounds(.None, .Some(10)), false)?.is_empty()
+    assert walk(t, db, be_bounds(.Some(30), .Some(30)), true)?.is_empty()
+    let c = t.cursor(db, from: .Some(be(20)), to: .Some(be(40)))
+    defer c.close()
+    assert c.seek(t, be(1))?.is_some()
+    if c.current(t)? is .Some(e) { assert be_of(e.key) == 20 }
+    assert c.seek(t, be(40))?.is_none()
+    if c.prev(t)? is .Some(e) { assert be_of(e.key) == 30 }
+    assert c.next(t)?.is_none()
+    if c.current(t)? is .Some(e) { assert be_of(e.key) == 30 }
+    assert c.find(t, be(10))?.is_none()
+}
+
+// Several cursors walk at once, and keep their places while others delete.
+priv fn cursors_beside_deletes(mut w: WriteTxn) fails { Error } {
+    let db = w.create_db("r")?
+    let a = w.as_read().cursor(db)
+    defer a.close()
+    let b = w.as_read().cursor(db)
+    defer b.close()
+    assert a.first(w.as_read())?.is_some()
+    assert b.find(w.as_read(), be(20))?.is_some()
+    b.delete(mut w)?
+    if b.current(w.as_read())? is .Some(e) { assert be_of(e.key) == 30 }
+    if a.next(w.as_read())? is .Some(e) { assert be_of(e.key) == 30 }
+    a.delete(mut w)?
+    if b.next(w.as_read())? is .Some(e) { assert be_of(e.key) == 40 }
+    if b.prev(w.as_read())? is .Some(e) { assert be_of(e.key) == 10 }
+    b.delete(mut w)?
+    if a.current(w.as_read())? is .Some(e) { assert be_of(e.key) == 40 }
+    assert w.as_read().len(db)? == 1
+    let last = w.as_read().cursor(db)
+    defer last.close()
+    assert last.last(w.as_read())?.is_some()
+    last.delete(mut w)?
+    assert last.current(w.as_read())?.is_none()
+    assert last.next(w.as_read())?.is_none()
+    assert w.as_read().len(db)? == 0
+}
+
+priv fn value_cursor_cases(mut w: WriteTxn) fails { Error } {
+    let db = w.create_multi_db("d")?
+    for k in ["a", "b", "c"] {
+        for v in ["1", "3", "5"] { w.put(db, k, v)? }
+    }
+    let c = w.as_read().cursor(db)
+    defer c.close()
+    assert c.find(w.as_read(), "b")?.is_some()
+    assert c.value_count(w.as_read())? == 3
+    if c.next_value(w.as_read())? is .Some(e) { assert std.bytes.cmp(e.value, "3") is .Equal }
+    c.delete(mut w)?
+    if c.next_value(w.as_read())? is .Some(e) { assert std.bytes.cmp(e.value, "5") is .Equal }
+    assert c.next_value(w.as_read())?.is_none()
+    if c.prev_value(w.as_read())? is .Some(e) { assert std.bytes.cmp(e.value, "1") is .Equal }
+    if c.next_key(w.as_read())? is .Some(e) { assert std.bytes.cmp(e.key, "c") is .Equal }
+    if c.prev_key(w.as_read())? is .Some(e) { assert std.bytes.cmp(e.key, "b") is .Equal && std.bytes.cmp(e.value, "5") is .Equal }
+    if c.seek_value(w.as_read(), "a", "2")? is .Some(e) { assert std.bytes.cmp(e.value, "3") is .Equal }
+    assert c.find_value(w.as_read(), "a", "2")?.is_none()
+    assert !w.delete_value(db, "a", "2")?
+    assert w.delete_value(db, "a", "3")?
+    assert c.find(w.as_read(), "c")?.is_some()
+    c.delete_key(mut w)?
+    assert w.as_read().len(db)? == 4
+    assert w.as_read().get(db, "c")?.is_none()
+    assert (try w.put(db, "a", "1", .New)) is .Err(.KeyExists)
+    assert (try w.put(db, "a", "0", .Append)) is .Err(.OutOfOrder)
+}
+
+test "bounded cursors walk their range both ways" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4 }) { env =>
+                env.write { mut w =>
+                    bounded_cases(mut w)?
+                    cursors_beside_deletes(mut w)?
+                    check_writer(mut w)?
+                }?
+            }?
+        }?
+    }
+}
+
+test "cursors walk and delete the values of a multi-database" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4 }) { env =>
+                env.write { mut w =>
+                    value_cursor_cases(mut w)?
+                    check_writer(mut w)?
+                }?
+            }?
+        }?
+    }
+}
+
+/// A pseudo-random permutation of `0..n` for `n` a power of two.
+priv fn scatter(i: u64, n: u64) -> u64 { (i * 40503 + 12345) & (n - 1) }
+
+/// `size` bytes beginning with `i`.
+priv fn numbered(i: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    for b in 0u64..std.num.min(size, 8) { out[b] = ((i >> (b * 8)) & 255).to_u8() }
+    out
+}
+
+priv fn deep_values(env: Env, width: Width, size: u64) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 16384
+    env.write { mut w =>
+        let db = w.create_multi_db("deep", width: width)?
+        for i in 0..n {
+            w.put(db, "one", numbered(scatter(i, n), size))?
+            if i % 16 == 0 { w.put(db, "two", numbered(i, size))? }
+        }
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let db = w.as_read().open_multi_db("deep")?
+        let c = w.as_read().cursor(db)
+        defer c.close()
+        assert c.find(w.as_read(), "one")?.is_some()
+        assert c.value_count(w.as_read())? == n
+        for i in 0..n * 3 / 4 { assert w.delete_value(db, "one", numbered(scatter(i * 5 & (n - 1), n), size))? }
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let db = w.as_read().open_multi_db("deep")?
+        check_writer(mut w)?
+        let c = w.as_read().cursor(db)
+        defer c.close()
+        assert c.find(w.as_read(), "one")?.is_some()
+        assert c.value_count(w.as_read())? == n / 4
+        let seen: u64 = 1
+        while c.next_value(w.as_read())? is .Some(_) { seen += 1 }
+        assert seen == n / 4
+        for _ in 0..n / 4 {
+            assert c.find(w.as_read(), "one")?.is_some()
+            c.delete(mut w)?
+        }
+        assert c.find(w.as_read(), "one")?.is_none()
+        assert w.as_read().len(db)? == n / 16
+        w.remove_db(db)?
+        check_writer(mut w)?
+    }?
+}
+
+test "value trees of several levels grow and empty" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4, map_size: 268435456, durability: .Deferred }) { env =>
+                deep_values(env, .Varying, 200)?
+                deep_values(env, .Fixed, 8)?
+                deep_values(env, .Fixed, 48)?
+            }?
+        }?
+    }
+}
+
+priv fn long_key(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(400, 'k')
+    for b in 0u64..8 { out[b] = ((i >> (56 - b * 8)) & 255).to_u8() }
+    out
+}
+
+priv fn deep_keys(env: Env) needs { std.sys.Fs } fails { Error } {
+    let n: u64 = 8192
+    env.write { mut w =>
+        let db = w.create_db("keys")?
+        for i in 0..n { w.put(db, long_key(scatter(i, n)), "v")? }
+        assert w.as_read().stat(db)?.depth >= 4
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let db = w.as_read().open_db("keys")?
+        for i in 0..n {
+            if i % 8 != 3 { assert w.delete(db, long_key(scatter(i * 3 & (n - 1), n)))? }
+        }
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let db = w.as_read().open_db("keys")?
+        let c = w.as_read().cursor(db)
+        defer c.close()
+        while c.next(w.as_read())?.is_some() { c.delete(mut w)? }
+        assert w.as_read().stat(db)?.depth == 0
+        check_writer(mut w)?
+    }?
+}
+
+test "a tree of long keys grows four levels and empties" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4, map_size: 268435456, durability: .Deferred }) { env => deep_keys(env)? }?
+        }?
+    }
+}
+
+priv fn missing(t: ReadTxn, name: str) {
+    let found: Result<(), Error> = try open_and_drop(t, name)
+    assert found is .Err(.DatabaseNotFound)
+}
+
+priv fn open_and_drop(t: ReadTxn, name: str) fails { Error } { let _ = t.open_db(name)? }
+
+priv fn open_new(mut w: WriteTxn, name: str) fails { Error } { let _ = w.create_db(name)? }
+
+priv fn handle_reuse(env: Env) needs { std.sys.Fs } fails { Error } {
+    // Looking for databases that are not there takes none of the places.
+    env.read { t =>
+        for name in ["x", "y", "z"] { missing(t, name) }
+    }?
+    env.write { mut w => open_new(mut w, "kept")? }?
+    let db: Db = env.read { t => t.open_db("kept")? }?
+    env.write { mut w => w.put(db, "k", "v")? }?
+    // A handle opened by an earlier transaction works in later ones.
+    env.read { t => assert t.get(db, "k")?.is_some() }?
+}
+
+priv fn main_and_named(env: Env) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let root = w.as_read().main_db()
+        w.put(root, "plain", "data")?
+        let a = w.create_db("a")?
+        w.put(a, "k", Vec.filled(9000, 1u8))?
+        assert (try w.put(root, "a", "x")) is .Err(.ReservedKey)
+        assert (try delete_and_drop(mut w, root, "a")) is .Err(.ReservedKey)
+        assert w.as_read().len(root)? == 2
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let a = w.as_read().open_db("a")?
+        w.clear(a)?
+        assert w.as_read().len(a)? == 0
+        assert w.as_read().stat(a)?.overflow_pages == 0
+        check_writer(mut w)?
+    }?
+    env.write { mut w =>
+        let a = w.as_read().open_db("a")?
+        w.put(a, "again", "1")?
+        w.remove_db(a)?
+        assert (try w.put(a, "k", "v")) is .Err(.StaleDatabase)
+        check_writer(mut w)?
+    }?
+    env.read { t =>
+        missing(t, "a")
+        assert t.len(t.main_db())? == 1
+    }?
+}
+
+priv fn kind_mismatches(env: Env) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let _ = w.create_db("one")?
+        let _ = w.create_multi_db("many")?
+        w.put(w.as_read().main_db(), "plain", "data")?
+    }?
+    env.read { t =>
+        let as_multi: Result<(), Error> = try open_multi_and_drop(t, "one")
+        assert as_multi is .Err(.WrongDatabaseKind)
+        let as_single: Result<(), Error> = try open_and_drop(t, "many")
+        assert as_single is .Err(.WrongDatabaseKind)
+        let data: Result<(), Error> = try open_and_drop(t, "plain")
+        assert data is .Err(.NotDatabase)
+    }?
+}
+
+priv fn delete_and_drop(mut w: WriteTxn, db: Db, key: str) fails { Error } { let _ = w.delete(db, key)? }
+
+priv fn open_multi_and_drop(t: ReadTxn, name: str) fails { Error } { let _ = t.open_multi_db(name)? }
+
+test "handles outlive their transaction and missing names take no place" {
+    provide { std.sys.Host } {
+        with_dir { path => with_env(path, Options { max_dbs: 1 }) { env => handle_reuse(env)? }? }?
+    }
+}
+
+test "named databases beside plain keys, clear and remove" {
+    provide { std.sys.Host } {
+        with_dir { path => with_env(path, Options { max_dbs: 4 }) { env => main_and_named(env)? }? }?
+    }
+}
+
+test "a database is opened only as the kind it was created" {
+    provide { std.sys.Host } {
+        with_dir { path => with_env(path, Options { max_dbs: 4 }) { env => kind_mismatches(env)? }? }?
+    }
+}
+
+priv fn write_generation(env: Env, generation: u64) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let db = w.create_db("g")?
+        let value: Vec<u8> = Vec.filled(700, (generation & 255).to_u8())
+        for i in 0u64..200 { w.put(db, be(i), value.view_of())? }
+    }?
+}
+
+/// Every key of one snapshot carries the same generation; answers it.
+priv fn read_generation(t: ReadTxn) -> u64 fails { Error } {
+    let db = t.open_db("g")?
+    let c = t.cursor(db)
+    defer c.close()
+    let first: u64 = 256
+    let count: u64 = 0
+    while c.next(t)? is .Some(e) {
+        if first == 256 { first = e.value[0].to_u64() }
+        assert e.value[0].to_u64() == first && e.value[699].to_u64() == first
+        count += 1
+    }
+    assert count == 200
+    first
+}
+
+priv fn reader_loop(env: Env) -> u64 needs { std.sys.Fs } {
+    let seen: u64 = 0
+    for _ in 0..150 {
+        env.read { t => assert read_generation(t)? >= 1 } catch {
+            e => {
+                let _ = dbg("$e")
+                return seen
+            },
+        }
+        seen += 1
+    }
+    seen
+}
+
+priv fn readers_beside_writer(env: Env) needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    write_generation(env, 1)?
+    scope {
+        let a = fork { reader_loop(env) }
+        let b = fork { reader_loop(env) }
+        let c = fork { reader_loop(env) }
+        for g in 2u64..60 {
+            write_generation(env, g) catch { _ => assert false }
+        }
+        assert a.join_ok() == 150
+        assert b.join_ok() == 150
+        assert c.join_ok() == 150
+    }
+    env.read { t => assert read_generation(t)? == 59 }?
+    check_committed(env)?
+}
+
+test "concurrent readers see whole snapshots while a writer commits" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4, durability: .Deferred }) { env => readers_beside_writer(env)? }?
+        }?
+    }
+}
+
+priv fn last_page(env: Env) -> u64 fails { Error } { env.info()?.last_page }
+
+priv fn reuse_cases(env: Env) needs { std.sys.Fs } fails { Error } {
+    for g in 1u64..11 { write_generation(env, g)? }
+    let settled: u64 = last_page(env)?
+    for g in 11u64..41 { write_generation(env, g)? }
+    // Without readers the file stops growing.
+    assert last_page(env)? <= settled + 4
+
+    let old = env.begin_read()?
+    held_reader(env, old) catch {
+        e => {
+            old.close()
+            fail e
+        },
+    }
+    old.close()
+    let grown: u64 = last_page(env)?
+    for g in 61u64..101 { write_generation(env, g)? }
+    assert last_page(env)? <= grown + 4
+    check_committed(env)?
+}
+
+/// An open snapshot keeps its pages from being reused.
+priv fn held_reader(env: Env, old: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    assert read_generation(old)? == 40
+    let before: u64 = last_page(env)?
+    for g in 41u64..61 { write_generation(env, g)? }
+    assert last_page(env)? > before + 100
+    assert read_generation(old)? == 40
+    assert env.info()?.readers >= 1
+}
+
+test "free pages are reused, but not those an open snapshot still reads" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4, durability: .Deferred, map_size: 268435456 }) { env => reuse_cases(env)? }?
+        }?
+    }
+}
+
+priv fn expect_readers_full(env: Env) needs { std.sys.Fs } fails { Error } {
+    let a = env.begin_read()?
+    let full: bool = second_reader(env) catch {
+        e => {
+            a.close()
+            fail e
+        },
+    }
+    a.close()
+    assert full
+}
+
+/// Whether a third reader finds no slot while two are open.
+priv fn second_reader(env: Env) -> bool needs { std.sys.Fs } fails { Error } {
+    let b = env.begin_read()?
+    let third: Result<(), Error> = try env.read { t => assert t.id() == 0 }
+    b.close()
+    third is .Err(.ReaderLimit { .. })
+}
+
+test "the reader table has a fixed number of slots and reuses them" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_readers: 2 }) { env =>
+                expect_readers_full(env)?
+                expect_readers_full(env)?
+                assert env.info()?.max_readers == 2
+            }?
+        }?
+    }
+}
+
+priv fn write_big(env: Env) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let db = w.create_db("m")?
+        w.put(db, "big", Vec.filled(100000, 7u8))?
+    }?
+}
+
+priv fn settings_cases(env: Env) needs { std.sys.Fs } fails { Error } {
+    let full: Result<(), Error> = try write_big(env)
+    assert full is .Err(.MapFull)
+    env.set_map_size(1048576)?
+    write_big(env)?
+    assert env.info()?.map_size == 1048576
+    env.sync()?
+    let other: Env = env.share()
+    let seen: u64 = entries(other) catch {
+        e => {
+            other.close()
+            fail e
+        },
+    }
+    other.close()
+    assert seen == 1
+    env.read { t =>
+        let db = t.open_db("m")?
+        if t.get(db, "big")? is .Some(v) { assert v.len() == 100000 }
+        assert t.get(db, "big")?.is_some()
+    }?
+}
+
+priv fn entries(env: Env) -> u64 needs { std.sys.Fs } fails { Error } {
+    env.read { t => t.len(t.open_db("m")?)? }?
+}
+
+test "a full map is raised, synced and read through a second handle" {
+    provide { std.sys.Host } {
+        with_dir { path => with_env(path, Options { max_dbs: 2, map_size: 65536, durability: .Deferred }) { env => settings_cases(env)? }? }?
+    }
+}

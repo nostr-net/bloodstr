@@ -1,0 +1,270 @@
+/// The outbox model: relay lists decide where requests go.
+namespace nostr.client
+
+priv const X: str = "wss://x.example"
+priv const Y: str = "wss://y.example"
+priv const SECRET_KEY_A: str = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99"
+priv const SECRET_KEY_B: str = "nsec1ufnus6pju578ste3v90xd5m2decpuzpql2295m3sknqcjzyys9ls0qlc85"
+
+priv fn relay_list(keys: nostr.Keys, listed: [(str, nostr.nip65.Usage)]) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let relays: Vec<nostr.nip65.Relay> = []
+    for (text, usage) in listed { relays.push(nostr.nip65.Relay { url: url(text)?, usage }) }
+    nostr.nip65.RelayList { relays }.to_draft().sign(keys)?
+}
+
+/// A filter for events that tag `key`.
+priv fn mentions(key: nostr.PublicKey) -> nostr.Filter {
+    nostr.Filter { tags: nostr.Filter.tag_queries([(nostr.TagLetter.P, key.to_hex())]) }
+}
+
+priv fn learn_lists(a: nostr.Keys, b: nostr.Keys) needs { std.sys.Clock, std.sys.Random, nostr.Outbox }
+    fails { nostr.Error, nostr.Outbox.Error } {
+    let read: nostr.nip65.Usage = .Read
+    let write: nostr.nip65.Usage = .Write
+    let both: nostr.nip65.Usage = .Both
+    nostr.Outbox.learn(relay_list(a, [
+        ("wss://relay.damus.io", both), ("wss://relay.nostr.bg", both), ("wss://nos.lol", write), ("wss://nostr.mom", read),
+    ])?, .None)?
+    nostr.Outbox.learn(relay_list(b, [
+        ("wss://relay.damus.io", write), ("wss://relay.nostr.info", both), ("wss://relay.rip", write),
+        ("wss://relay.snort.social", read),
+    ])?, .None)?
+}
+
+/// The part of `filter` the outbox gives the relay at `text`.
+priv fn share_of(filter: nostr.Filter, text: str) -> Option<nostr.Filter> needs { nostr.Outbox, std.Log } fails { nostr.Error } {
+    let limits = nostr.Outbox.Selection { read: 3, write: 3, hints: 3, delivered: 1, private_messages: 1 }
+    let at = url(text)?
+    for share in split_filter(filter, wants_private_relays(filter), limits) {
+        if share.url == at { return .Some(share.filter.clone()) }
+    }
+    .None
+}
+
+test "the kinds of a filter decide whether private message relays serve it" {
+    let keys = nostr.Keys.parse(SECRET_KEY_A)?
+    defer keys.wipe()
+    let key = keys.public_key()
+    let mentions = mentions(key)
+    assert !wants_private_relays(nostr.Filter {})
+    assert !wants_private_relays(kind_filter(.TextNote))
+    assert wants_private_relays(kind_filter(.GiftWrap))
+    assert wants_private_relays(nostr.Filter { kinds: .Some([.GiftWrapEphemeral, .TextNote]) })
+    assert wants_private_relays(mentions)
+    assert !wants_private_relays(nostr.Filter { kinds: .Some([.TextNote]), tags: mentions.tags.clone() })
+}
+
+test "a filter is split over the relays of the keys it names" {
+    provide { std.sys.Host, std.Log.Null, nostr.Outbox.Memory } {
+        let a = nostr.Keys.parse(SECRET_KEY_A)?
+        defer a.wipe()
+        let b = nostr.Keys.parse(SECRET_KEY_B)?
+        defer b.wipe()
+        learn_lists(a, b)?
+
+        // One author: its write relays, as far as the limit goes.
+        let one = nostr.Filter { authors: .Some([a.public_key()]) }
+        assert share_of(one, "wss://relay.damus.io")? == .Some(one.clone())
+        assert share_of(one, "wss://relay.nostr.bg")? == .Some(one.clone())
+        assert share_of(one, "wss://nostr.mom")? == .None
+
+        // Two authors: each relay is asked about those who write there.
+        let both = nostr.Filter { authors: .Some([a.public_key(), b.public_key()]) }
+        let sorted: Vec<nostr.PublicKey> = [a.public_key(), b.public_key()]
+        sorted.sort()
+        assert share_of(both, "wss://relay.damus.io")? == .Some(nostr.Filter { authors: .Some(sorted) })
+        assert share_of(both, "wss://relay.nostr.bg")? == .Some(one.clone())
+        assert share_of(both, "wss://nostr.mom")? == .None
+        assert share_of(both, "wss://relay.nostr.info")? == .Some(nostr.Filter { authors: .Some([b.public_key()]) })
+        assert share_of(both, "wss://relay.snort.social")? == .None
+
+        // Not about keys.
+        assert share_of(nostr.Filter { search: .Some("Test"), limit: .Some(10) }, "wss://relay.damus.io")? == .None
+
+        // Mentions: the read relays of the key.
+        let tagged = mentions(a.public_key())
+        assert share_of(tagged, "wss://relay.damus.io")? == .Some(tagged.clone())
+        assert share_of(tagged, "wss://relay.nostr.bg")? == .Some(tagged.clone())
+        assert share_of(tagged, "wss://nos.lol")? == .None
+        assert share_of(tagged, "wss://relay.rip")? == .None
+
+        // An author and a mentioned key: every relay of either gets the whole filter.
+        let mixed = nostr.Filter { authors: .Some([a.public_key()]), tags: mentions(b.public_key()).tags.clone() }
+        assert share_of(mixed, "wss://relay.damus.io")? == .Some(mixed.clone())
+        assert share_of(mixed, "wss://relay.nostr.bg")? == .Some(mixed.clone())
+        assert share_of(mixed, "wss://relay.snort.social")? == .Some(mixed.clone())
+
+        // An author with no known relay.
+        let stranger = nostr.Keys.generate()?
+        defer stranger.wipe()
+        assert split_filter(nostr.Filter { authors: .Some([stranger.public_key()]) }, false, nostr.Outbox.Selection { write: 3 })
+            .is_empty()
+    }
+}
+
+test "without an outbox, everything goes to the write relays" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let receiver = nostr.Keys.generate()?
+            defer receiver.wipe()
+            let wrap = nostr.Draft { kind: .GiftWrap, content: "sealed", tags: tags_of(receiver.public_key()) }.sign(keys)?
+            run { client =>
+                let _ = client.add_relay(url(A)?, RelayOptions { roles: Roles.WRITE })?
+                let _ = client.add_relay(url(B)?, RelayOptions { roles: Roles.READ })?
+                provide { Live(client) } { assert nostr.Relays.publish(wrap)?.accepted == [url(A)?] }
+            }?
+        }
+    }
+}
+
+priv fn tags_of(receiver: nostr.PublicKey) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    let hex = receiver.to_hex()
+    tags.push_row(["p", hex])
+    tags
+}
+
+test "with an outbox, an event also reaches the author's write relays" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B, X, Y])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let author = nostr.Keys.generate()?
+            defer author.wipe()
+            let friend = nostr.Keys.generate()?
+            defer friend.wipe()
+            // The relay list of the author is found on a discovery relay, the friend's on a read one.
+            keep_event(net, B, relay_list(author, [(X, .Write)])?)?
+            keep_event(net, A, relay_list(friend, [(Y, .Read)])?)?
+            let mention = nostr.Draft { kind: .TextNote, content: "hello", tags: tags_of(friend.public_key()) }.sign(author)?
+            run { client =>
+                let _ = client.add_relay(url(A)?)?
+                let _ = client.add_relay(url(B)?, RelayOptions { roles: Roles.DISCOVERY })?
+                provide { Live(client) } {
+                    let receipt = nostr.Relays.publish(mention)?
+                    let accepted: Vec<str> = ["$u" for u in receipt.accepted]
+                    accepted.sort()
+                    // B delivered the author's list, so the author's events go there too.
+                    assert accepted == [A, B, X, Y]
+                }
+                // Added for this request, without roles.
+                let .Some(x) = client.relay(url(X)?) else { fail Error.NoRelays }
+                assert x.roles == Roles.NONE
+            }?
+        }
+    }
+}
+
+test "a gift wrap goes to the receiver's inbox relays only" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, X])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let author = nostr.Keys.generate()?
+            defer author.wipe()
+            let receiver = nostr.Keys.generate()?
+            defer receiver.wipe()
+            let inbox = nostr.nip17.InboxRelays { relays: [url(X)?] }.to_draft().sign(receiver)?
+            keep_event(net, A, inbox)?
+            let wrap = nostr.Draft { kind: .GiftWrap, content: "sealed", tags: tags_of(receiver.public_key()) }.sign(author)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } { assert nostr.Relays.publish(wrap)?.accepted == [url(X)?] }
+            }?
+        }
+    }
+}
+
+test "a request about a key asks the relays that key writes to" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, X])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let author = nostr.Keys.generate()?
+            defer author.wipe()
+            keep_event(net, A, relay_list(author, [(X, .Write)])?)?
+            keep_event(net, X, note(author, "from home")?)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let filter = nostr.Filter { authors: .Some([author.public_key()]), kinds: .Some([.TextNote]) }
+                    let found = nostr.Relays.fetch([filter.clone()])?
+                    assert [e.content.clone() for e in found] == ["from home"]
+                    assert nostr.Outbox.freshness(author.public_key(), .ReadWrite)? == .Fresh
+                    // Looked for a moment ago: not asked again.
+                    let before = count_frames(net, A, "[\"REQ\"")?
+                    let _ = nostr.Relays.fetch([filter.clone()])?
+                    assert count_frames(net, A, "[\"REQ\"")? == before
+                }
+            }?
+        }
+    }
+}
+
+test "an explicit target ignores the outbox" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B, X])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let author = nostr.Keys.generate()?
+            defer author.wipe()
+            keep_event(net, A, relay_list(author, [(X, .Write)])?)?
+            let event = note(author, "there only")?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let target = url(B)?
+                    assert nostr.Relays.publish(event, .Some([target.clone()]))?.accepted == [target]
+                }
+            }?
+            assert connections_of(net, X)? == 0
+            assert count_frames(net, A, "[\"EVENT\"")? == 0
+        }
+    }
+}
+
+/// Fetches about an unknown key and reports whether its relay list counts as looked for.
+priv fn checked_after(down: [str], key: nostr.PublicKey, net: view std.sync.Shared<std.sync.Mutex<FakeNet>>)
+    -> nostr.Outbox.Freshness needs { Services, std.tasks.Tasks, nostr.Outbox }
+    fails { nostr.Error, Error, nostr.Outbox.Error } {
+    for text in down { script(net, text) { mut r => r.down = true }? }
+    run(relays: [A, B], fetch_timeout: .Some(seconds(3))) { client =>
+        provide { Live(client) } {
+            let _ = try nostr.Relays.fetch([nostr.Filter { authors: .Some([key]) }])
+        }
+    }?
+    nostr.Outbox.freshness(key, .ReadWrite)?
+}
+
+test "a key without a relay list is marked checked when relays answer" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            assert checked_after([B], keys.public_key(), net)? == .Fresh
+        }
+    }
+}
+
+test "a key stays unchecked while no relay answers" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Outbox.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            assert checked_after([A, B], keys.public_key(), net)? == .Unchecked
+        }
+    }
+}

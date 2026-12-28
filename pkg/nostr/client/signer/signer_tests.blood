@@ -1,0 +1,517 @@
+namespace nostr.client
+
+priv fn relay() -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse("wss://relay.example.com")? }
+
+/// The services a remote signer and its client need in memory.
+priv bundle SignerWorld = {
+    std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, nostr.Store.Memory, nostr.Relays.Memory, AuthPrompt.Ignore,
+}
+
+/// Signs, encrypts and decrypts through the ambient signer and checks it against `user`'s keys.
+priv fn use_signer(user: nostr.PublicKey)
+    needs { nostr.Signer, std.sys.Random, std.test.Asserts }
+    fails { nostr.Signer.Error, nostr.Error, nostr.nip04.Error, nostr.nip44.Error } {
+    assert nostr.Signer.public_key()? == user
+    let event = nostr.Signer.sign(nostr.Draft { kind: .TextNote, content: "gm" })?
+    assert event.pubkey == user && event.content == "gm"
+    event.verify()?
+
+    let other = nostr.Keys.generate()?
+    defer other.wipe()
+    let sealed = nostr.Signer.encrypt(other.public_key(), "hi", .Nip44)?
+    assert nostr.nip44.decrypt(other, user, sealed)? == "hi"
+    assert nostr.Signer.decrypt(other.public_key(), sealed, .Nip44)? == "hi"
+    let legacy = nostr.Signer.encrypt(other.public_key(), "yo", .Nip04)?
+    assert nostr.nip04.decrypt(other, user, legacy)? == "yo"
+    assert nostr.Signer.decrypt(other.public_key(), legacy, .Nip04)? == "yo"
+    assert (try nostr.Signer.decrypt(other.public_key(), "nonsense", .Nip44)) is .Err(e) && e is .Rejected { .. }
+}
+
+test "a client of a bunker URI signs, encrypts and decrypts through the remote signer" {
+    provide { SignerWorld } {
+        for secret in [true, false] {
+            let url = relay()?
+            let user = nostr.Keys.generate()?
+            let author = user.public_key()
+            provide { nostr.Signer.Local(move user), Approval.All } {
+                let keys = nostr.Keys.generate()?
+                let guard: Option<nostr.nip46.Secret> = if secret { .Some(nostr.nip46.Secret.new("s3")) } else { .None }
+                serve_signer(move keys, relays: [url.clone()], secret: move guard) { uri =>
+                    let client = nostr.Keys.generate()?
+                    provide { RemoteSigner(.Bunker(uri.duplicate()), move client, .{}) } {
+                        use_signer(author)?
+                    }
+                }?
+            }
+        }
+    }
+}
+
+/// Approves `connect` only with this metadata.
+priv layer Approval.Naming(move name: str): Approval {
+    fn approves(_client: nostr.PublicKey, request: nostr.nip46.Request) -> bool {
+        match request {
+            .Connect { metadata, .. } => match metadata { .Some(said) => said.name == .Some(name.clone()), .None => false }
+            _ => true
+        }
+    }
+}
+
+test "connect tells the signer what the client says about itself" {
+    provide { SignerWorld } {
+        let url = relay()?
+        let user = nostr.Keys.generate()?
+        let author = user.public_key()
+        provide { nostr.Signer.Local(move user), Approval.Naming("Satori") } {
+            let keys = nostr.Keys.generate()?
+            serve_signer(move keys, relays: [url.clone()]) { uri =>
+                let metadata = nostr.nip46.Metadata { name: .Some("Satori") }
+                let first = nostr.Keys.generate()?
+                provide { RemoteSigner(.Bunker(uri.duplicate()), move first, .{ metadata: .Some(move metadata) }) } {
+                    assert nostr.Signer.public_key()? == author
+                }
+                let second = nostr.Keys.generate()?
+                let refused: Result<(), nostr.Signer.Error> = try {
+                    provide { RemoteSigner(.Bunker(uri.duplicate()), move second, .{}) } { () }
+                }
+                assert refused is .Err(e) && e == .Rejected { reason: "rejected" }
+            }?
+        }
+    }
+}
+
+/// Asks the signer of `keys` as the client `client`, and writes the outcome as text.
+priv fn asked(signer: nostr.PublicKey, client: nostr.Keys, move request: nostr.nip46.Request) -> str
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let remote = Remote { signer, relays: [relay()?], timeout: std.time.seconds(10) }
+    match move try ask(remote, client, move request) {
+        .Ok(response) => "ok:${response.to_reply("id").result ?? ""}"
+        .Err(e) => "err:$e"
+    }
+}
+
+/// A `connect` request for `signer` carrying `secret`.
+priv fn connect_reply(signer: nostr.PublicKey, client: nostr.Keys, named: nostr.PublicKey, secret: str) -> str
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let request: nostr.nip46.Request = .Connect { signer: named, permissions: [], metadata: .None }
+    let call = request.to_call("c")
+    if !secret.is_empty() {
+        let shown = nostr.nip46.Secret.new(secret)
+        shown.add_to(mut call)
+        shown.wipe()
+    }
+    let remote = Remote { signer, relays: [relay()?], timeout: std.time.seconds(10) }
+    match move try call_signer(remote, client, call, .Connect) {
+        .Ok(reply) => reply.error ?? "ack"
+        .Err(e) => "$e"
+    }
+}
+
+test "the signer answers every method, and only clients that showed the secret" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let url = relay()?
+        let user = nostr.Keys.generate()?
+        let author = user.public_key()
+        provide { nostr.Signer.Local(move user), Approval.All } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url.clone()], secret: .Some(nostr.nip46.Secret.new("s3"))) { _ =>
+                assert asked(at, app, .Ping)? == "ok:pong"
+                assert asked(at, app, .GetPublicKey)? == "err:the signer refused: not connected"
+
+                assert connect_reply(at, app, at, "s4")? == "wrong secret"
+                assert connect_reply(at, app, at, "")? == "wrong secret"
+                assert connect_reply(at, app, author, "s3")? == "wrong remote signer public key"
+                assert connect_reply(at, app, at, "s3")? == "ack"
+
+                assert asked(at, app, .GetPublicKey)? == "ok:$author"
+                assert asked(at, app, .SwitchRelays)? == "ok:null"
+                assert asked(at, app, .Encrypt { cipher: .Nip44, peer: other.public_key(), plaintext: "hi" })?.starts_with("ok:")
+                assert asked(at, app, .Decrypt { cipher: .Nip04, peer: other.public_key(), payload: "nonsense" })?.starts_with("err:the signer refused: ")
+                let sealed = nostr.nip04.encrypt(other, author, "hello")?
+                assert asked(at, app, .Decrypt { cipher: .Nip04, peer: other.public_key(), payload: sealed })? == "ok:hello"
+                let note = nostr.Draft { kind: .TextNote, content: "gm" }
+                let unnamed: Option<nostr.PublicKey> = .None
+                for named in [unnamed, .Some(author)] {
+                    assert asked(at, app, .SignEvent { draft: note.clone(), author: named })?.starts_with("ok:{\"id\":")
+                }
+                assert asked(at, app, .SignEvent { draft: note.clone(), author: .Some(other.public_key()) })?
+                    == "err:the signer refused: the event names another author"
+
+                // Another client has to connect for itself.
+                assert asked(at, other, .GetPublicKey)? == "err:the signer refused: not connected"
+                assert asked(at, app, .Logout)? == "ok:ack"
+                assert asked(at, app, .GetPublicKey)? == "err:the signer refused: not connected"
+            }?
+        }
+    }
+}
+
+priv layer Approval.Nothing: Approval {
+    fn approves(_client: nostr.PublicKey, _request: nostr.nip46.Request) -> bool { false }
+}
+
+test "a request that is not approved is refused" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = relay()?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), Approval.Nothing } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url.clone()]) { _ =>
+                assert asked(at, app, .Ping)? == "err:the signer refused: rejected"
+            }?
+        }
+    }
+}
+
+test "events that are no requests are skipped" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = relay()?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), Approval.All } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url.clone()]) { _ =>
+                let tags = nostr.Tags.new()
+                tags.push(at)
+                let garbage = nostr.Draft { kind: .NostrConnect, content: "x", tags }.sign(app)?
+                assert nostr.Relays.publish(garbage)?.is_accepted()
+                assert asked(at, app, .Ping)? == "ok:pong"
+            }?
+        }
+    }
+}
+
+test "a nostrconnect invitation pairs with the signer that echoes its secret" {
+    provide { SignerWorld } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let url = relay()?
+        let user = nostr.Keys.generate()?
+        let author = user.public_key()
+        provide { nostr.Signer.Local(move user), Approval.All } {
+            let pairing = invite_signer(client, relays: [url.clone()]) { uri =>
+                // Anyone on the relay can read the client's key off the subscription and answer it.
+                let _: Option<()> = try impostor(uri)
+                let text = uri.to_uri()
+                let _: Option<()> = try {
+                    let read = nostr.nip46.ConnectUri.parse(std.bytes.to_str(text.expose_bytes())?)?
+                    defer read.wipe()
+                    serve_invitation(keys.duplicate(), read) { => () }?
+                }
+                text.wipe()
+            }?
+            let at = keys.public_key()
+            let paired = pairing is .Paired { signer, .. } && signer == at
+            drop_pairing(std.sync.Mutex.new(move pairing))
+            assert paired
+            serve_signer(keys.duplicate(), relays: [url.clone()]) { _ =>
+                let again = client.duplicate()
+                provide { RemoteSigner(.Paired { signer: at, relays: [url.clone()] }, move again, .{}) } {
+                    assert nostr.Signer.public_key()? == author
+                }
+            }?
+        }
+    }
+}
+
+priv fn impostor(uri: nostr.nip46.ConnectUri)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.nip46.Error, nostr.Relays.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let ack = nostr.nip46.Response.to_reply(.Ack, "x")
+    let _ = nostr.Relays.publish(ack.to_event(keys, uri.client)?)?
+    let wrong = nostr.nip46.Secret.new("guess")
+    let guess = wrong.echo("y")
+    wrong.wipe()
+    let _ = nostr.Relays.publish(guess.to_event(keys, uri.client)?)?
+}
+
+test "an invitation nobody accepts times out" {
+    provide { SignerWorld } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let url = relay()?
+        let outcome: Result<(), nostr.Signer.Error> = try {
+            let pairing = invite_signer(client, relays: [url.clone()], timeout: std.time.millis(20)) { uri => let _: Option<()> = try impostor(uri) }?
+            drop_pairing(std.sync.Mutex.new(move pairing))
+        }
+        assert outcome is .Err(e) && e == .TimedOut
+    }
+}
+
+// ---------------------------------------------------------------- what a client makes of answers
+
+/// What a scripted signer answers to every call.
+priv struct Script {
+    result: Option<str> = .None
+    error: Option<str> = .None
+    /// The result of `get_public_key`, when it differs from the others.
+    public_key: Option<str> = .None
+    /// Sent before the answer: an `auth_url` challenge.
+    challenge: Option<str> = .None
+}
+
+priv fn say(keys: nostr.Keys, to: nostr.PublicKey, reply: nostr.nip46.Reply)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } {
+    let _: Option<()> = try {
+        let _ = nostr.Relays.publish(reply.to_event(keys, to)?)?
+    }
+}
+
+priv fn play(keys: nostr.Keys, script: Script, event: nostr.Event) needs { nostr.Relays, std.sys.Clock, std.sys.Random } {
+    let opened = try nostr.nip46.Call.from_event(event, keys)
+    let .Ok(call) = move opened else { return }
+    if script.challenge is .Some(url) {
+        say(keys, event.pubkey, .{ id: call.id.clone(), result: .Some("auth_url"), error: .Some(url.clone()) })
+    }
+    let result: Option<str> = if call.method == "get_public_key" && script.public_key.is_some() {
+        script.public_key.clone()
+    } else {
+        script.result.clone()
+    }
+    // Some signers refuse an unsigned event that does not name its author.
+    let error: Option<str> = if call.method == "sign_event" {
+        let named = script.public_key.clone() ?? ""
+        .Some(if call.params[0].contains("\"pubkey\":\"$named\"") { "author given" } else { "missing field `pubkey`" })
+    } else {
+        script.error.clone()
+    }
+    say(keys, event.pubkey, .{ id: call.id.clone(), result, error })
+}
+
+/// Runs `body` with the key of a signer that answers by `script`.
+@inline
+priv fn with_script(script: Script, body: nostr.PublicKey -> () fails E)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nostr.Error, nostr.Relays.Error, E } {
+    let keys = nostr.Keys.generate()?
+    let at = keys.public_key()
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_client_keys(move own)
+    let calls = nostr.Relays.subscribe([signer_filter(at, .None)])?
+    defer calls.close()
+    let id = calls.id()
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let playing = fork {
+            let mine = own.with { k => k.duplicate() }
+            defer mine.wipe()
+            let inbox = open_inbox(id, signer_filter(at, .None), [], .None, nostr.Timestamp { secs: 0 })
+            defer close_inbox(move inbox)
+            while next_request(mut inbox, stopped) is .Some(event) { play(mine, script, event) }
+        }
+        defer stop_serving(stopped, move playing)
+        body(at)?
+    }
+}
+
+/// The addresses [[AuthPrompt]] was asked to show.
+priv shareable service Shown {
+    fn urls() -> Vec<str>
+}
+
+priv layer Prompts(): AuthPrompt, Shown {
+    let seen: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    defer forget_prompts(move seen)
+
+    fn show(url: nostr.Url) { seen.with { mut all => all.push("$url") } }
+    fn urls() -> Vec<str> { seen.with { all => all.clone() } }
+}
+
+priv fn forget_prompts(move seen: std.sync.Mutex<Vec<str>>) { let _ = seen.into_inner() }
+
+/// What `connect` for a `bunker://` URI with the secret `held` makes of a signer's `result`.
+priv fn connecting(result: str, held: str) -> str
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Error, nostr.Relays.Error } {
+    let outcome = ""
+    let client = nostr.Keys.generate()?
+    defer client.wipe()
+    with_script(Script { result: .Some(result.clone()) }) { at =>
+        let remote = Remote { signer: at, relays: [relay()?], timeout: std.time.seconds(10) }
+        let secret: Option<nostr.nip46.Secret> = if held.is_empty() { .None } else { .Some(nostr.nip46.Secret.new(held)) }
+        let uri = nostr.nip46.BunkerUri.new(at, remote.relays.clone(), move secret)
+        let done: Result<(), nostr.Signer.Error> = try connect(remote, client, move uri, .{})
+        outcome = match done { .Ok(_) => "connected", .Err(e) => "$e" }
+    }?
+    outcome
+}
+
+test "connect accepts ack or the secret of the bunker URI, nothing else" {
+    provide { SignerWorld } {
+        assert connecting("ack", "")? == "connected"
+        assert connecting("ack", "s3")? == "connected"
+        assert connecting("s3", "s3")? == "connected"
+        assert connecting("s4", "s3")? == "the signer sent an invalid answer"
+        assert connecting("s3", "")? == "the signer sent an invalid answer"
+    }
+}
+
+/// The outcome of a ping to a scripted signer.
+priv fn pinged(script: Script, timeout: std.time.Duration) -> str
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Error, nostr.Relays.Error } {
+    let outcome = ""
+    let client = nostr.Keys.generate()?
+    defer client.wipe()
+    with_script(script) { at =>
+        let remote = Remote { signer: at, relays: [relay()?], timeout }
+        outcome = match (try ask(remote, client, .Ping)) {
+            .Ok(response) => "$response"
+            .Err(e) => "$e"
+        }
+    }?
+    outcome
+}
+
+test "a challenge is shown and the answer to the same request awaited" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, nostr.Store.Memory, nostr.Relays.Memory, Prompts } {
+        let script = Script { result: .Some("pong"), challenge: .Some("https://signer.example/approve") }
+        assert pinged(script, std.time.seconds(10))? == "Pong"
+        assert Shown.urls() == ["https://signer.example/approve"]
+
+        // Anything but a web page is refused.
+        let file = Script { result: .Some("pong"), challenge: .Some("file:///etc/passwd") }
+        assert pinged(file, std.time.seconds(10))? == "the signer sent an invalid answer"
+        assert Shown.urls().len() == 1
+    }
+}
+
+test "errors, empty answers and silence" {
+    provide { SignerWorld } {
+        assert pinged(Script { error: .Some("no") }, std.time.seconds(10))? == "the signer refused: no"
+        assert pinged(Script {}, std.time.seconds(10))? == "the signer sent an invalid answer"
+        assert pinged(Script { result: .Some("pang") }, std.time.seconds(10))? == "the signer sent an invalid answer"
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let absent = nostr.Keys.generate()?
+        defer absent.wipe()
+        let nobody = Remote { signer: absent.public_key(), relays: [relay()?], timeout: std.time.millis(20) }
+        assert (try ask(nobody, client, .Ping)) is .Err(e) && e == .TimedOut
+    }
+}
+
+test "sign_event names the user as the author of the event" {
+    provide { SignerWorld } {
+        let user = nostr.Keys.generate()?
+        defer user.wipe()
+        let url = relay()?
+        with_script(.{ public_key: .Some(user.public_key().to_hex()) }) { at =>
+            let client = nostr.Keys.generate()?
+            provide { RemoteSigner(.known(at, [url.clone()]), move client, .{}) } {
+                let refused = try nostr.Signer.sign(nostr.Draft { kind: .TextNote, content: "gm" })
+                assert refused is .Err(e) && e == .Rejected { reason: "author given" }
+            }
+        }?
+    }
+}
+
+test "an empty error is no error when connecting" {
+    provide { SignerWorld } {
+        let url = relay()?
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        with_script(.{ result: .Some("ack"), error: .Some("") }) { at =>
+            let remote = Remote { signer: at, relays: [url.clone()], timeout: std.time.seconds(10) }
+            let uri = nostr.nip46.BunkerUri.new(at, [url.clone()], .None)
+            connect(remote, client, move uri, .{})?
+        }?
+    }
+}
+
+/// Echoes the secret of an invitation in a reply whose `error` is empty.
+priv fn echo_with_empty_error(uri: nostr.nip46.ConnectUri)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.nip46.Error, nostr.Relays.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let reply = uri.secret.echo("x")
+    reply.error = .Some("")
+    let _ = nostr.Relays.publish(reply.to_event(keys, uri.client)?)?
+}
+
+test "an empty error is no error in the answer to an invitation" {
+    provide { SignerWorld } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let url = relay()?
+        let pairing = invite_signer(client, relays: [url.clone()], timeout: std.time.seconds(5)) { uri =>
+            let _: Option<()> = try echo_with_empty_error(uri)
+        }?
+        drop_pairing(std.sync.Mutex.new(move pairing))
+    }
+}
+
+/// `event` as if it had been made `seconds` ago.
+priv fn made_earlier(event: nostr.Event, keys: nostr.Keys, seconds: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let at = nostr.Timestamp { secs: nostr.Timestamp.now().secs - seconds }
+    let draft = nostr.Draft { kind: event.kind, content: event.content.clone(), tags: event.tags.clone(), created_at: .Some(at) }
+    draft.sign(keys)?
+}
+
+test "a served signer answers a request once, and none made before it began" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = relay()?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), Approval.All } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url.clone()]) { _ =>
+                let answers = nostr.Relays.subscribe([signer_filter(app.public_key(), .Some(at))])?
+                defer answers.close()
+                let request: nostr.nip46.Request = .Ping
+                let old = made_earlier(request.to_call("old").to_event(app, at)?, app, 60)?
+                let once = request.to_call("once").to_event(app, at)?
+                let last = request.to_call("last").to_event(app, at)?
+                for event in [old.clone(), once.clone(), once.clone(), last.clone()] {
+                    assert nostr.Relays.publish(event)?.is_accepted()
+                }
+                for expected in ["once", "last"] {
+                    let deadline = std.sys.Clock.now() + 5_000_000_000
+                    let .Some(answer) = next_event(answers.id(), deadline)? else { assert false }
+                    assert nostr.nip46.Reply.from_event(answer, app)?.id == expected
+                }
+            }?
+        }
+    }
+}
+
+/// A user who is asked and never answers.
+priv layer Approval.Never(asked: std.sync.Channel<u64>): Approval needs { std.tasks.Tasks } {
+    fn approves(_client: nostr.PublicKey, _request: nostr.nip46.Request) -> bool {
+        let _ = asked.try_send(1)
+        std.tasks.sleep(std.time.seconds(3600)) catch { std.tasks.Cancelled { .. } => return false }
+        true
+    }
+}
+
+test "a server stops while an approval is still waiting" {
+    provide { SignerWorld } {
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = relay()?
+        let asked: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        defer asked.release()
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), Approval.Never(asked) } {
+            let keys = nostr.Keys.generate()?
+            let at = keys.public_key()
+            serve_signer(move keys, relays: [url.clone()]) { _ =>
+                let request: nostr.nip46.Request = .Ping
+                assert nostr.Relays.publish(request.to_call("1").to_event(app, at)?)?.is_accepted()
+                assert asked.recv_timeout(10_000_000_000) is .Ok(_)
+            }?
+        }
+    }
+}

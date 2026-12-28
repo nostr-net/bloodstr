@@ -1,0 +1,526 @@
+/// The sans-I/O client: bytes from the server go in `rx`, bytes for the server come out in `tx`.
+namespace tls12
+
+priv const WARNING_LIMIT: u8 = 4
+priv const RENEGOTIATION_LIMIT: u8 = 8
+
+/// What the connection waits for next.
+@derive(Eq, Show, Copy)
+priv enum Stage {
+    ServerHello
+    Certificate
+    ServerKeyExchange
+    /// CertificateRequest or ServerHelloDone.
+    HelloDone
+    ServerDone
+    ChangeCipherSpec
+    Finished
+    Connected
+    Failed
+}
+
+/// One connection. It holds keys, so it ends with `wipe`.
+pub linear struct Client {
+    priv name: tls.ServerName
+    priv offered: Vec<str>
+    priv now: std.time.Timestamp
+    priv seed: [u8; 32]
+    priv client_random: [u8; 32]
+    priv server_random: [u8; 32] = [0; 32]
+    priv stage: Stage
+    priv suite: Suite = Suite.EcdsaAes256GcmSha384
+    priv group: tls.Group = tls.Group.X25519
+    priv ems: bool = false
+    priv alpn: Option<str> = .None
+    /// Handshake bytes not yet forming a whole message.
+    priv inbox: std.bytes.Bytes
+    /// Every handshake message so far, for the hashes.
+    priv transcript: std.bytes.Bytes
+    priv master: [u8; 48] = [0; 48]
+    priv leaf: Vec<u8> = []
+    priv leaf_key: Option<tls.PublicKey> = .None
+    priv peer_share: Vec<u8> = []
+    priv cert_requested: bool = false
+    priv reading: Option<Half> = .None
+    priv writing: Option<Half> = .None
+    /// The server's keys, installed by its ChangeCipherSpec.
+    priv pending: Option<Half> = .None
+    priv read_seq: u64 = 0
+    priv write_seq: u64 = 0
+    priv peer_closed: bool = false
+    priv closed: bool = false
+    priv warnings: u8 = 0
+    priv renegotiations: u8 = 0
+}
+
+/// Starts a handshake: the ClientHello is appended to `tx`. The certificate must cover
+/// `server_name` and be valid at `now`. `seed` must be 32 fresh random bytes; every ephemeral
+/// value derives from it.
+pub fn Client.new(move server_name: tls.ServerName, alpn: Vec<str>, now: std.time.Timestamp, seed: [u8; 32], mut tx: std.bytes.Bytes) -> Client fails { Error } {
+    let alpn_bytes: u64 = 0
+    for protocol in alpn {
+        alpn_bytes += protocol.len() + 1
+        if protocol.is_empty() || protocol.len() > 255 || alpn_bytes > 8192 { fail Error.InvalidAlpn { len: protocol.len() } }
+    }
+    let random: [u8; 32] = [0; 32]
+    tls.hkdf_expand(tls.HashAlg.Sha256, seed, "client random", mut random)
+    let transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    client_hello(random, server_name, alpn, mut transcript)
+    tls.push_plain_record(tls.RecordKind.Handshake, 0x0301, transcript.view_of(), mut tx)
+    Client {
+        name: server_name,
+        offered: alpn.clone(),
+        now,
+        seed,
+        client_random: random,
+        stage: Stage.ServerHello,
+        inbox: std.bytes.Bytes.new(),
+        transcript,
+    }
+}
+
+/// True once the server's Finished has been verified.
+pub fn Client.is_established(c: Client) -> bool { c.stage is Stage.Connected }
+
+/// True once the server's `close_notify` has arrived.
+pub fn Client.is_peer_closed(c: Client) -> bool { c.peer_closed }
+
+/// The protocol the server chose among those offered with ALPN, if any.
+pub fn Client.alpn(c: Client) -> Option<str> { c.alpn.clone() }
+
+/// The negotiated suite; meaningful once established.
+pub fn Client.suite(c: Client) -> Suite { c.suite }
+
+/// The negotiated key-exchange group; meaningful once established.
+pub fn Client.group(c: Client) -> tls.Group { c.group }
+
+/// Consumes the whole records in `rx` until the handshake completes, appending replies to `tx`.
+/// Records after the server's Finished stay in `rx` for `receive`. Answers `is_established`.
+/// A failure appends the alert to `tx` and ends the connection.
+pub fn Client.handshake(mut c: Client, roots: tls.TrustStore, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> bool fails { Error } {
+    if c.stage is Stage.Failed { fail Error.Closed }
+    let at: u64 = 0
+    try {
+        while !(c.stage is Stage.Connected) {
+            let n: u64 = record_len(rx.view_of()[at..rx.len()], c.reading.is_some())?
+            if n == 0 { break }
+            c.handshake_record(roots, rx.view_of()[at..at + n], mut tx)?
+            at += n
+        }
+    } catch {
+        e => {
+            rx.clear()
+            c.abort(e, mut tx)
+            fail e
+        }
+    }
+    rx.consume(at)
+    c.is_established()
+}
+
+/// After the handshake: opens every whole record in `rx`, appending application data to `plain`.
+/// Bytes after `close_notify` are discarded.
+pub fn Client.receive(mut c: Client, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Error } {
+    if !(c.stage is Stage.Connected) { fail Error.Closed }
+    let at: u64 = 0
+    try {
+        while !c.peer_closed {
+            let n: u64 = record_len(rx.view_of()[at..rx.len()], true)?
+            if n == 0 { break }
+            c.data_record(rx.view_of()[at..at + n], mut tx, mut plain)?
+            at += n
+        }
+    } catch {
+        e => {
+            rx.clear()
+            c.abort(e, mut tx)
+            fail e
+        }
+    }
+    if c.peer_closed { rx.clear() } else { rx.consume(at) }
+}
+
+/// Appends `data` to `tx` as application-data records.
+pub fn Client.seal(mut c: Client, data: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    if !(c.stage is Stage.Connected) || c.closed { fail Error.Closed }
+    loop (at: u64 = 0) {
+        if at == data.len { break }
+        let n: u64 = if data.len - at > PLAIN_MAX { PLAIN_MAX } else { data.len - at }
+        try {
+            c.push_record(KIND_APPDATA, data[at..at + n], mut tx)?
+        } catch { Spent { .. } => fail Error.Closed }
+        continue(at + n)
+    }
+}
+
+/// Appends `close_notify` to `tx`; nothing can be sealed afterwards.
+pub fn Client.close_notify(mut c: Client, mut tx: std.bytes.Bytes) {
+    if c.closed || c.stage is Stage.Failed { return }
+    c.closed = true
+    c.push_alert(1, 0, mut tx)
+}
+
+/// Wipes the keys and ends the connection.
+pub fn Client.wipe(move c: Client) {
+    c.forget()
+    c.retire_keys()
+    let Client { reading, writing, pending, .. } = c
+    drop_half(move reading)
+    drop_half(move writing)
+    drop_half(move pending)
+}
+
+priv fn drop_half(move h: Option<Half>) {
+    if move h is .Some(half) { half_wipe(move half) }
+}
+
+priv fn Client.retire_keys(mut c: Client) {
+    retire(mut c.reading)
+    retire(mut c.writing)
+    retire(mut c.pending)
+}
+
+/// Wipes a key and empties its slot. Moving a payload out of an `Option` leaves its bytes behind,
+/// so a key of zeros overwrites the slot first.
+priv fn retire(mut slot: Option<Half>) {
+    drop_half(std.mem.replace(mut slot, .Some(half_new(tls.AeadAlg.Aes128Gcm, [0; 16], [0; 4]))))
+    drop_half(std.mem.replace(mut slot, .None))
+}
+
+priv fn Client.forget(mut c: Client) {
+    std.mem.volatile_zero(mut c.seed)
+    std.mem.volatile_zero(mut c.master)
+}
+
+priv fn Client.abort(mut c: Client, e: Error, mut tx: std.bytes.Bytes) {
+    if alert_for(e) is .Some(code) { c.push_alert(2, code, mut tx) }
+    c.stage = Stage.Failed
+    c.forget()
+    c.retire_keys()
+}
+
+/// Appends one record, protected once our ChangeCipherSpec is out.
+priv fn Client.push_record(mut c: Client, kind: u8, content: [u8], mut tx: std.bytes.Bytes) fails { Spent } {
+    if c.writing is .Some(half) {
+        half_seal(half, mut c.write_seq, kind, content, mut tx)?
+    } else {
+        tx.push_byte(kind)
+        tx.push_u16_be(0x0303)
+        tx.push_u16_be((content.len & 0xffff).to_u16())
+        tx.push_bytes(content)
+    }
+}
+
+priv fn Client.push_alert(mut c: Client, level: u8, code: u8, mut tx: std.bytes.Bytes) {
+    let alert: [u8; 2] = [level, code]
+    // A direction out of record numbers can no longer say anything.
+    try { c.push_record(KIND_ALERT, alert, mut tx)? } catch { Spent { .. } => return }
+}
+
+/// The length of the record at the front of `rx`, header included, or 0 while it is incomplete.
+priv fn record_len(rx: [u8], protected: bool) -> u64 fails { Error } {
+    if rx.len < RECORD_HEADER { return 0 }
+    if rx[0] < KIND_CCS || rx[0] > KIND_APPDATA || rx[1] != 3 { fail Error.Protocol(.BadRecord) }
+    let len: u64 = std.bytes.load_u16_be(rx, 3).to_u64()
+    if len > (if protected { CIPHER_MAX } else { PLAIN_MAX }) { fail Error.Protocol(.RecordOverflow) }
+    if rx.len < RECORD_HEADER + len { 0 } else { RECORD_HEADER + len }
+}
+
+/// The content of one whole record, decrypted when the server's keys are in.
+priv fn Client.open_record(mut c: Client, record: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let body: [u8] = record[RECORD_HEADER..record.len]
+    if c.reading is .Some(half) {
+        half_open(half, mut c.read_seq, record[0], std.bytes.load_u16_be(record, 1), body, mut out)?
+    } else {
+        out.push_bytes(body)
+    }
+}
+
+priv fn Client.on_alert(mut c: Client, alert: [u8]) fails { Error } {
+    if alert.len != 2 { fail Error.Protocol(.Decode) }
+    let level: u8 = alert[0]
+    let code: u8 = alert[1]
+    if level != 1 && level != 2 { fail Error.Protocol(.IllegalParameter) }
+    if code == 0 {
+        if !(c.stage is Stage.Connected) { fail Error.Alert(code) }
+        c.peer_closed = true
+        return
+    }
+    if level == 2 { fail Error.Alert(code) }
+    if c.warnings == WARNING_LIMIT { fail Error.Protocol(.TooManyWarnings) }
+    c.warnings += 1
+}
+
+priv fn Client.handshake_record(mut c: Client, roots: tls.TrustStore, record: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    let kind: u8 = record[0]
+    let content: std.bytes.Bytes = std.bytes.Bytes.new()
+    c.open_record(record, mut content)?
+    if kind == KIND_ALERT {
+        c.on_alert(content.view_of())?
+    } else if kind == KIND_CCS {
+        // No message may straddle the key change.
+        if !(c.stage is Stage.ChangeCipherSpec) || !c.inbox.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
+        if content.len() != 1 || content.view_of()[0] != 1 { fail Error.Protocol(.Decode) }
+        let next: Option<Half> = std.mem.replace(mut c.pending, .None)
+        drop_half(std.mem.replace(mut c.reading, move next))
+        c.stage = Stage.Finished
+    } else if kind == KIND_HANDSHAKE {
+        if content.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
+        c.inbox.push_bytes(content.view_of())
+        let inbox: std.bytes.Bytes = std.mem.replace(mut c.inbox, std.bytes.Bytes.new())
+        let at: u64 = 0
+        while message_len(inbox.view_of()[at..inbox.len()])? is .Some(n) {
+            if c.stage is Stage.Connected { fail Error.Protocol(.UnexpectedMessage) }
+            c.on_message(roots, inbox.view_of()[at..at + n], mut tx)?
+            at += n
+        }
+        inbox.consume(at)
+        c.inbox = inbox
+    } else {
+        fail Error.Protocol(.UnexpectedMessage)
+    }
+}
+
+priv fn message_len(inbox: [u8]) -> Option<u64> fails { Error } {
+    try {
+        tls.handshake_ready(inbox)?
+    } catch { tls.RuleBroken { .. } => fail Error.Protocol(.HandshakeTooLarge) }
+}
+
+priv fn Client.data_record(mut c: Client, record: [u8], mut tx: std.bytes.Bytes, mut plain: std.bytes.Bytes) fails { Error } {
+    let kind: u8 = record[0]
+    // A handshake message cut by another kind of record is never finished.
+    if kind != KIND_HANDSHAKE && !c.inbox.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
+    if kind == KIND_APPDATA {
+        c.open_record(record, mut plain)?
+        return
+    }
+    let content: std.bytes.Bytes = std.bytes.Bytes.new()
+    c.open_record(record, mut content)?
+    if kind == KIND_ALERT {
+        c.on_alert(content.view_of())?
+    } else if kind == KIND_HANDSHAKE {
+        if content.is_empty() { fail Error.Protocol(.UnexpectedMessage) }
+        c.inbox.push_bytes(content.view_of())
+        // Refused at its first byte, not after up to 64 KiB of it has been collected.
+        if c.inbox.view_of()[0] != HS_HELLO_REQUEST { fail Error.Protocol(.UnexpectedMessage) }
+        while message_len(c.inbox.view_of())? is .Some(n) {
+            // Only HelloRequest may arrive now, and it is declined (RFC 5746 §4.2).
+            if n != 4 || c.inbox.view_of()[0] != HS_HELLO_REQUEST { fail Error.Protocol(.UnexpectedMessage) }
+            if c.renegotiations == RENEGOTIATION_LIMIT { fail Error.Protocol(.UnexpectedMessage) }
+            c.renegotiations += 1
+            if !c.closed { c.push_alert(1, 100, mut tx) }
+            c.inbox.consume(n)
+        }
+    } else {
+        fail Error.Protocol(.UnexpectedMessage)
+    }
+}
+
+/// The transcript hash so far.
+priv fn Client.transcript_hash(c: Client, mut out: [u8; 48]) -> u64 {
+    let n: u64 = c.suite.hash().len()
+    tls.hash_into(c.suite.hash(), c.transcript.view_of(), mut out[0..n])
+    n
+}
+
+priv fn Client.verify_data(c: Client, label: str, mut out: [u8; 12]) {
+    let hash: [u8; 48] = [0; 48]
+    let n: u64 = c.transcript_hash(mut hash)
+    prf(c.suite.hash(), c.master, label, hash[0..n], mut out)
+}
+
+/// One whole handshake message, header included.
+priv fn Client.on_message(mut c: Client, roots: tls.TrustStore, msg: [u8], mut tx: std.bytes.Bytes) fails { Error } {
+    let kind: u8 = msg[0]
+    let body: [u8] = msg[4..msg.len]
+    // Not part of the hashes and ignored while already negotiating (RFC 5246 §7.4.1.1).
+    if kind == HS_HELLO_REQUEST {
+        if body.len != 0 { fail Error.Protocol(.Decode) }
+        return
+    }
+    if kind == HS_FINISHED {
+        if !(c.stage is Stage.Finished) { fail Error.Protocol(.UnexpectedMessage) }
+        let want: [u8; 12] = [0; 12]
+        c.verify_data("server finished", mut want)
+        if !std.crypto.ct_eq(want, body) { fail Error.Protocol(.BadFinished) }
+        c.stage = Stage.Connected
+        c.transcript = std.bytes.Bytes.new()
+        std.mem.volatile_zero(mut c.master)
+        return
+    }
+    c.transcript.push_bytes(msg)
+    match c.stage {
+        Stage.ServerHello if kind == HS_SERVER_HELLO => {
+            let hello: ServerHello = parse_server_hello(body, c.name is tls.ServerName.Dns, c.offered)?
+            c.server_random = hello.random
+            c.suite = hello.suite
+            c.ems = hello.ems
+            c.alpn = hello.alpn.clone()
+            c.stage = Stage.Certificate
+        }
+        Stage.Certificate if kind == HS_CERTIFICATE => {
+            c.on_certificate(roots, body)?
+            c.stage = Stage.ServerKeyExchange
+        }
+        Stage.ServerKeyExchange if kind == HS_SERVER_KEY_EXCHANGE => {
+            c.on_server_key_exchange(body)?
+            c.stage = Stage.HelloDone
+        }
+        Stage.HelloDone if kind == HS_CERTIFICATE_REQUEST => {
+            parse_certificate_request(body)?
+            c.cert_requested = true
+            c.stage = Stage.ServerDone
+        }
+        Stage.HelloDone | Stage.ServerDone if kind == HS_SERVER_HELLO_DONE => {
+            if body.len != 0 { fail Error.Protocol(.Decode) }
+            c.send_flight(mut tx)?
+            c.stage = Stage.ChangeCipherSpec
+        }
+        _ => fail Error.Protocol(.UnexpectedMessage)
+    }
+}
+
+priv fn Client.on_certificate(mut c: Client, roots: tls.TrustStore, body: [u8]) fails { Error } {
+    let certs: Vec<std.bytes.Span> = parse_certificate(body)?
+    let verified: tls.Verified = try {
+        tls.verify_server_chain(roots, body, certs, c.name, c.now)?
+    } catch { tls.CertRejected { fault, depth } => fail Error.Cert { fault, depth } }
+    let first: std.bytes.Span = certs[0]
+    c.leaf = std.slice.to_vec(body[first.off.to_u64()..first.off.to_u64() + first.len.to_u64()])
+    c.leaf_key = .Some(verified.leaf.key)
+}
+
+/// ECParameters, the server's point, and its signature over both randoms and these (RFC 8422 §5.4).
+priv fn Client.on_server_key_exchange(mut c: Client, body: [u8]) fails { Error } {
+    let at: u64 = 0
+    if take_u8(body, mut at)? != 3 { fail Error.Protocol(.IllegalParameter) }
+    let code: u16 = take_u16(body, mut at)?
+    let group: Option<tls.Group> = .None
+    for g in GROUPS { if g.code() == code { group = .Some(g) } }
+    let .Some(chosen) = group else { fail Error.Protocol(.IllegalParameter) }
+    let point: [u8] = take_vec8(body, mut at)?
+    let params: [u8] = body[0..at]
+    let scheme: u16 = take_u16(body, mut at)?
+    let sig: [u8] = take_vec16(body, mut at)?
+    expect_end(body, at)?
+    if !offered_scheme(scheme) { fail Error.Protocol(.BadSignatureScheme) }
+    let .Some(key) = c.leaf_key else { fail Error.Protocol(.UnexpectedMessage) }
+    let .Some(alg) = scheme_alg(scheme, c.suite, key) else { fail Error.Protocol(.BadSignatureScheme) }
+    let signed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64 + params.len)
+    signed.push_bytes(c.client_random)
+    signed.push_bytes(c.server_random)
+    signed.push_bytes(params)
+    try {
+        tls.verify_signature(alg, key, c.leaf.view_of(), signed.view_of(), sig)?
+    } catch { tls.BadSignature { .. } => fail Error.Protocol(.BadSignature) }
+    if point.len != chosen.share_len() { fail Error.Protocol(.BadKeyShare) }
+    c.group = chosen
+    c.peer_share = std.slice.to_vec(point)
+}
+
+priv fn offered_scheme(code: u16) -> bool {
+    for s in SIG_SCHEMES { if s == code { return true } }
+    false
+}
+
+/// Makes the ephemeral key, writes our public point to `public` and the shared x-coordinate to
+/// `shared`, and answers their lengths.
+priv fn Client.key_exchange(c: Client, mut public: [u8; 97], mut shared: [u8; 48]) -> (u64, u64) fails { Error } {
+    let peer: [u8] = c.peer_share.view_of()
+    let scalar: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut scalar)
+    match c.group {
+        tls.Group.X25519 => {
+            tls.hkdf_expand(tls.HashAlg.Sha256, c.seed, "x25519", mut scalar[0..32])
+            let k: [u8; 32] = tls.array32(scalar[0..32])
+            defer std.mem.volatile_zero(mut k)
+            let own: [u8; 32] = std.crypto.x25519_public(k)
+            let _ = std.slice.copy_bytes(mut public[0..32], own)
+            try {
+                std.crypto.x25519_shared_into(k, tls.array32(peer), mut shared[0..32])?
+            } catch { std.crypto.X25519Error.LowOrderPoint => fail Error.Protocol(.BadKeyShare) }
+            (32, 32)
+        }
+        tls.Group.Secp256r1 => {
+            for i in 0..64 {
+                tls.hkdf_expand(tls.HashAlg.Sha256, c.seed, "p256 $i", mut scalar[0..32])
+                if tls.p256_scalar_valid(tls.array32(scalar[0..32])) { break }
+            }
+            let d: [u8; 32] = tls.array32(scalar[0..32])
+            defer std.mem.volatile_zero(mut d)
+            tls.p256_public_into(d, mut public[0..65])
+            let secret: tls.Secret32 = try {
+                tls.p256_shared(d, peer)?
+            } catch { tls.BadKeyShare { .. } => fail Error.Protocol(.BadKeyShare) }
+            let x: [u8; 32] = secret.expose()
+            let _ = std.slice.copy_bytes(mut shared[0..32], x)
+            std.mem.volatile_zero(mut x)
+            secret.wipe()
+            (65, 32)
+        }
+        tls.Group.Secp384r1 => {
+            for i in 0..64 {
+                tls.hkdf_expand(tls.HashAlg.Sha384, c.seed, "p384 $i", mut scalar)
+                if tls.p384_scalar_valid(scalar) { break }
+            }
+            tls.p384_public_into(scalar, mut public)
+            let secret: tls.Secret48 = try {
+                tls.p384_shared(scalar, peer)?
+            } catch { tls.BadKeyShare { .. } => fail Error.Protocol(.BadKeyShare) }
+            let x: [u8; 48] = secret.expose()
+            let _ = std.slice.copy_bytes(mut shared, x)
+            std.mem.volatile_zero(mut x)
+            secret.wipe()
+            (97, 48)
+        }
+    }
+}
+
+/// Certificate (when asked), ClientKeyExchange, ChangeCipherSpec and Finished.
+priv fn Client.send_flight(mut c: Client, mut tx: std.bytes.Bytes) fails { Error } {
+    let public: [u8; 97] = [0; 97]
+    let shared: [u8; 48] = [0; 48]
+    defer std.mem.volatile_zero(mut shared)
+    let (public_len, shared_len) = c.key_exchange(mut public, mut shared)?
+
+    let flight: std.bytes.Bytes = std.bytes.Bytes.new()
+    if c.cert_requested {
+        // An empty certificate list: this client has no certificate.
+        let none: [u8; 7] = [HS_CERTIFICATE, 0, 0, 3, 0, 0, 0]
+        flight.push_bytes(none)
+    }
+    flight.push_byte(HS_CLIENT_KEY_EXCHANGE)
+    flight.push_u24_be((public_len + 1).to_u32())
+    flight.push_byte((public_len & 0xff).to_u8())
+    flight.push_bytes(public[0..public_len])
+    c.transcript.push_bytes(flight.view_of())
+    try { c.push_record(KIND_HANDSHAKE, flight.view_of(), mut tx)? } catch { Spent { .. } => fail Error.Closed }
+
+    if c.ems {
+        let session_hash: [u8; 48] = [0; 48]
+        let n: u64 = c.transcript_hash(mut session_hash)
+        prf(c.suite.hash(), shared[0..shared_len], "extended master secret", session_hash[0..n], mut c.master)
+    } else {
+        let randoms: [u8; 64] = [0; 64]
+        let _ = std.slice.copy_bytes(mut randoms[0..32], c.client_random)
+        let _ = std.slice.copy_bytes(mut randoms[32..64], c.server_random)
+        prf(c.suite.hash(), shared[0..shared_len], "master secret", randoms, mut c.master)
+    }
+    let ccs: [u8; 1] = [1]
+    try { c.push_record(KIND_CCS, ccs, mut tx)? } catch { Spent { .. } => fail Error.Closed }
+    let (write, read) = key_block(c.suite, c.master, c.client_random, c.server_random)
+    drop_half(std.mem.replace(mut c.writing, .Some(write)))
+    drop_half(std.mem.replace(mut c.pending, .Some(read)))
+
+    let verify: [u8; 12] = [0; 12]
+    c.verify_data("client finished", mut verify)
+    let finished: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
+    finished.push_byte(HS_FINISHED)
+    finished.push_u24_be(12)
+    finished.push_bytes(verify)
+    c.transcript.push_bytes(finished.view_of())
+    try { c.push_record(KIND_HANDSHAKE, finished.view_of(), mut tx)? } catch { Spent { .. } => fail Error.Closed }
+    // Nothing more is derived from it.
+    std.mem.volatile_zero(mut c.seed)
+}

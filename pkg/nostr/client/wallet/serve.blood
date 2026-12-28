@@ -1,0 +1,162 @@
+/// Being a wallet service: answering NIP-47 requests with the program's [[Wallet]].
+namespace nostr.client
+
+pub struct WalletServiceConfig {
+    /// The key of the connection URI the application was given: its requests are the only ones
+    /// answered. A connection made with `nostr.Keys.generate` is handed out as
+    /// `nostr.nip47.Uri { wallet: keys.public_key(), relays, secret }`.
+    pub client: nostr.PublicKey
+    pub relays: Vec<nostr.RelayUrl>
+    /// What the application may ask; the info event advertises these.
+    pub methods: Vec<nostr.nip47.Method>
+}
+
+/// Requests are carried out only if dated after the server's start: an application whose clock runs
+/// behind is ignored for that long after it.
+///
+/// Runs `body` while the application of one connection is served: publishes the info event of the
+/// wallet with key `keys`, then answers each request with the ambient [[Wallet]], one at a time.
+///
+/// ```blood
+/// nostr.client.serve_wallet(keys, client: app, relays: [url], methods: [.GetBalance]) { => wait_for_interrupt()? }?
+/// ```
+@inline
+pub fn serve_wallet<R: ?Discard>(move keys: nostr.Keys, move config: WalletServiceConfig, body: || -> R from { body } fails E) -> R
+    needs { nostr.Relays, Wallet, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Wallet.Error, E } {
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_client_keys(move own)
+    let since = nostr.Timestamp.now()
+    let filter = keys_filter(own, config.client, since)
+    let requests = listen_for_requests(filter, config)?
+    defer requests.close()
+    // Ready once requests made from now on count as made after the start.
+    await_later_second(since)
+    publish_info(own, config)?
+    let id = requests.id()
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    scope {
+        let serving = fork {
+            let mine = own.with { k => k.duplicate() }
+            defer mine.wipe()
+            let inbox = open_inbox(id, filter, config.relays, .Some(config.client), since)
+            defer close_inbox(move inbox)
+            while next_request(mut inbox, stopped) is .Some(event) { answer_wallet_request(mine, config, event) }
+        }
+        defer stop_serving(stopped, move serving)
+        body()?
+    }
+}
+
+priv fn stop_serving(stopped: std.sync.Atomic<bool>, move serving: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    stopped.store(true, .SeqCst)
+    serving.join_ok()
+}
+
+/// The requests of the application for the wallet, made from `since` on.
+priv fn keys_filter(keys: std.sync.Mutex<nostr.Keys>, client: nostr.PublicKey, since: nostr.Timestamp) -> nostr.Filter {
+    let filter = nostr.Filter { authors: .Some([client]), kinds: .Some([.WalletConnectRequest]), since: .Some(since) }
+    filter.insert_tag(nostr.TagLetter.P, keys.with { k => k.public_key().to_hex() })
+    filter
+}
+
+priv fn listen_for_requests(filter: nostr.Filter, config: WalletServiceConfig) -> nostr.Relays.Subscription
+    needs { nostr.Relays } fails { Wallet.Error } {
+    nostr.Relays.subscribe([filter.clone()], .Some(config.relays)) catch { e => fail unavailable(e) }
+}
+
+priv fn publish_info(keys: std.sync.Mutex<nostr.Keys>, config: WalletServiceConfig)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { Wallet.Error } {
+    let own = keys.with { k => k.duplicate() }
+    defer own.wipe()
+    let info = nostr.nip47.InfoEvent { methods: config.methods.clone(), encryption: [.Nip44, .Nip04] }
+    let signed = info.to_draft().sign(own) catch { e => fail Wallet.Error.Unavailable { reason: "$e" } }
+    let _ = nostr.Relays.publish(signed, .Some(config.relays)) catch { e => fail unavailable(e) }
+}
+
+/// Answers one request event. What cannot be read or has expired gets no answer.
+priv fn answer_wallet_request(keys: nostr.Keys, config: WalletServiceConfig, event: nostr.Event)
+    needs { nostr.Relays, Wallet, std.Log, std.sys.Clock, std.sys.Random } {
+    if event.pubkey != config.client || event.is_expired(nostr.Timestamp.now()) { return }
+    let response: Option<nostr.Event> = try {
+        let request = nostr.nip47.Request.parse(keys, event)?
+        let method = request.method()
+        if config.methods.contains(method) {
+            perform(keys, event, move request)
+        } else {
+            refuse(keys, event, method, .Refused(not_implemented()))
+        }
+    } catch {
+        nostr.nip47.Error.UnsupportedMethod { method } =>
+            refuse(keys, event, nostr.nip47.Method.parse(method), .Refused(not_implemented()))
+        e => {
+            std.Log.log(.Debug, "nostr.client", "ignoring a wallet request that cannot be read")
+            .None
+        }
+    }
+    if response is .Some(answer) { send_answer(answer, config.relays) }
+}
+
+priv fn perform(keys: nostr.Keys, event: nostr.Event, move request: nostr.nip47.Request) -> Option<nostr.Event>
+    needs { Wallet, std.sys.Clock, std.sys.Random } {
+    let method = request.method()
+    match move request {
+        .PayInvoice(p) => respond(keys, event, method, try Wallet.pay_invoice(p))
+        .PayKeysend(p) => respond(keys, event, method, try Wallet.pay_keysend(p))
+        .MakeInvoice(p) => respond(keys, event, method, try Wallet.make_invoice(p))
+        .LookupInvoice(p) => respond(keys, event, method, try Wallet.lookup_invoice(p))
+        .ListTransactions(p) => {
+            let found: Result<nostr.nip47.Transactions, Wallet.Error> = match move try Wallet.list_transactions(p) {
+                .Ok(transactions) => .Ok(nostr.nip47.Transactions { transactions: move transactions })
+                .Err(e) => .Err(move e)
+            }
+            respond(keys, event, method, move found)
+        }
+        .GetBalance => {
+            let found: Result<nostr.nip47.Balance, Wallet.Error> = match move try Wallet.balance() {
+                .Ok(balance) => .Ok(nostr.nip47.Balance { balance })
+                .Err(e) => .Err(move e)
+            }
+            respond(keys, event, method, move found)
+        }
+        .GetInfo => respond(keys, event, method, try Wallet.info())
+        .MakeHoldInvoice(p) => respond(keys, event, method, try Wallet.make_hold_invoice(p))
+        .CancelHoldInvoice(p) => respond(keys, event, method, done(try Wallet.cancel_hold_invoice(p)))
+        .SettleHoldInvoice(p) => respond(keys, event, method, done(try Wallet.settle_hold_invoice(p)))
+        .Pay(p) => respond(keys, event, method, try Wallet.pay(p))
+        .Receive(p) => respond(keys, event, method, try Wallet.receive(p))
+    }
+}
+
+priv fn done(move result: Result<(), Wallet.Error>) -> Result<nostr.nip47.Done, Wallet.Error> {
+    match move result {
+        .Ok(_) => .Ok(nostr.nip47.Done {})
+        .Err(e) => .Err(move e)
+    }
+}
+
+priv fn respond<T: std.Json>(
+    keys: nostr.Keys,
+    event: nostr.Event,
+    method: nostr.nip47.Method,
+    move result: Result<T, Wallet.Error>,
+) -> Option<nostr.Event> needs { std.sys.Clock, std.sys.Random } {
+    match move result {
+        .Ok(value) => sign_response(keys, event, nostr.nip47.Response<T> { result_type: method.clone(), result: .Some(move value) })
+        .Err(e) => refuse(keys, event, method, e)
+    }
+}
+
+priv fn refuse(keys: nostr.Keys, event: nostr.Event, method: nostr.nip47.Method, e: Wallet.Error)
+    -> Option<nostr.Event> needs { std.sys.Clock, std.sys.Random } {
+    let refusal: nostr.nip47.Refusal = match e {
+        .Refused(refusal) => refusal.clone()
+        other => nostr.nip47.Refusal { code: .Internal, message: "$other" }
+    }
+    sign_response(keys, event, nostr.nip47.Response<nostr.nip47.Done> { result_type: method.clone(), error: .Some(move refusal) })
+}
+
+priv fn sign_response<T: std.Json>(keys: nostr.Keys, event: nostr.Event, move response: nostr.nip47.Response<T>)
+    -> Option<nostr.Event> needs { std.sys.Clock, std.sys.Random } {
+    let signed: Option<nostr.Event> = try response.sign<T>(keys, event)
+    signed
+}

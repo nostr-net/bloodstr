@@ -1,0 +1,13 @@
+/// Nostr in a web page: the NIP-07 extension as a signer and the page's `WebSocket` as the
+/// transport of `nostr.client`, on `wasm32-unknown-unknown` with `glue.js`.
+Package {
+    name: "nostr.browser"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    ffi: Ffi { symbols: ["nostr_ws_*", "nostr_window_*"] }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "wsocket", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "nostr.client", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
+}

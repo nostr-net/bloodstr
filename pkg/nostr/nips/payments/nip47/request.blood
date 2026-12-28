@@ -1,0 +1,278 @@
+namespace nostr.nip47
+
+/// A wallet command. Equality is by name.
+@derive(Eq)
+pub enum Method {
+    PayInvoice
+    PayKeysend
+    MakeInvoice
+    LookupInvoice
+    ListTransactions
+    GetBalance
+    GetInfo
+    MakeHoldInvoice
+    CancelHoldInvoice
+    SettleHoldInvoice
+    /// Pay a BIP-321 URI.
+    Pay
+    /// Receive with a BIP-321 URI.
+    Receive
+    Unknown(str)
+}
+
+/// The name on the wire.
+pub fn Method.as_str(m: Method) -> view str {
+    match m {
+        .PayInvoice => "pay_invoice"
+        .PayKeysend => "pay_keysend"
+        .MakeInvoice => "make_invoice"
+        .LookupInvoice => "lookup_invoice"
+        .ListTransactions => "list_transactions"
+        .GetBalance => "get_balance"
+        .GetInfo => "get_info"
+        .MakeHoldInvoice => "make_hold_invoice"
+        .CancelHoldInvoice => "cancel_hold_invoice"
+        .SettleHoldInvoice => "settle_hold_invoice"
+        .Pay => "pay"
+        .Receive => "receive"
+        .Unknown(name) => name
+    }
+}
+
+/// Every name is a method; unrecognized ones are kept.
+pub fn Method.parse(name: str) -> Method {
+    match name {
+        "pay_invoice" => .PayInvoice
+        "pay_keysend" => .PayKeysend
+        "make_invoice" => .MakeInvoice
+        "lookup_invoice" => .LookupInvoice
+        "list_transactions" => .ListTransactions
+        "get_balance" => .GetBalance
+        "get_info" => .GetInfo
+        "make_hold_invoice" => .MakeHoldInvoice
+        "cancel_hold_invoice" => .CancelHoldInvoice
+        "settle_hold_invoice" => .SettleHoldInvoice
+        "pay" => .Pay
+        "receive" => .Receive
+        _ => .Unknown(name.clone())
+    }
+}
+
+impl Show for Method { fn show(x: Method, mut s: str) { s.push(x.as_str()) } }
+
+impl std.Json for Method {
+    fn to_json(x: Method, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Method fails { std.json.Bad } { Method.parse(std.json.get_str(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Method fails { std.json.Bad } {
+        Method.parse(std.json.get_str(bytes, mut at)?)
+    }
+    fn absent() -> Method fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("method"), expected: "a method", found: .Missing }
+    }
+}
+
+/// A command for the wallet with its parameters. Its JSON is `{"method": .., "params": {..}}`.
+@derive(Eq)
+pub enum Request {
+    PayInvoice(PayInvoice)
+    PayKeysend(PayKeysend)
+    MakeInvoice(MakeInvoice)
+    LookupInvoice(LookupInvoice)
+    ListTransactions(ListTransactions)
+    GetBalance
+    GetInfo
+    MakeHoldInvoice(MakeHoldInvoice)
+    CancelHoldInvoice(CancelHoldInvoice)
+    SettleHoldInvoice(SettleHoldInvoice)
+    Pay(Pay)
+    Receive(Receive)
+}
+
+pub fn Request.method(r: Request) -> Method {
+    match r {
+        .PayInvoice(_) => .PayInvoice
+        .PayKeysend(_) => .PayKeysend
+        .MakeInvoice(_) => .MakeInvoice
+        .LookupInvoice(_) => .LookupInvoice
+        .ListTransactions(_) => .ListTransactions
+        .GetBalance => .GetBalance
+        .GetInfo => .GetInfo
+        .MakeHoldInvoice(_) => .MakeHoldInvoice
+        .CancelHoldInvoice(_) => .CancelHoldInvoice
+        .SettleHoldInvoice(_) => .SettleHoldInvoice
+        .Pay(_) => .Pay
+        .Receive(_) => .Receive
+    }
+}
+
+/// A request as it is written, its parameters still text.
+@derive(std.Json)
+priv struct RequestEnvelope {
+    method: Method
+    @std.Json(raw: true) params: str = "{}"
+}
+
+/// `.None` for a method without a request type. The parameters of a method that takes none are ignored.
+priv fn request_of(envelope: RequestEnvelope) -> Option<Request> fails { std.json.Bad } {
+    let params: view str = envelope.params
+    let request: Request = match envelope.method {
+        .PayInvoice => .PayInvoice(std.json.decode<PayInvoice>(params)?)
+        .PayKeysend => .PayKeysend(std.json.decode<PayKeysend>(params)?)
+        .MakeInvoice => .MakeInvoice(std.json.decode<MakeInvoice>(params)?)
+        .LookupInvoice => .LookupInvoice(std.json.decode<LookupInvoice>(params)?)
+        .ListTransactions => .ListTransactions(std.json.decode<ListTransactions>(params)?)
+        .GetBalance => .GetBalance
+        .GetInfo => .GetInfo
+        .MakeHoldInvoice => .MakeHoldInvoice(std.json.decode<MakeHoldInvoice>(params)?)
+        .CancelHoldInvoice => .CancelHoldInvoice(std.json.decode<CancelHoldInvoice>(params)?)
+        .SettleHoldInvoice => .SettleHoldInvoice(std.json.decode<SettleHoldInvoice>(params)?)
+        .Pay => .Pay(std.json.decode<Pay>(params)?)
+        .Receive => .Receive(std.json.decode<Receive>(params)?)
+        .Unknown(_) => return .None
+    }
+    .Some(move request)
+}
+
+priv fn request_params(r: Request) -> str {
+    match r {
+        .PayInvoice(p) => std.json.encode(p)
+        .PayKeysend(p) => std.json.encode(p)
+        .MakeInvoice(p) => std.json.encode(p)
+        .LookupInvoice(p) => std.json.encode(p)
+        .ListTransactions(p) => std.json.encode(p)
+        .GetBalance | .GetInfo => "{}"
+        .MakeHoldInvoice(p) => std.json.encode(p)
+        .CancelHoldInvoice(p) => std.json.encode(p)
+        .SettleHoldInvoice(p) => std.json.encode(p)
+        .Pay(p) => std.json.encode(p)
+        .Receive(p) => std.json.encode(p)
+    }
+}
+
+impl std.Json for Request {
+    fn to_json(x: Request, mut out: [u8], mut at: u64) {
+        std.Json.to_json(RequestEnvelope { method: x.method(), params: request_params(x) }, mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Request fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Request fails { std.json.Bad } {
+        let start = at
+        let envelope: RequestEnvelope = std.Json.from_json_at(bytes, mut at, depth)?
+        let .Some(request) = request_of(envelope)? else {
+            fail std.json.Bad { at: start, field: .Some("method"), expected: "a known method", found: .Str }
+        }
+        request
+    }
+    fn absent() -> Request fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "a request", found: .Missing }
+    }
+}
+
+/// Parameters of `pay_invoice`.
+@derive(Eq, std.Json)
+pub struct PayInvoice {
+    @std.Json(omit_empty: true) pub id: Option<str> = .None
+    /// BOLT11 invoice.
+    pub invoice: str
+    /// In millisatoshis, for an invoice without an amount.
+    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+}
+
+/// A TLV record sent with a keysend payment.
+@derive(Eq, std.Json)
+pub struct TlvRecord {
+    @std.Json(rename: "type") pub kind: u64
+    pub value: str
+}
+
+/// Parameters of `pay_keysend`.
+@derive(Eq, std.Json)
+pub struct PayKeysend {
+    @std.Json(omit_empty: true) pub id: Option<str> = .None
+    /// In millisatoshis.
+    pub amount: u64
+    /// Node ID of the receiver.
+    pub pubkey: str
+    @std.Json(omit_empty: true) pub preimage: Option<str> = .None
+    @std.Json(omit_empty: true) pub tlv_records: Vec<TlvRecord> = []
+}
+
+/// Parameters of `make_invoice`.
+@derive(Eq, std.Json)
+pub struct MakeInvoice {
+    /// In millisatoshis.
+    pub amount: u64
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
+    /// In seconds from the creation.
+    @std.Json(omit_empty: true) pub expiry: Option<u64> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+}
+
+/// Parameters of `lookup_invoice`; one of the two is needed.
+@derive(Eq, std.Json)
+pub struct LookupInvoice {
+    @std.Json(omit_empty: true) pub payment_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub invoice: Option<str> = .None
+}
+
+/// Parameters of `list_transactions`.
+@derive(Eq, std.Json)
+pub struct ListTransactions {
+    @std.Json(omit_empty: true) pub from: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub until: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub limit: Option<u64> = .None
+    @std.Json(omit_empty: true) pub offset: Option<u64> = .None
+    /// Include unpaid invoices.
+    @std.Json(omit_empty: true) pub unpaid: Option<bool> = .None
+    /// Absent for both directions.
+    @std.Json(rename: "type", omit_empty: true) pub direction: Option<Direction> = .None
+}
+
+/// Parameters of `make_hold_invoice`.
+@derive(Eq, std.Json)
+pub struct MakeHoldInvoice {
+    /// In millisatoshis.
+    pub amount: u64
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
+    /// In seconds from the creation.
+    @std.Json(omit_empty: true) pub expiry: Option<u64> = .None
+    pub payment_hash: str
+    /// Lowest CLTV delta of the final hop.
+    @std.Json(omit_empty: true) pub min_cltv_expiry_delta: Option<u32> = .None
+}
+
+/// Parameters of `cancel_hold_invoice`.
+@derive(Eq, std.Json)
+pub struct CancelHoldInvoice {
+    pub payment_hash: str
+}
+
+/// Parameters of `settle_hold_invoice`.
+@derive(Eq, std.Json)
+pub struct SettleHoldInvoice {
+    pub preimage: str
+}
+
+/// Parameters of the BIP-321 `pay`.
+@derive(Eq, std.Json)
+pub struct Pay {
+    /// BIP-321 URI.
+    pub payment: str
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    /// Highest routing fee to pay, in millisatoshis.
+    @std.Json(omit_empty: true) pub max_fee: Option<u64> = .None
+    @std.Json(omit_empty: true) pub payer_note: Option<str> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+}
+
+/// Parameters of the BIP-321 `receive`.
+@derive(Eq, std.Json)
+pub struct Receive {
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+}

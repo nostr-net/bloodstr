@@ -1,0 +1,42 @@
+/// NIP-B0: web bookmarks.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/B0.md>
+namespace nostr.nipb0
+
+/// A bookmarked page (kind 39701), replaced by saving the same URL again.
+@derive(Eq, Show)
+pub struct Bookmark {
+    /// The URL; an `https` one without its scheme, so that equal pages share the `d` tag.
+    pub url: str
+    pub description: str = ""
+    pub title: Option<str> = .None
+    /// When the bookmark was first published.
+    pub published_at: Option<nostr.Timestamp> = .None
+    /// Written in lowercase.
+    pub hashtags: Vec<str> = []
+}
+
+pub fn Bookmark.to_draft(b: Bookmark) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["d", b.url])
+    if b.published_at is .Some(at) {
+        let time = "${at.secs}"
+        tags.push_row(["published_at", time])
+    }
+    if b.title is .Some(title) { tags.push_row(["title", title]) }
+    for hashtag in b.hashtags { tags.push_row(["t", unicode.lowercase(hashtag)]) }
+    nostr.Draft { kind: .WebBookmark, content: b.description.clone(), tags }
+}
+
+pub fn Bookmark.parse(event: nostr.Event) -> Bookmark fails { nostr.Error } {
+    if event.kind != .WebBookmark { fail nostr.Error.WrongKind { expected: .WebBookmark, found: event.kind } }
+    let .Some(url) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let bookmark = Bookmark {
+        url: url.to_owned(),
+        description: event.content.clone(),
+        title: event.tags.value("title").map { move title => title.to_owned() },
+        hashtags: event.tags.hashtags(),
+    }
+    if event.tags.find("published_at") is .Some(tag) { bookmark.published_at = (try tag.timestamp(1)).ok() }
+    bookmark
+}

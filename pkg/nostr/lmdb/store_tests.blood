@@ -1,0 +1,474 @@
+namespace nostr.lmdb
+
+priv const RELAY: str = "wss://nostr.example.com"
+
+priv fn with_dir(body: str -> () from { body } fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("nostr-lmdb")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    body(dir.path())?
+}
+
+test "conformance: storage" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_storage()? } }? }
+}
+
+test "conformance: replacement" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_replacement()? } }? }
+}
+
+test "conformance: deletion" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_deletion()? } }? }
+}
+
+test "conformance: fixtures" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_fixtures()? } }? }
+}
+
+test "conformance: delete and clear" {
+    provide { std.sys.Host } {
+        with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_delete_and_clear()? } }?
+    }
+}
+
+test "conformance: expiration" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_expiration()? } }? }
+}
+
+test "conformance: search" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_search()? } }? }
+}
+
+test "conformance: requests to vanish" {
+    provide { std.sys.Host } {
+        let url = nostr.RelayUrl.parse(RELAY)?
+        with_dir { path =>
+            provide { nostr.lmdb.OpenWith(path, relay_url: .Some(url.clone())) } { nostr.testing.check_vanish(url)? }
+        }?
+    }
+}
+
+priv fn opened(path: str, body: State -> () from { body } fails E)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nostr.Store.Error, E }
+{
+    let store = open(path, Options {})?
+    defer close(move store)
+    body(store)?
+}
+
+/// Runs `body` in a write transaction of `store` and commits it.
+priv fn writing(store: State, body: (mut lmdb.WriteTxn) -> () fails E) needs { std.sys.Fs } fails { lmdb.Error, E } {
+    store.env.write(body)?
+}
+
+priv fn reading(store: State, body: lmdb.ReadTxn -> () fails E) needs { std.sys.Fs } fails { lmdb.Error, E } {
+    store.env.read(body)?
+}
+
+priv fn signed(keys: nostr.Keys, kind: nostr.Kind, content: str, rows: [Vec<str>], at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.from_rows(rows)?
+    let draft = nostr.Draft { kind, content: content.clone(), tags, created_at: .Some(nostr.Timestamp.from_secs(at)) }
+    draft.sign(keys)?
+}
+
+priv fn note(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    signed(keys, .TextNote, content, [], 1700000000)?
+}
+
+priv fn deletion_of(keys: nostr.Keys, targets: [nostr.EventId], addresses: [str]) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.new()
+    for id in targets { tags.push_row(["e", id.to_hex()]) }
+    for address in addresses { tags.push_row(["a", address]) }
+    let draft = nostr.Draft { kind: .Deletion, tags, created_at: .Some(nostr.Timestamp.from_secs(1800000000)) }
+    draft.sign(keys)?
+}
+
+priv fn put(store: State, event: nostr.Event) -> nostr.Store.Outcome
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    save_event(store, event)?
+}
+
+priv fn has(t: lmdb.ReadTxn, store: State, id: nostr.EventId) -> bool fails { lmdb.Error } {
+    load(t, store.dbs, id.bytes)? is .Some(_)
+}
+
+priv fn claimed_by(t: lmdb.ReadTxn, store: State, id: nostr.EventId, author: nostr.PublicKey) -> bool fails { lmdb.Error } {
+    let key = std.bytes.Bytes.new()
+    is_deleted_by_author(t, store.dbs, id, author, mut key)?
+}
+
+priv fn arrival_order(store: State, kind: nostr.Kind, deletion_first: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { lmdb.Error, nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let target = signed(keys, kind, "target", [["d", "test"]], 1700000000)?
+    let deletion = deletion_of(keys, [target.id], [])?
+    if deletion_first {
+        assert put(store, deletion)? == .Stored
+        assert put(store, target)? == .Rejected(.Deleted)
+    } else {
+        assert put(store, target)? == .Stored
+        assert put(store, deletion)? == .Stored
+    }
+    reading(store) { t =>
+        assert !has(t, store, target.id)?
+        assert is_deleted(t, store.dbs, target.id)?
+    }?
+    assert put(store, target)? == .Rejected(.Deleted)
+}
+
+test "id deletion in either arrival order" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                for kind in [nostr.Kind.TextNote, nostr.Kind.Metadata, nostr.Kind.from_u16(30001)] {
+                    for deletion_first in [false, true] { arrival_order(store, kind, deletion_first)? }
+                }
+            }?
+        }?
+    }
+}
+
+test "a deletion record outlives its request and the reopening" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let target = note(keys, "target")?
+        let deletion = deletion_of(keys, [target.id], [])?
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, deletion)? == .Stored
+                reading(store) { t => assert !is_deleted(t, store.dbs, target.id)? }?
+            }?
+            opened(path) { store =>
+                assert put(store, target)? == .Rejected(.Deleted)
+                // Once the author is verified the record stays without the request.
+                assert delete_events(store, nostr.Filter { ids: .Some([deletion.id]) })? == 1
+                assert put(store, target)? == .Rejected(.Deleted)
+            }?
+        }?
+    }
+}
+
+priv fn foreign_deletion(store: State, deletion_first: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { lmdb.Error, nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let stranger = nostr.Keys.generate()?
+    defer stranger.wipe()
+    let target = note(keys, "target")?
+    let deletion = deletion_of(stranger, [target.id], [])?
+    if !deletion_first { assert put(store, target)? == .Stored }
+    let expected: nostr.Store.Outcome = if deletion_first { .Stored } else { .Rejected(.ForeignDeletion) }
+    assert put(store, deletion)? == expected
+    if deletion_first { assert put(store, target)? == .Stored }
+    reading(store) { t =>
+        assert has(t, store, target.id)?
+        assert !is_deleted(t, store.dbs, target.id)?
+    }?
+}
+
+test "a foreign id deletion cannot poison the target" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                foreign_deletion(store, false)?
+                foreign_deletion(store, true)?
+            }?
+        }?
+    }
+}
+
+priv fn deleted_version(store: State, kind: nostr.Kind)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { lmdb.Error, nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let older = signed(keys, kind, "live", [["d", "test"]], 10)?
+    let target = signed(keys, kind, "deleted", [["d", "test"]], 20)?
+    assert put(store, older)? == .Stored
+    assert put(store, deletion_of(keys, [target.id], [])?)? == .Stored
+    assert put(store, target)? == .Rejected(.Deleted)
+    reading(store) { t =>
+        assert has(t, store, older.id)?
+        assert !has(t, store, target.id)?
+    }?
+}
+
+test "a deleted version cannot replace a live one" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                deleted_version(store, .Metadata)?
+                deleted_version(store, nostr.Kind.from_u16(30001))?
+            }?
+        }?
+    }
+}
+
+test "id deletion requires the exact tag and kind" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let target = note(keys, "target")?
+        let hex = target.id.to_hex()
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, signed(keys, .TextNote, "", [["e", hex.clone()]], 1)?)? == .Stored
+                assert put(store, signed(keys, .Deletion, "", [["E", hex.clone()]], 2)?)? == .Stored
+                // The tag index pads values with zeros: a key match is not an ID.
+                assert put(store, signed(keys, .Deletion, "", [["e", "$hex\0"]], 3)?)? == .Stored
+                assert put(store, target)? == .Stored
+            }?
+        }?
+    }
+}
+
+test "identifiers that share an index key stay apart" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let bytes = std.bytes.Bytes.new()
+        bytes.resize(200, 'a')
+        let long = bytes.into_str_lossy()
+        let first = signed(keys, .Custom(30001), "first", [["d", "${long}1"]], 10)?
+        let second = signed(keys, .Custom(30001), "second", [["d", "${long}2"]], 20)?
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                assert nostr.Store.save(first)? == .Stored
+                assert nostr.Store.save(second)? == .Stored
+                assert nostr.Store.save(first)? == .Rejected(.Duplicate)
+                assert nostr.Store.count(nostr.Filter {})? == 2
+            }
+        }?
+    }
+}
+
+priv fn several_targets(store: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { lmdb.Error, nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let known = note(keys, "known")?
+    let unknown = note(keys, "unknown")?
+    let deletion = deletion_of(keys, [known.id, unknown.id], [])?
+    assert put(store, known)? == .Stored
+    assert put(store, deletion)? == .Stored
+    reading(store) { t =>
+        assert !has(t, store, known.id)?
+        assert !is_deleted(t, store.dbs, unknown.id)?
+        assert claimed_by(t, store, unknown.id, keys.public_key())?
+    }?
+    // Deletion records outlive the request.
+    assert delete_events(store, nostr.Filter { ids: .Some([deletion.id]) })? == 1
+    assert put(store, known)? == .Rejected(.Deleted)
+    assert put(store, unknown)? == .Rejected(.Deleted)
+    clear_events(store)?
+    assert put(store, unknown)? == .Stored
+}
+
+test "a deletion with several targets remembers the unknown one, until the store is cleared" {
+    provide { std.sys.Host } { with_dir { path => opened(path) { store => several_targets(store)? }? }? }
+}
+
+priv fn several_authors(store: State, foreign_first: bool)
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let stranger = nostr.Keys.generate()?
+    defer stranger.wipe()
+    let target = note(keys, "target")?
+    let own = deletion_of(keys, [target.id], [])?
+    let foreign = deletion_of(stranger, [target.id], [])?
+    assert put(store, if foreign_first { foreign.clone() } else { own.clone() })? == .Stored
+    assert put(store, if foreign_first { own.clone() } else { foreign.clone() })? == .Stored
+    assert put(store, target)? == .Rejected(.Deleted)
+}
+
+test "deletions of several authors do not overwrite each other" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                several_authors(store, false)?
+                several_authors(store, true)?
+            }?
+        }?
+    }
+}
+
+priv fn refused(store: State, deletion: nostr.Event, known: nostr.EventId, unknown: nostr.EventId, keys: nostr.Keys)
+    needs { std.sys.Clock, std.sys.Fs } fails { lmdb.Error, nostr.Store.Error }
+{
+    assert put(store, deletion)? == .Rejected(.ForeignDeletion)
+    reading(store) { t =>
+        assert has(t, store, known)?
+        assert !is_deleted(t, store.dbs, known)?
+        assert !claimed_by(t, store, unknown, keys.public_key())?
+    }?
+}
+
+priv fn invalid_leaves_nothing(store: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { lmdb.Error, nostr.Store.Error, nostr.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let stranger = nostr.Keys.generate()?
+    defer stranger.wipe()
+    let known = note(keys, "known")?
+    let unknown = note(keys, "unknown")?
+    let foreign = note(stranger, "foreign")?
+    assert put(store, known)? == .Stored
+    assert put(store, foreign)? == .Stored
+    let theirs = nostr.Address { kind: .Metadata, pubkey: stranger.public_key() }
+    refused(store, deletion_of(keys, [known.id, unknown.id, foreign.id], [])?, known.id, unknown.id, keys)?
+    refused(store, deletion_of(keys, [known.id, unknown.id], ["$theirs"])?, known.id, unknown.id, keys)?
+    assert put(store, unknown)? == .Stored
+}
+
+test "a refused deletion leaves no record" {
+    provide { std.sys.Host } { with_dir { path => opened(path) { store => invalid_leaves_nothing(store)? }? }? }
+}
+
+priv fn version_of(store: State) -> u64 needs { std.sys.Fs } fails { lmdb.Error } {
+    store.env.read { t => stored_version(t, store.dbs)? }?
+}
+
+test "a new file has the current version" {
+    provide { std.sys.Host } { with_dir { path => opened(path) { store => assert version_of(store)? == 3 }? }? }
+}
+
+test "migration from version 2 keeps and backfills deletion records" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let stranger = nostr.Keys.generate()?
+        defer stranger.wipe()
+        let known = note(keys, "known")?
+        let unknown = note(keys, "unknown")?
+        let foreign = note(stranger, "foreign")?
+        let deletion = deletion_of(keys, [known.id, unknown.id], [])?
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, known)? == .Stored
+                assert put(store, deletion)? == .Stored
+                writing(store) { mut w =>
+                    // Version 2 had only the record of the known target.
+                    w.clear(store.dbs.deleted_ids)?
+                    w.clear(store.dbs.deleted_ids_by_author)?
+                    mark_deleted(mut w, store.dbs, known.id)?
+                    put_version(mut w, store.dbs, 2)?
+                }?
+            }?
+            opened(path) { store =>
+                assert version_of(store)? == 3
+                reading(store) { t =>
+                    assert is_deleted(t, store.dbs, known.id)?
+                    assert !is_deleted(t, store.dbs, unknown.id)?
+                    assert claimed_by(t, store, unknown.id, keys.public_key())?
+                }?
+                assert delete_events(store, nostr.Filter { ids: .Some([deletion.id]) })? == 1
+                assert put(store, known)? == .Rejected(.Deleted)
+                assert put(store, unknown)? == .Rejected(.Deleted)
+                assert put(store, foreign)? == .Stored
+            }?
+        }?
+    }
+}
+
+priv fn of_kind(store: State, kind: nostr.Kind) -> u64 needs { std.sys.Fs } fails { lmdb.Error } {
+    store.env.read { t => events_of(t, store.dbs, nostr.Filter { kinds: .Some([kind]) })?.len() }?
+}
+
+test "migration from version 1 builds the kind index" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        with_dir { path =>
+            opened(path) { store =>
+                writing(store) { mut w =>
+                    let key = std.bytes.Bytes.new()
+                    store_event(mut w, store.dbs, note(keys, "a")?, mut key)?
+                    store_event(mut w, store.dbs, note(keys, "b")?, mut key)?
+                    store_event(mut w, store.dbs, signed(keys, .FollowList, "c", [], 1)?, mut key)?
+                    store_event(mut w, store.dbs, signed(keys, .Deletion, "d", [], 2)?, mut key)?
+                    w.clear(store.dbs.kc)?
+                    put_version(mut w, store.dbs, 1)?
+                }?
+            }?
+            opened(path) { store =>
+                assert version_of(store)? == 3
+                assert of_kind(store, .TextNote)? == 2
+                assert of_kind(store, .FollowList)? == 1
+                assert of_kind(store, .Deletion)? == 1
+                reading(store) { t => assert t.len(store.dbs.kc)? == 4 }?
+            }?
+        }?
+    }
+}
+
+test "a newer file is refused" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store => writing(store) { mut w => put_version(mut w, store.dbs, 999)? }? }?
+            let again: Result<(), nostr.Store.Error> = try opened(path) { _ => () }
+            match again {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .NewerSchema && e.detail == "schema version 999, newest known is 3"
+            }
+        }?
+    }
+}
+
+test "a damaged file is corrupt, not a trap" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { _ => () }?
+            std.sys.Fs.write("$path/data.mdb", b"not an LMDB file".to_vec())?
+            let again: Result<(), nostr.Store.Error> = try opened(path) { _ => () }
+            match again {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .Corrupt
+            }
+        }?
+    }
+}
+
+priv fn addresses() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let pubkey = keys.public_key().to_hex()
+    assert nostr.Store.save(signed(keys, .Deletion, "", [["a", "3:$pubkey:a"]], 1032)?)? == .Stored
+    assert nostr.Store.save(signed(keys, .FollowList, "", [], 1008)?)? == .Stored
+    let bare = signed(keys, .Custom(30023), "no d tag", [], 1000)?
+    let empty = signed(keys, .Custom(30023), "empty d tag", [["d", ""]], 2000)?
+    assert nostr.Store.save(bare)? == .Stored
+    assert nostr.Store.save(empty)? == .Stored
+    assert nostr.Store.event(bare.id)? is .None
+    assert nostr.Store.save(bare)? == .Rejected(.Superseded)
+    assert nostr.Store.save(signed(keys, .Deletion, "", [["a", "30023:$pubkey:"]], 3000)?)? == .Stored
+    assert nostr.Store.event(empty.id)? is .None
+    assert nostr.Store.save(bare)? == .Rejected(.Deleted)
+}
+
+test "a missing `d` tag is the empty identifier, and replaceable kinds take no other" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { addresses()? } }? }
+}
+
+test "conformance: repeated values" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_repeated_values()? } }? }
+}
+
+test "conformance: a wide filter" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_wide_filter()? } }? }
+}

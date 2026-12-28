@@ -1,0 +1,282 @@
+/// The relay as programs run it: real sockets and threads.
+namespace nostr.relay
+
+priv fn connected(url: nostr.RelayUrl) -> wsocket.Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random }
+    fails { std.Malformed, wsocket.Error } {
+    wsocket.connect(std.url.parse(url.as_str())?)?
+}
+
+priv fn send_text(mut c: wsocket.Conn, text: str) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { wsocket.Error } {
+    c.send(.Text(text.clone()), .Some(std.time.seconds(20)))?
+}
+
+/// The next text frame; `""` when the relay ends the connection instead.
+priv fn next_text(mut c: wsocket.Conn) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    loop {
+        match try c.recv(.Some(std.time.seconds(20))) {
+            .Ok(message) => match message {
+                .Text(text) => return text.clone(),
+                .Close(_) => return "",
+                .Binary(_) | .Ping(_) | .Pong(_) => (),
+            }
+            .Err(_) => return "",
+        }
+    }
+}
+
+priv fn live_event(subscription: str, event: nostr.Event) -> str {
+    "[\"EVENT\",\"$subscription\",${std.json.encode(event)}]"
+}
+
+priv fn serves_clients(relay: Relay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { Error, nostr.Error, wsocket.Error, std.Malformed } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let reader = connected(relay.url())?
+    defer reader.abort()
+    let writer = connected(relay.url())?
+    defer writer.abort()
+    send_text(mut reader, "[\"REQ\",\"live\",{}]")?
+    assert next_text(mut reader) == "[\"EOSE\",\"live\"]"
+    // A connection is counted by the time it is answered, not by the time it is upgraded.
+    send_text(mut writer, "[\"REQ\",\"none\",{\"limit\":0}]")?
+    assert next_text(mut writer) == "[\"EOSE\",\"none\"]"
+    send_text(mut writer, "[\"CLOSE\",\"none\"]")?
+    assert relay.clients() == 2
+
+    let sent = note(keys, "over the wire")?
+    send_text(mut writer, publish_frame(sent))?
+    assert next_text(mut writer) == ok(sent, true, "")
+    assert next_text(mut reader) == live_event("live", sent)
+
+    let published = note(keys, "by the program")?
+    assert relay.publish(published.clone())? == .Stored
+    assert next_text(mut reader) == live_event("live", published)
+    assert relay.publish(published.clone())? == .Rejected(.Duplicate)
+
+    let brief = event_of(keys, .Custom(20_001), "ephemeral")?
+    assert relay.publish(brief.clone())? == .Rejected(.Ephemeral)
+    assert next_text(mut reader) == live_event("live", brief)
+
+    let passed_on = note(keys, "stored elsewhere")?
+    relay.broadcast(passed_on.clone())?
+    assert next_text(mut reader) == live_event("live", passed_on)
+    send_text(mut writer, "[\"COUNT\",\"n\",{}]")?
+    assert next_text(mut writer) == "[\"COUNT\",\"n\",{\"count\":2}]"
+
+    let forged = note(keys, "original")?
+    forged.content = "forged"
+    assert (try relay.publish(forged.clone())) is .Err(.InvalidEvent { .. })
+    assert (try relay.broadcast(forged.clone())) is .Err(.InvalidEvent { .. })
+}
+
+@tag("live")
+test "clients and the program publish to subscribers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        run() { relay => serves_clients(relay)? }?
+    }
+}
+
+/// Holds queries for exactly seven events until `release` is closed.
+priv fn drop_gate(move gate: std.sync.Shared<std.sync.Channel<u8>>) { gate.release_with { move ch => ch.release() } }
+
+priv layer Held(move release: std.sync.Shared<std.sync.Channel<u8>>): Policy needs { Policy } {
+    defer drop_gate(move release)
+
+    fn read(mut filter: nostr.Filter, _context: Policy.Context) -> Policy.Read {
+        if filter.limit == .Some(7) { release.with { ch => let _ = ch.recv_timeout(20_000_000_000) } }
+        .Accept
+    }
+    ..
+}
+
+/// Opens `count` connections that wait in the policy, runs the others, then lets the held ones go.
+priv fn others_are_served(relay: Relay, release: std.sync.Shared<std.sync.Channel<u8>>, count: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, wsocket.Error, std.Malformed } {
+    if count == 0 {
+        // Releases the held ones also when an assertion below cannot be made.
+        defer release.with { ch => ch.close() }
+        return served_meanwhile(relay)?
+    }
+    let c = connected(relay.url())?
+    defer answered_in_order(move c)
+    send_text(mut c, "[\"REQ\",\"slow\",{\"limit\":7}]")?
+    // Waits its turn behind the slow one.
+    send_text(mut c, "[\"REQ\",\"next\",{\"limit\":1}]")?
+    others_are_served(relay, release, count - 1)?
+}
+
+priv fn served_meanwhile(relay: Relay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, wsocket.Error, std.Malformed } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    for i in 0..4 {
+        let c = connected(relay.url())?
+        defer c.abort()
+        let event = note(keys, "quick $i")?
+        send_text(mut c, publish_frame(event))?
+        assert next_text(mut c) == ok(event, true, "")
+        send_text(mut c, "[\"REQ\",\"quick\",{\"limit\":0}]")?
+        assert next_text(mut c) == "[\"EOSE\",\"quick\"]"
+    }
+}
+
+priv fn answered_in_order(move c: wsocket.Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    defer c.abort()
+    let ends: Vec<str> = []
+    while ends.len() < 2 {
+        let frame = next_text(mut c)
+        assert !frame.is_empty()
+        if frame.is_empty() { return }
+        if frame.starts_with("[\"EOSE\",") { ends.push(frame) }
+    }
+    assert ends == ["[\"EOSE\",\"slow\"]", "[\"EOSE\",\"next\"]"]
+}
+
+@tag("live")
+test "a slow policy holds up neither other connections nor new ones, and answers stay in order" {
+    let release = std.sync.Shared.new(std.sync.Channel.new<u8>(0))
+    defer drop_gate(move release)
+    provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, Held(release.share()), std.Log.Null } {
+        run() { relay => others_are_served(relay, release, 6)? }?
+    }
+}
+
+/// A connected pair of TCP sockets on the loopback interface.
+priv fn tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    match move try std.sys.Net.accept(listener) {
+        .Ok(far) => (near, far),
+        .Err(e) => {
+            std.sys.Net.close_quiet(move near)
+            fail e
+        }
+    }
+}
+
+/// Speaks over an already upgraded stream, then closes it.
+priv fn talk_and_close(move near: std.os.Fd)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } fails { wsocket.Error } {
+    let c = wsocket.Conn.from_upgraded(move near, .Client)?
+    let talked: Result<(), wsocket.Error> = try {
+        send_text(mut c, "[\"REQ\",\"upgraded\",{}]")?
+    }
+    assert talked.is_ok()
+    assert next_text(mut c) == "[\"EOSE\",\"upgraded\"]"
+    c.close(.None, std.time.seconds(5))
+}
+
+priv fn serve_stream(relay: Relay, sockets: std.sync.Channel<std.os.Fd>) -> bool needs { std.sys.Net } {
+    match move sockets.try_recv() {
+        .Ok(far) => (try relay.serve(move far, std.sys.SocketAddr.localhost(1))).is_ok(),
+        .Err(_) => false,
+    }
+}
+
+priv fn talk_over_stream(relay: Relay)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { std.sys.IoError } {
+    let sockets = std.sync.Channel.new<std.os.Fd>(1)
+    defer sockets.close_drain { move fd => std.sys.Net.close_quiet(move fd) }
+    let (near, far) = tcp_pair()?
+    let sink = sockets.sink()
+    match move sink.try_send(far) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => std.sys.Net.close_quiet(move item),
+            .Closed { item } => std.sys.Net.close_quiet(move item),
+        }
+    }
+    sink.release()
+    scope {
+        let serving = fork { serve_stream(relay, sockets) }
+        let talked: Result<(), wsocket.Error> = try { talk_and_close(move near)? }
+        assert talked.is_ok()
+        assert serving.join_ok()
+    }
+}
+
+@tag("live")
+test "a socket upgraded elsewhere is served until it ends" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        run() { relay => talk_over_stream(relay)? }?
+    }
+}
+
+/// A client that is still connected when the body is done.
+priv fn stay_connected(relay: Relay) -> (wsocket.Conn, nostr.RelayUrl)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { std.Malformed, wsocket.Error } {
+    let c = connected(relay.url())?
+    let asked: Result<(), wsocket.Error> = try { send_text(mut c, "[\"REQ\",\"live\",{}]")? }
+    assert asked.is_ok()
+    assert next_text(mut c) == "[\"EOSE\",\"live\"]"
+    (c, relay.url())
+}
+
+@tag("live")
+test "leaving run ends every connection and frees the port" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let (c, url) = run() { relay => stay_connected(relay)? }?
+        defer c.abort()
+        assert next_text(mut c) == ""
+        match move try wsocket.connect(std.url.parse(url.as_str())?) {
+            .Ok(again) => {
+                again.abort()
+                assert false
+            }
+            .Err(_) => (),
+        }
+    }
+}
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [9; 32]
+
+/// A TLS server configuration for `127.0.0.1`, and the trust store that accepts it.
+priv fn certificates() -> (tls.TlsServer, wsocket.Roots)
+    fails { tls.CertWriteError, tls.ServerConfigError, tls.CertRejected } {
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: "relay test CA", key: CA_KEY, serial: [1; 16], validity })?
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), CA_KEY, LEAF_KEY, [2; 16])?
+    let store = tls.TrustStore.new()
+    store.insert_der(ca.view_of())?
+    let pem = tls.cert_pem(leaf.view_of())
+    let key = tls.p256_pkcs8_pem(LEAF_KEY)?
+    let identity = tls.ServerIdentity.from_pem(pem.view_of(), key.view_of(), [])?
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+    (server, wsocket.Roots.new(move store))
+}
+
+priv fn speaks_tls(relay: Relay, roots: wsocket.Roots)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, wsocket.Error, std.Malformed } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    assert relay.url().is_secure()
+    let c = wsocket.connect_with_roots(std.url.parse(relay.url().as_str())?, roots)?
+    defer c.abort()
+    // Larger than a TLS record.
+    let event = note(keys, "secret ".repeat(5_000))?
+    send_text(mut c, publish_frame(event))?
+    assert next_text(mut c) == ok(event, true, "")
+    send_text(mut c, "[\"REQ\",\"all\",{}]")?
+    assert next_text(mut c) == live_event("all", event)
+    assert next_text(mut c) == "[\"EOSE\",\"all\"]"
+}
+
+@tag("live")
+test "a relay with a certificate serves wss" {
+    provide { std.sys.Host, std.tasks.PoolTasks, HostPeers, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let (server, roots) = certificates()?
+        defer roots.release()
+        run_tls(move server) { relay => speaks_tls(relay, roots)? }?
+    }
+}

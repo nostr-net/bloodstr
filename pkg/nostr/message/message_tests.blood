@@ -1,0 +1,24 @@
+namespace nostr
+
+test "a generated subscription id is 32 hex characters" {
+    provide { std.sys.Host } {
+        let id = SubscriptionId.generate()?
+        assert id.as_str().len() == 32
+        assert std.enc.hex_decode_vec(id.as_str())?.len() == 16
+    }
+}
+
+test "prefixes of relay messages" {
+    assert RelayMessage.Prefix.parse("duplicate: x") == .Some(.Duplicate)
+    assert RelayMessage.Prefix.parse("rate-limited: slow down") == .Some(.RateLimited)
+    assert RelayMessage.Prefix.parse("custom: x") == .Some(.Custom("custom"))
+    assert RelayMessage.Prefix.parse("no prefix").is_none()
+    assert RelayMessage.Prefix.parse(": x").is_none()
+    assert RelayMessage.Prefix.parse("two words: x").is_none()
+}
+
+test "a prefix is written as it was read" {
+    for text in ["duplicate", "pow", "blocked", "rate-limited", "invalid", "error", "unsupported", "auth-required", "restricted", "other"] {
+        assert RelayMessage.Prefix.parse("$text: x") is .Some(prefix) && prefix.as_str() == text
+    }
+}

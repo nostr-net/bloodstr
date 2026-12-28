@@ -1,0 +1,279 @@
+namespace negentropy
+
+// Vectors produced by the `negentropy` crate 0.5.3. Data sets are derived from a seed, and each
+// digest is the SHA-256 of the whole transcript (or of both sides' answers to a malformed message).
+
+@derive(Copy)
+priv struct Case {
+    seed: u64
+    n: u64
+    spread: u64
+    client_only: u64
+    server_only: u64
+    client_limit: u64
+    server_limit: u64
+}
+
+priv struct Vector {
+    case: Case
+    rounds: u64
+    digest: str
+}
+
+priv struct Malformed {
+    query: str
+    digest: str
+}
+
+priv struct Pair {
+    client: Storage
+    server: Storage
+}
+
+priv struct Transcript {
+    text: str
+    rounds: u64
+}
+
+@overflow(wrap)
+priv fn splitmix(mut state: u64) -> u64 {
+    state = state + 0x9E3779B97F4A7C15
+    let z = state
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EB
+    z ^ (z >> 31)
+}
+
+priv fn build(c: Case) -> Pair {
+    let state = c.seed
+    let client: Vec<Item> = []
+    let server: Vec<Item> = []
+    for _ in 0..c.n {
+        let timestamp = splitmix(mut state) % c.spread
+        let bytes: [u8; 32] = [0; 32]
+        for k in 0..4 {
+            let lane = splitmix(mut state)
+            for j in 0..8 {
+                bytes[k * 8 + j] = (lane >> (j * 8)).to_u8()
+            }
+        }
+        let which = splitmix(mut state) % 1000
+        let item = Item { timestamp, id: Id { bytes } }
+        if which < c.client_only {
+            client.push(item)
+        } else if which < c.client_only + c.server_only {
+            server.push(item)
+        } else {
+            client.push(item)
+            server.push(item)
+        }
+    }
+    Pair { client: Storage.from_items(move client), server: Storage.from_items(move server) }
+}
+
+/// The reference writes 0 for no frame limit.
+priv fn limit_of(limit: u64) -> Option<u64> {
+    if limit == 0 { .None } else { .Some(limit) }
+}
+
+/// The words of the reference for the errors of this package, which its digests hold.
+priv fn reference_words(e: Error) -> str {
+    match e {
+        .Truncated => "parse ends prematurely"
+        .InvalidVersion { .. } => "invalid negentropy protocol version byte"
+        .UnsupportedVersion { .. } => "server does not support our negentropy protocol version"
+        .UnknownMode { mode } => "Unexpected mode: ${mode}"
+        .IdTooLong { .. } => "ID too big"
+        .FrameLimitTooSmall { .. } => "Frame size limit too small"
+    }
+}
+
+priv fn push_hex(mut s: str, bytes: [u8]) {
+    std.enc.push_hex_in(mut s, bytes, bytes.len(), .Lower)
+}
+
+priv fn push_ids(mut s: str, ids: Vec<Id>) {
+    for id in ids {
+        push_hex(mut s, id.bytes)
+    }
+}
+
+priv fn push_line(mut s: str, tag: str, bytes: [u8]) {
+    s.push(tag)
+    push_hex(mut s, bytes)
+    s.push("\n")
+}
+
+/// Runs a full sync and records every message and reported id.
+priv fn transcript(c: Case) -> Transcript fails { Error } {
+    let Pair { client: client_storage, server: server_storage } = build(c)
+    let client = Initiator.new(move client_storage, limit_of(c.client_limit))?
+    let server = Responder.new(move server_storage, limit_of(c.server_limit))?
+    let text = ""
+    let message = client.initiate()
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        assert rounds < 2000
+        push_line(mut text, "C ", message)
+        let response = server.reply(message)?
+        push_line(mut text, "S ", response)
+        let difference = Difference {}
+        let next = client.reconcile(response, mut difference)?
+        difference.need.sort()
+        text.push("H ")
+        push_ids(mut text, difference.have)
+        text.push("\nN ")
+        push_ids(mut text, difference.need)
+        text.push("\n")
+        let .Some(output) = move next else { break }
+        message = output
+    }
+    Transcript { text, rounds }
+}
+
+priv fn digest(data: str) -> str {
+    let s = ""
+    push_hex(mut s, std.crypto.sha256(std.bytes.of_str(data)))
+    s
+}
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+priv fn server_answer(c: Case, query: [u8]) -> str fails { Error } {
+    let Pair { client: _, server: storage } = build(c)
+    let server = Responder.new(move storage, limit_of(c.server_limit))?
+    match try server.reply(query) {
+        .Ok(output) => {
+            let s = "ok "
+            push_hex(mut s, output)
+            s
+        }
+        .Err(e) => "err ${reference_words(e)}"
+    }
+}
+
+/// The digest of how both sides answer `query`, including the ids the client reported.
+priv fn answers(c: Case, query: [u8]) -> str fails { Error } {
+    let Pair { client: storage, server: _ } = build(c)
+    let client = Initiator.new(move storage, limit_of(c.client_limit))?
+    let difference = Difference {}
+    let s = server_answer(c, query)?
+    s.push("|")
+    match try client.reconcile(query, mut difference) {
+        .Ok(.Some(output)) => {
+            s.push("ok ")
+            push_hex(mut s, output)
+        }
+        .Ok(.None) => s.push("done")
+        .Err(e) => {
+            s.push("err ")
+            s.push(reference_words(e))
+        }
+    }
+    difference.need.sort()
+    s.push("|")
+    push_ids(mut s, difference.have)
+    s.push("|")
+    push_ids(mut s, difference.need)
+    digest(s)
+}
+
+const VECTORS: [Vector; 47] = [
+    Vector { case: Case { seed: 1, n: 0, spread: 7, client_only: 0, server_only: 0, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 3, n: 0, spread: 7, client_only: 0, server_only: 0, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 11, n: 0, spread: 7, client_only: 50, server_only: 50, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 13, n: 0, spread: 7, client_only: 50, server_only: 50, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 21, n: 0, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 23, n: 0, spread: 7, client_only: 500, server_only: 500, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 31, n: 0, spread: 7, client_only: 1000, server_only: 0, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 33, n: 0, spread: 7, client_only: 1000, server_only: 0, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 41, n: 0, spread: 7, client_only: 0, server_only: 1000, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 43, n: 0, spread: 7, client_only: 0, server_only: 1000, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8bca5662bdab0cb5abf16650f3a67b135d26e3902a15afbf80a3be17a7e8ba0d" },
+    Vector { case: Case { seed: 51, n: 1, spread: 7, client_only: 0, server_only: 0, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "154809b3458fbf93765a0828e7391ef300237fb73187c76379cddb4d65cf90bc" },
+    Vector { case: Case { seed: 53, n: 1, spread: 7, client_only: 0, server_only: 0, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "8f84a98d161ea1a70d17b184c4ad0114a8b92f6711842a602092ded1a2100d74" },
+    Vector { case: Case { seed: 61, n: 1, spread: 7, client_only: 50, server_only: 50, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "f4981c474c6b3bab743659a2a1a9064f3b0e60adce866c92f04f485a16a6cdef" },
+    Vector { case: Case { seed: 63, n: 1, spread: 7, client_only: 50, server_only: 50, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "49a7070ced612ea00c3f322b970de66e9f1ebb157d2033a81a956f533c2421cc" },
+    Vector { case: Case { seed: 71, n: 1, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "93483a4e886005259f2f65e87f3b85fee01707fbf8fb7a0b31d540f32ccb65ca" },
+    Vector { case: Case { seed: 73, n: 1, spread: 7, client_only: 500, server_only: 500, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "558e26c2482cfe607b77a476d84808bf59ac5b58e0b5fa1f3499d3f975879cbe" },
+    Vector { case: Case { seed: 81, n: 1, spread: 7, client_only: 1000, server_only: 0, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "10f28d10ac3d26e231559d5912d7d840958bf6479279fc5921e8eb48332f5ce5" },
+    Vector { case: Case { seed: 83, n: 1, spread: 7, client_only: 1000, server_only: 0, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "99d4384bf56d78243782f249e87ebe2385830b7bf03bcfe7eb21cc09977b189c" },
+    Vector { case: Case { seed: 91, n: 1, spread: 7, client_only: 0, server_only: 1000, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "8d6491d947cb5acd296455aa62c230da6ecbb4809e1313fd183d5a76d1d5527c" },
+    Vector { case: Case { seed: 93, n: 1, spread: 7, client_only: 0, server_only: 1000, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "34d954eb93ba668686064211ed01bff8e77e1e8de64619d691bb0644dc594270" },
+    Vector { case: Case { seed: 121, n: 31, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "5d174ab764e7039521e1ea9ddfc24390d2a4a3849967bd9eb227ece3a09d08f4" },
+    Vector { case: Case { seed: 122, n: 31, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "173d40304fdf5ec648171131f869cc016cec90c40f38862165790030e299d43b" },
+    Vector { case: Case { seed: 129, n: 31, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "45598da1129bc4755d2438624ec7951cb22bd827064c622bd292b487f1d3d542" },
+    Vector { case: Case { seed: 130, n: 31, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "04e316256f8ca315c05bf7448d0723a5d5b20736c966794a51a56b4568a3d6e9" },
+    Vector { case: Case { seed: 171, n: 32, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "6cfaa734ce32e7926d01906c721fc15e6c2b6606314432045aacda4260aa692a" },
+    Vector { case: Case { seed: 172, n: 32, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "94afd0fbcf8c605b1fde6a548939c3a7995ddb8627eb5198f4588f698ee43b7e" },
+    Vector { case: Case { seed: 179, n: 32, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "6b8ba2f876d9f097ce94bb0bb93e7659923149fcc195d3538d2d1ed754d5face" },
+    Vector { case: Case { seed: 180, n: 32, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "d7d28cbc68a9911d1e4e215e0fd14bc791a5af64b454bea7b6b4eca88b112785" },
+    Vector { case: Case { seed: 221, n: 33, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "a97b94ffeb5ee333cae60e7520eb6bfb94a62b3a10e8b3613b36a6d458651b70" },
+    Vector { case: Case { seed: 222, n: 33, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "12d9153af6784ea6da82a3b486a188403514e42f40299ee0c29fab0bc089ecf5" },
+    Vector { case: Case { seed: 229, n: 33, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "384ab2f48b0ce3e6e93dcdf4b543de4fac20ec3f300176d14b79f50aa9198fad" },
+    Vector { case: Case { seed: 230, n: 33, spread: 1000000000, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "9aa8d701d791752cf5508eab906ed3d25de35d7f25f30bb1713c6f857e4b7458" },
+    Vector { case: Case { seed: 251, n: 1000, spread: 7, client_only: 0, server_only: 0, client_limit: 0, server_limit: 0 }, rounds: 1, digest: "e38cb2a82b0d6ceb67968c143fd08ac8120a5bd8726621326d130134072eb427" },
+    Vector { case: Case { seed: 253, n: 1000, spread: 7, client_only: 0, server_only: 0, client_limit: 4096, server_limit: 4096 }, rounds: 1, digest: "0fb339b788d444f718336370f3291e56dbe8feec82d0f175e26460e286c6e86f" },
+    Vector { case: Case { seed: 257, n: 1000, spread: 7, client_only: 0, server_only: 0, client_limit: 4096, server_limit: 0 }, rounds: 1, digest: "950b2a4e8484fbff5503515d722eec3a4b00649493b0d7f60398d08ed0430bd4" },
+    Vector { case: Case { seed: 259, n: 1000, spread: 7, client_only: 0, server_only: 0, client_limit: 0, server_limit: 4096 }, rounds: 1, digest: "524a58f9bc935d605db82ff2e5294ab859fc59d7075380c6f9095b39078ba7e4" },
+    Vector { case: Case { seed: 261, n: 1000, spread: 7, client_only: 50, server_only: 50, client_limit: 0, server_limit: 0 }, rounds: 2, digest: "fb647f94f09398d272dc4e72bd16a0145ceaa5d250795bff2f1f8186b7942039" },
+    Vector { case: Case { seed: 263, n: 1000, spread: 7, client_only: 50, server_only: 50, client_limit: 4096, server_limit: 4096 }, rounds: 6, digest: "e561810719df3f34636ea3a12258451e5f5a44f04316838cec9be39951e91574" },
+    Vector { case: Case { seed: 267, n: 1000, spread: 7, client_only: 50, server_only: 50, client_limit: 4096, server_limit: 0 }, rounds: 5, digest: "fd21b10daca8f0abfbdfaabeb14704b5cefca8f639075541f967bb407f887cd5" },
+    Vector { case: Case { seed: 269, n: 1000, spread: 7, client_only: 50, server_only: 50, client_limit: 0, server_limit: 4096 }, rounds: 6, digest: "34c53a26c7401e6290892909925750a99208cc621b8a74d1df684c53389f2382" },
+    Vector { case: Case { seed: 271, n: 1000, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 0 }, rounds: 2, digest: "24f2a673435521e84c746fbffd9feec30a4aa9a624fa7e04e6c99a5bf115368d" },
+    Vector { case: Case { seed: 273, n: 1000, spread: 7, client_only: 500, server_only: 500, client_limit: 4096, server_limit: 4096 }, rounds: 5, digest: "809be5d9205787e5dcedc0cfb7ca43b6b18c337de479470caa5f1402651916e5" },
+    Vector { case: Case { seed: 277, n: 1000, spread: 7, client_only: 500, server_only: 500, client_limit: 4096, server_limit: 0 }, rounds: 4, digest: "0541513648fe14a53422b7a849a865eba25fe5586ad2176d2e3bcddbcbec7a76" },
+    Vector { case: Case { seed: 279, n: 1000, spread: 7, client_only: 500, server_only: 500, client_limit: 0, server_limit: 4096 }, rounds: 5, digest: "5162dafaf567706ec5e448cfc9982525cfd51de5618ab2fd00b6ddffcfbac589" },
+    Vector { case: Case { seed: 313, n: 20000, spread: 50, client_only: 50, server_only: 50, client_limit: 0, server_limit: 0 }, rounds: 2, digest: "beadc49630fd7062e1adbf4f2d318b33fed4c0287bbe9659afd0474995c89ac0" },
+    Vector { case: Case { seed: 315, n: 20000, spread: 50, client_only: 50, server_only: 50, client_limit: 4096, server_limit: 4096 }, rounds: 157, digest: "c5ff7ec4c193dd5fcc7f5a8dd8fbb4368647185707f0cec17497dc5fbd3be039" },
+    Vector { case: Case { seed: 317, n: 20000, spread: 50, client_only: 50, server_only: 50, client_limit: 60000, server_limit: 60000 }, rounds: 9, digest: "0e69cf17bf21a128631248d7b21b0c8e4ed6bcddc937e677c72f3d5ec5018103" },
+]
+
+const MALFORMED: [Malformed; 27] = [
+    Malformed { query: "", digest: "dcab93fa555d2612054361ee63dd9eac6837bb222124a3f97e84b258463890d2" },
+    Malformed { query: "00", digest: "c2297194ea860eb064f543f391ca9b35a13729cce81e836486ff78fe311b0983" },
+    Malformed { query: "5f", digest: "c2297194ea860eb064f543f391ca9b35a13729cce81e836486ff78fe311b0983" },
+    Malformed { query: "60", digest: "a4ceb20fc4e2aa8e608c4861b1090fa8a76f92dca751b02772fc1dfff887e768" },
+    Malformed { query: "61", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "62", digest: "a4ceb20fc4e2aa8e608c4861b1090fa8a76f92dca751b02772fc1dfff887e768" },
+    Malformed { query: "6f", digest: "a4ceb20fc4e2aa8e608c4861b1090fa8a76f92dca751b02772fc1dfff887e768" },
+    Malformed { query: "70", digest: "c2297194ea860eb064f543f391ca9b35a13729cce81e836486ff78fe311b0983" },
+    Malformed { query: "ff", digest: "c2297194ea860eb064f543f391ca9b35a13729cce81e836486ff78fe311b0983" },
+    Malformed { query: "62010203", digest: "a4ceb20fc4e2aa8e608c4861b1090fa8a76f92dca751b02772fc1dfff887e768" },
+    Malformed { query: "6100", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "610000", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "61000000", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "61000001", digest: "dcab93fa555d2612054361ee63dd9eac6837bb222124a3f97e84b258463890d2" },
+    Malformed { query: "61000002", digest: "44d8d212f5cd1d95914d928fc41b06cb450e5561bbc713bc8af4789c8914ce1c" },
+    Malformed { query: "61000003", digest: "988daee4ede799db594f64651883ecaf175d3bb5305dbd2b81e8d776e24b474c" },
+    Malformed { query: "6100007f", digest: "951398b96f21f83b87f358811c4a2e46e7b136b7c2fe78e313ea0e232ce53846" },
+    Malformed { query: "610021", digest: "dcab93fa555d2612054361ee63dd9eac6837bb222124a3f97e84b258463890d2" },
+    Malformed { query: "610020", digest: "dcab93fa555d2612054361ee63dd9eac6837bb222124a3f97e84b258463890d2" },
+    Malformed { query: "6180", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "610080", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "61000002c080808000", digest: "dcab93fa555d2612054361ee63dd9eac6837bb222124a3f97e84b258463890d2" },
+    Malformed { query: "6100000200", digest: "44d8d212f5cd1d95914d928fc41b06cb450e5561bbc713bc8af4789c8914ce1c" },
+    Malformed { query: "61000083ffffffffffffffff7f", digest: "f27a3216feda4c435700ef83992d01a5a267a149271c88e67c722fbc71a6ff19" },
+    Malformed { query: "61ffffffffffffffffffff7f0000050000050000", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "6181ffffffffffffffff7f0000050000", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+    Malformed { query: "610500000200000000", digest: "116511ecac87f0bb637000bd7170f02eb6c14cbf8244f12e0dde98420cbe04b2" },
+]
+
+test "transcripts match the reference" {
+    for v in VECTORS {
+        let t = transcript(v.case)?
+        assert t.rounds == v.rounds
+        assert digest(t.text) == v.digest
+    }
+}
+
+test "malformed messages are answered like the reference" {
+    let c = Case { seed: 9001, n: 70, spread: 7, client_only: 100, server_only: 100, client_limit: 0, server_limit: 0 }
+    for m in MALFORMED {
+        assert answers(c, unhex(m.query)?)? == m.digest
+    }
+}

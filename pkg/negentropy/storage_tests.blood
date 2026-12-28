@@ -1,0 +1,74 @@
+namespace negentropy
+
+priv fn item(timestamp: u64, byte: u8) -> Item { Item { timestamp, id: Id { bytes: [byte; 32] } } }
+
+test "a storage orders its items and collapses duplicates" {
+    let entries: [(u64, u8); 7] = [(7, 0x22), (3, 0x11), (7, 0x11), (3, 0x11), (1, 0xff), (7, 0x22), (3, 0x22)]
+    let storage = Storage.from_items([item(e.0, e.1) for e in entries])
+    assert storage.len() == 5
+    let want: Vec<Item> = [item(1, 0xff), item(3, 0x11), item(3, 0x22), item(7, 0x11), item(7, 0x22)]
+    assert storage.items == want
+    let empty = Storage.from_items([])
+    assert empty.is_empty()
+}
+
+priv fn sum(ids: [[u8; 32]]) -> [u64; 4] {
+    let limbs: [u64; 4] = [0; 4]
+    for bytes in ids {
+        add_id(mut limbs, Id { bytes })
+    }
+    limbs
+}
+
+priv fn one() -> Id {
+    let bytes: [u8; 32] = [0; 32]
+    bytes[0] = 1
+    Id { bytes }
+}
+
+test "the sum carries between limbs" {
+    for lane in 0..3 {
+        let full: [u8; 32] = [0; 32]
+        for i in 0..8 {
+            full[lane * 8 + i] = 0xff
+        }
+        let unit: [u8; 32] = [0; 32]
+        unit[lane * 8] = 1
+        let expected: [u8; 32] = [0; 32]
+        expected[(lane + 1) * 8] = 1
+        assert sum([full, unit]) == sum([expected])
+    }
+}
+
+test "a carry propagates through a full limb" {
+    let limbs: [u64; 4] = [std.u64.MAX, std.u64.MAX, 0, 0]
+    add_id(mut limbs, one())
+    assert limbs == [0, 0, 1, 0]
+}
+
+test "the sum wraps at 256 bits" {
+    let limbs: [u64; 4] = [std.u64.MAX; 4]
+    add_id(mut limbs, one())
+    assert limbs == [0; 4]
+}
+
+test "the sum does not depend on the order" {
+    let a: [u8; 32] = [0x11; 32]
+    let b: [u8; 32] = [0xff; 32]
+    let c: [u8; 32] = [0x00; 32]
+    let d: [u8; 32] = [0xa5; 32]
+    assert sum([a, b, c, d]) == sum([d, c, b, a])
+}
+
+test "var ints are big-endian base 128" {
+    let out: Vec<u8> = []
+    push_var_int(mut out, 0)
+    push_var_int(mut out, 127)
+    push_var_int(mut out, 128)
+    push_var_int(mut out, std.u64.MAX)
+    let want: Vec<u8> = [0x00, 0x7f, 0x81, 0x00, 0x81, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]
+    assert out == want
+    let at: u64 = 4
+    assert read_var_int(out, mut at) == std.u64.MAX
+    assert at == out.len()
+}

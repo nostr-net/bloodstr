@@ -1,0 +1,224 @@
+namespace wsocket;
+
+priv fn client_with(input: [u8]) -> Proto { proto_new(.Client, Config {}, input) }
+priv fn server_with(input: [u8]) -> Proto { proto_new(.Server, Config {}, input) }
+
+priv fn decode(mut p: Proto) -> Result<Option<Message>, Error> {
+    provide { std.sys.Random.Fixed } {
+        try proto_decode(mut p)
+    }
+}
+
+priv fn expect_message(mut p: Proto, move want: Message) needs { std.test.Asserts } {
+    match move decode(mut p) {
+        .Ok(got) => assert got == .Some(want),
+        .Err(e) => std.test.fail_msg("decode failed: $e"),
+    }
+}
+
+priv fn expect_more(mut p: Proto) needs { std.test.Asserts } {
+    match move decode(mut p) {
+        .Ok(got) => assert got is .None,
+        .Err(e) => std.test.fail_msg("decode failed: $e"),
+    }
+}
+
+priv fn expect_error(mut p: Proto, want: Error) needs { std.test.Asserts } {
+    match move decode(mut p) {
+        .Ok(_) => std.test.fail_msg("decode succeeded"),
+        .Err(e) => assert e == want,
+    }
+}
+
+priv fn push(mut p: Proto, bytes: [u8]) { p.rx.push_bytes(bytes) }
+
+priv fn sent(p: Proto) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(p.tx.view_of())
+    out
+}
+
+/// Encodes a message as a client would with the RFC 6455 example masking key.
+priv fn client_frame(mut p: Proto, message: Message) {
+    p.masks = [0x37, 0xfa, 0x21, 0x3d]
+    p.mask_at = 0
+    provide { std.sys.Random.Fixed } {
+        assert (try proto_send(mut p, message)) is .Ok
+    }
+}
+
+test "RFC 6455 unmasked and masked Hello" {
+    let c = client_with([0x81, 0x05, 'H', 'e', 'l', 'l', 'o'])
+    expect_message(mut c, .Text("Hello"))
+    let s = server_with([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58])
+    expect_message(mut s, .Text("Hello"))
+}
+
+test "client frames are masked and server frames are not" {
+    let c = client_with("")
+    client_frame(mut c, .Text("Hello"))
+    assert sent(c) == [0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58]
+    let s = server_with("")
+    client_frame(mut s, .Text("Hello"))
+    assert sent(s) == [0x81, 0x05, 'H', 'e', 'l', 'l', 'o']
+}
+
+test "a role refuses the wrong masking" {
+    let c = client_with([0x81, 0x85, 0x37, 0xfa, 0x21, 0x3d, 0x7f, 0x9f, 0x4d, 0x51, 0x58])
+    expect_error(mut c, .Masked)
+    let s = server_with([0x81, 0x05, 'H', 'e', 'l', 'l', 'o'])
+    expect_error(mut s, .Unmasked)
+}
+
+test "RFC 6455 fragmented Hello arriving byte by byte" {
+    let c = client_with("")
+    let frames: [u8; 9] = [0x01, 0x03, 'H', 'e', 'l', 0x80, 0x02, 'l', 'o']
+    for i in 0..8 {
+        push(mut c, frames[i..i + 1])
+        expect_more(mut c)
+    }
+    push(mut c, frames[8..])
+    expect_message(mut c, .Text("Hello"))
+}
+
+test "control frames between fragments, as tungstenite receives them" {
+    let c = client_with([
+        0x89, 0x02, 0x01, 0x02, 0x8a, 0x01, 0x03, 0x01, 0x07, 'H', 'e', 'l', 'l', 'o', ',', ' ',
+        0x89, 0x00, 0x80, 0x06, 'W', 'o', 'r', 'l', 'd', '!', 0x82, 0x03, 0x01, 0x02, 0x03,
+    ])
+    expect_message(mut c, .Ping([1, 2]))
+    expect_message(mut c, .Pong([3]))
+    expect_message(mut c, .Ping([]))
+    expect_message(mut c, .Text("Hello, World!"))
+    expect_message(mut c, .Binary([1, 2, 3]))
+    expect_more(mut c)
+}
+
+test "a ping is answered with the newest payload only" {
+    let c = client_with([0x89, 0x01, 'a', 0x89, 0x01, 'b'])
+    expect_message(mut c, .Ping(['a']))
+    expect_message(mut c, .Ping(['b']))
+    c.masks = [0, 0, 0, 0]
+    provide { std.sys.Random.Fixed } {
+        assert (try flush_pong(mut c)) is .Ok
+    }
+    assert sent(c) == [0x8a, 0x81, 0, 0, 0, 0, 'b']
+}
+
+test "16 and 64 bit lengths round trip" {
+    for size in [125u64, 126, 256, 65_535, 65_536] {
+        let data: Vec<u8> = Vec.filled(size, 7)
+        let s = server_with("")
+        client_frame(mut s, .Binary(data.clone()))
+        let c = client_with(s.tx.view_of())
+        expect_message(mut c, .Binary(data))
+    }
+}
+
+test "tungstenite size limit on fragmented text" {
+    let c = proto_new(.Client, Config { max_message_bytes: 10 }, [
+        0x01, 0x07, 'H', 'e', 'l', 'l', 'o', ',', ' ', 0x80, 0x06, 'W', 'o', 'r', 'l', 'd', '!',
+    ])
+    expect_error(mut c, .TooLarge { len: 13, max: 10 })
+}
+
+test "tungstenite size limit on binary and frame limit from the header alone" {
+    let c = proto_new(.Client, Config { max_message_bytes: 2 }, [0x82, 0x03, 1, 2, 3])
+    expect_error(mut c, .TooLarge { len: 3, max: 2 })
+    let huge = client_with([0x82, 127, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff])
+    expect_error(mut huge, .TooLarge { len: std.u64.MAX, max: 16_777_216 })
+}
+
+test "malformed frames are protocol errors" {
+    let reserved = client_with([0xc1, 0x00])
+    expect_error(mut reserved, .ReservedBits)
+    let data = client_with([0x83, 0x00])
+    expect_error(mut data, .UnknownOpcode { opcode: 3 })
+    let control = client_with([0x8b, 0x00])
+    expect_error(mut control, .UnknownOpcode { opcode: 11 })
+    let split = client_with([0x09, 0x00])
+    expect_error(mut split, .FragmentedControl)
+    let big = client_with([0x89, 126, 0, 126])
+    expect_error(mut big, .ControlTooLarge { len: 126 })
+    let stray = client_with([0x80, 0x00])
+    expect_error(mut stray, .UnexpectedContinuation)
+    let nested = client_with([0x01, 0x00, 0x82, 0x00])
+    expect_error(mut nested, .ExpectedContinuation)
+}
+
+test "invalid UTF-8 is refused, also across fragments" {
+    let bad: Error = .InvalidUtf8
+    let whole = client_with([0x81, 0x02, 0xc3, 0x28])
+    expect_error(mut whole, bad)
+    // The euro sign split after one byte, then completed.
+    let split = client_with([0x01, 0x02, 'a', 0xe2, 0x80, 0x02, 0x82, 0xac])
+    expect_message(mut split, .Text("a€"))
+    // A surrogate is refused before the message ends.
+    let early = client_with([0x01, 0x02, 0xed, 0xa0])
+    expect_error(mut early, bad)
+    let truncated = client_with([0x01, 0x01, 0xe2, 0x80, 0x00])
+    expect_error(mut truncated, bad)
+    // Binary data is not checked.
+    let binary = client_with([0x82, 0x02, 0xc3, 0x28])
+    expect_message(mut binary, .Binary([0xc3, 0x28]))
+}
+
+test "a peer Close is echoed and nothing may follow" {
+    let s = server_with([0x88, 0x84, 0, 0, 0, 0, 0x03, 0xe8, 'o', 'k', 0x81, 0x80, 0, 0, 0, 0])
+    expect_message(mut s, .Close(.Some(CloseFrame { code: 1000, reason: "ok" })))
+    assert sent(s) == [0x88, 0x04, 0x03, 0xe8, 'o', 'k']
+    assert s.state == .ClosedByPeer
+    assert proto_server_done(s)
+    assert proto_eof(s) == .Closed
+    expect_error(mut s, .FrameAfterClose)
+}
+
+test "a Close without a status is answered in kind" {
+    let s = server_with([0x88, 0x80, 0, 0, 0, 0])
+    expect_message(mut s, .Close(.None))
+    assert sent(s) == [0x88, 0x00]
+}
+
+test "disallowed close codes are answered with 1002" {
+    for code in [999u16, 1004, 1005, 1006, 1015, 1016, 2999, 5000] {
+        let c = client_with([0x88, 0x02, (code >> 8).to_u8(), code.to_u8()])
+        expect_message(mut c, .Close(.Some(CloseFrame { code: 1002, reason: "Protocol violation" })))
+    }
+    for code in [1000u16, 1003, 1007, 1011, 1013, 3000, 4999] {
+        let c = client_with([0x88, 0x02, (code >> 8).to_u8(), code.to_u8()])
+        expect_message(mut c, .Close(.Some(CloseFrame { code, reason: "" })))
+    }
+}
+
+test "malformed Close payloads" {
+    let short = client_with([0x88, 0x01, 0x03])
+    expect_error(mut short, .InvalidClose)
+    let text = client_with([0x88, 0x03, 0x03, 0xe8, 0xff])
+    expect_error(mut text, .InvalidUtf8)
+}
+
+test "after our Close, data still arrives until the peer answers" {
+    let c = client_with([0x81, 0x01, 'x', 0x89, 0x00, 0x88, 0x02, 0x03, 0xe8])
+    client_frame(mut c, .Close(.None))
+    assert c.state == .ClosedByUs
+    assert proto_eof(c) == .Reset
+    provide { std.sys.Random.Fixed } {
+        assert (try proto_send(mut c, .Text("late"))) is .Err(.Closed)
+    }
+    expect_message(mut c, .Text("x"))
+    expect_message(mut c, .Ping([]))
+    assert c.pong is .None
+    expect_message(mut c, .Close(.Some(CloseFrame { code: 1000, reason: "" })))
+    assert c.state == .Acked
+    assert proto_eof(c) == .Closed
+}
+
+test "oversized control frames cannot be sent" {
+    let c = client_with("")
+    provide { std.sys.Random.Fixed } {
+        assert (try proto_send(mut c, .Ping(Vec.filled(126, 0)))) is .Err(.ControlTooLarge { len: 126 })
+        assert (try proto_send(mut c, .Close(.Some(CloseFrame { code: 1000, reason: "x".repeat(124) })))) is .Err(.ControlTooLarge { len: 126 })
+    }
+    assert c.tx.len() == 0
+    assert c.state == .Open
+}

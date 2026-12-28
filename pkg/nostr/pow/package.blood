@@ -1,0 +1,8 @@
+// NIP-13 mining on several threads: the part of nostr that needs `.Scheduler`.
+Package {
+    name: "nostr.pow"
+    version: "0.1.0"
+    caps: [.Clock, .Random, .Scheduler]
+    test_caps: [.Clock, .Random, .Scheduler]
+    deps: [Dep { name: "nostr", caps: [.Clock, .Random] }]
+}

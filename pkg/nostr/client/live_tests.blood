@@ -1,0 +1,317 @@
+/// Over real sockets on this machine, one task per relay, against `nostr.relay`.
+namespace nostr.client
+
+/// The services of a program that runs a client and a relay.
+priv bundle Sockets = {
+    std.sys.Host, std.tasks.PoolTasks, Defaults, nostr.relay.Peers.Unknown, nostr.relay.Policy.Open, nostr.Store.Memory,
+}
+
+/// The wait of a test that expects something to happen: long enough for a loaded machine.
+priv fn soon() -> Option<u64> needs { std.sys.Clock } { .Some(std.sys.Clock.now() + 20_000_000_000) }
+
+@tag("live")
+test "the example program publishes to a relay over a socket" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            run(relays: ["${relay.url()}"]) { client =>
+                provide { nostr.client.Live(client) } { greet(keys)? }
+            }?
+            run(relays: ["${relay.url()}"]) { client =>
+                provide { nostr.client.Live(client) } {
+                    let found = nostr.Relays.fetch([kind_filter(.TextNote)])?
+                    assert [e.content.clone() for e in found] == ["Hello from Blood"]
+                    assert nostr.Relays.count(kind_filter(.TextNote))? == 1
+                }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "a subscription delivers what is published, by this client and by others" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            run(relays: ["${relay.url()}"]) { client =>
+                provide { nostr.client.Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(sub.next(soon())?) == "<caught up>"
+                    let _ = relay.publish(note(keys, "from the relay")?)?
+                    assert content_of(sub.next(soon())?) == "from the relay"
+                    run(relays: ["${relay.url()}"]) { other =>
+                        provide { nostr.client.Live(other) } { greet(keys)? }
+                    }?
+                    assert content_of(sub.next(soon())?) == "Hello from Blood"
+                    let stats: Vec<u64> = [info.stats.bytes_received for info in client.relays()]
+                    assert stats[0] > 0
+                }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "many publications and a sync run side by side" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            provide { nostr.Store.Memory } {
+                run(relays: ["${relay.url()}"]) { client =>
+                    provide { nostr.client.Live(client) } {
+                        for i in 0..50 { assert nostr.Relays.publish(note(keys, "note $i")?)?.is_accepted() }
+                        let report = client.sync(kind_filter(.TextNote))?
+                        assert report.received.len() == 50
+                        assert report.failed.is_empty()
+                    }
+                }?
+            }
+        }?
+    }
+}
+
+@tag("live")
+test "a client reconnects to a restarted relay and asks again" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let address = std.sys.SocketAddr.localhost(0)
+        // The first relay picks the port the second one listens on again.
+        nostr.relay.run { first =>
+            address = first.address()
+        }?
+        run(reconnect: .Some(std.time.millis(100)), max_reconnect_delay: std.time.millis(200)) { client =>
+            let url = "ws://$address"
+            let _ = client.add_relay(nostr.RelayUrl.parse(url)?)?
+            provide { nostr.client.Live(client) } {
+                let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                defer sub.close()
+                nostr.relay.run(address: address) { relay =>
+                    assert client.wait_connected(std.time.seconds(20))? == 1
+                    assert content_of(sub.next(soon())?) == "<caught up>"
+                    let _ = relay.publish(note(keys, "before")?)?
+                    assert content_of(sub.next(soon())?) == "before"
+                }?
+                nostr.relay.run(address: address) { relay =>
+                    let _ = relay.publish(note(keys, "after")?)?
+                    assert content_of(sub.next(soon())?) == "after"
+                }?
+            }
+        }?
+    }
+}
+
+@tag("live")
+test "a relay that requires authentication serves a client with a signer" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(auth: .ReadAndWrite) { relay =>
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: ["${relay.url()}"]) { client =>
+                    provide { nostr.client.Live(client) } {
+                        greet(keys)?
+                        assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 1
+                    }
+                }?
+            }
+        }?
+    }
+}
+
+/// Answers a challenge only after a while.
+priv layer Admission.Slow: Admission needs { std.sys.Clock } {
+    fn add(_relay: nostr.RelayUrl) -> bool { true }
+    fn connect(_relay: nostr.RelayUrl) -> bool { true }
+    fn event(_relay: nostr.RelayUrl, _event: nostr.Event) -> bool { true }
+    fn authenticate(_relay: nostr.RelayUrl, _challenge: str) -> Option<nostr.Event> {
+        std.sys.Clock.sleep(std.time.seconds(3))
+        .None
+    }
+}
+
+@tag("live")
+test "a slow signer holds up neither its relay nor the others" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(auth: .Write) { guarded =>
+            nostr.relay.run { open =>
+                provide { Admission.Slow } {
+                    run(relays: ["${guarded.url()}", "${open.url()}"]) { client =>
+                        provide { nostr.client.Live(client) } {
+                            let _ = client.wait_connected(std.time.seconds(20))?
+                            let started = std.sys.Clock.now()
+                            assert nostr.Relays.publish(note(keys, "open")?, .Some([open.url()]))?.is_accepted()
+                            // The guarded relay serves reads while the signer is busy. Both relays
+                            // keep one store.
+                            assert nostr.Relays.fetch([kind_filter(.TextNote)], .Some([guarded.url()]))?.len() == 1
+                            assert std.sys.Clock.now() - started < 2_000_000_000
+                        }
+                    }?
+                }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "an attempt to connect to a closed port fails with the reason" {
+    provide { Sockets } {
+        let url = ""
+        nostr.relay.run { relay => url = "${relay.url()}" }?
+        let at = nostr.RelayUrl.parse(url)?
+        run { client =>
+            let _ = client.add_relay(at.clone(), RelayOptions { connect: false })?
+            let attempted = try { client.try_connect(at.clone())? }
+            assert attempted is .Err(.Unreachable { .. })
+            assert status_of(client, url)? == .Stopped
+        }?
+    }
+}
+
+@tag("live")
+test "a relay slow to answer the handshake can be removed while it connects" {
+    provide { Sockets } {
+        nostr.relay.run(handshake_delay: .Some(std.time.seconds(30))) { relay =>
+            let started = std.sys.Clock.now()
+            run { client =>
+                let changes = client.status_changes()?
+                defer changes.close()
+                let _ = client.add_relay(relay.url())?
+                let change = changes.next(soon())
+                assert change is .Some(seen) && seen.status == .Connecting
+                client.remove_relay(relay.url())?
+                assert client.relays().len() == 0
+            }?
+            // Leaving `run` does not wait for the handshake.
+            assert std.sys.Clock.now() - started < 10_000_000_000
+        }?
+    }
+}
+
+priv fn greet_relay(keys: nostr.Keys) needs { nostr.Relays, std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.Relays.Error } {
+    assert nostr.Relays.publish(note(keys, "Hello")?)?.is_accepted()
+}
+
+@tag("live")
+test "without a signer a count that needs authentication is refused, however often it is asked" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(auth: .Read) { relay =>
+            run(relays: ["${relay.url()}"]) { client =>
+                provide { nostr.client.Live(client) } {
+                    greet_relay(keys)?
+                    for _ in 0..3 {
+                        let counted = try nostr.Relays.count(kind_filter(.TextNote))
+                        assert counted is .Err(.Failed { .. })
+                    }
+                    greet_relay(keys)?
+                }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "a connection attempt that is given up leaves the relay usable" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(handshake_delay: .Some(std.time.millis(600))) { relay =>
+            let url = "${relay.url()}"
+            run(relays: [url.clone()], connect_timeout: .Some(std.time.millis(100)), reconnect: .Some(std.time.millis(50))) { client =>
+                let changes = client.status_changes()?
+                defer changes.close()
+                // Two attempts time out.
+                let lost: u64 = 0
+                while lost < 2 {
+                    let .Some(change) = changes.next(soon()) else { break }
+                    if change.status == .Disconnected { lost += 1 }
+                }
+                assert lost == 2
+                client.disconnect(relay.url())?
+                client.remove_relay(relay.url())?
+                let _ = client.add_relay(relay.url(), RelayOptions { connect: false })?
+                client.try_connect(relay.url(), std.time.seconds(20))?
+                provide { nostr.client.Live(client) } { greet_relay(keys)? }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "many relays have their tasks side by side" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            run { client =>
+                for i in 0..48 {
+                    let at = nostr.RelayUrl.parse("${relay.url()}/$i")?
+                    let _ = client.add_relay(at)?
+                }
+                assert client.wait_connected(std.time.seconds(20))? == 48
+                provide { nostr.client.Live(client) } {
+                    let receipt = nostr.Relays.publish(note(keys, "to all")?)?
+                    assert receipt.accepted.len() == 48
+                }
+            }?
+        }?
+    }
+}
+
+@tag("live")
+test "attempts given up one after another all end" {
+    provide { Sockets } {
+        nostr.relay.run(handshake_delay: .Some(std.time.seconds(60))) { relay =>
+            let started = std.sys.Clock.now()
+            run(relays: ["${relay.url()}"], connect_timeout: .None) { client =>
+                for _ in 0..30 {
+                    client.disconnect(relay.url())?
+                    client.connect(relay.url())?
+                }
+            }?
+            // An attempt that missed its signal would be waited for here.
+            assert std.sys.Clock.now() - started < 30_000_000_000
+        }?
+    }
+}
+
+priv fn remove_and_add(client: Client, at: nostr.RelayUrl) needs { Admission, std.sys.Net, std.sys.Poll } {
+    for _ in 0..50 {
+        let _ = try client.remove_relay(at)
+        let _ = try client.add_relay(at)
+    }
+}
+
+@tag("live")
+test "relays removed and added from several tasks at once stay in step with their connections" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            run(relays: ["${relay.url()}"]) { client =>
+                let at = relay.url()
+                scope {
+                    let one = fork { remove_and_add(client, at) }
+                    let two = fork { remove_and_add(client, at) }
+                    one.join_ok()
+                    two.join_ok()
+                }
+                let _ = client.add_relay(at)?
+                assert client.relays().len() == 1
+                assert client.wait_connected(std.time.seconds(20))? == 1
+                provide { nostr.client.Live(client) } { greet_relay(keys)? }
+                client.remove_relay(at)?
+                assert client.relays().len() == 0
+            }?
+        }?
+    }
+}

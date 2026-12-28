@@ -1,0 +1,151 @@
+namespace ciphers
+
+// A byte-wise AES-256 straight from FIPS 197, the reference for the bitsliced kernel.
+
+priv fn times_x(a: u8) -> u8 {
+    ((a.to_u16() << 1) ^ if a >= 0x80 { 0x11b } else { 0 }).to_u8()
+}
+
+priv fn times(a: u8, b: u8) -> u8 {
+    let product: u8 = 0
+    let power = a
+    for bit in 0u8..8 {
+        if (b >> bit) & 1 != 0 { product ^= power }
+        power = times_x(power)
+    }
+    product
+}
+
+/// SubBytes of §5.1.1: the inverse in GF(2^8), then the affine map.
+priv fn build_sbox() -> [u8; 256] {
+    let table: [u8; 256] = [0x63; 256]
+    for x in 1u64..256 {
+        let inverse: u8 = 1
+        // x^254 is the inverse of x.
+        for _ in 0..254 { inverse = times(inverse, x.to_u8()) }
+        let s = inverse
+        for n in 1u8..5 { s ^= (inverse << n) | (inverse >> (8 - n)) }
+        table[x] = s ^ 0x63
+    }
+    table
+}
+
+priv fn build_inverse_sbox() -> [u8; 256] {
+    let forward = build_sbox()
+    let table: [u8; 256] = [0; 256]
+    for x in 0u64..256 { table[forward[x].to_u64()] = x.to_u8() }
+    table
+}
+
+const SBOX: [u8; 256] = build_sbox()
+const INVERSE_SBOX: [u8; 256] = build_inverse_sbox()
+
+priv fn reference_schedule(key: [u8; 32]) -> [u8; 240] {
+    let w: [u8; 240] = [0; 240]
+    for i in 0..32 { w[i] = key[i] }
+    let rcon: u8 = 1
+    for i in 8u64..60 {
+        let word: [u8; 4] = [w[4 * i - 4], w[4 * i - 3], w[4 * i - 2], w[4 * i - 1]]
+        if i % 8 == 0 {
+            word = [SBOX[word[1].to_u64()] ^ rcon, SBOX[word[2].to_u64()], SBOX[word[3].to_u64()], SBOX[word[0].to_u64()]]
+            rcon = times_x(rcon)
+        } else if i % 8 == 4 {
+            word = [SBOX[word[0].to_u64()], SBOX[word[1].to_u64()], SBOX[word[2].to_u64()], SBOX[word[3].to_u64()]]
+        }
+        for k in 0..4 { w[4 * i + k] = w[4 * i - 32 + k] ^ word[k] }
+    }
+    w
+}
+
+priv fn add_key(mut state: [u8; 16], w: [u8; 240], round: u64) {
+    for i in 0..16 { state[i] ^= w[16 * round + i] }
+}
+
+/// MixColumns, or its inverse, with the first row of the matrix given by `row`.
+priv fn mix(mut state: [u8; 16], row: [u8; 4]) {
+    let before: [u8; 16] = state
+    for column in 0..4 {
+        for r in 0..4 {
+            let byte: u8 = 0
+            for k in 0..4 { byte ^= times(before[4 * column + k], row[(k + 4 - r) % 4]) }
+            state[4 * column + r] = byte
+        }
+    }
+}
+
+/// Row `r` turns by `r` columns, to the left when `inverse` is false.
+priv fn shift(mut state: [u8; 16], inverse: bool) {
+    let before: [u8; 16] = state
+    for r in 0..4 {
+        for column in 0..4 {
+            let from = if inverse { (column + 4 - r) % 4 } else { (column + r) % 4 }
+            state[4 * column + r] = before[4 * from + r]
+        }
+    }
+}
+
+priv fn reference_encrypt(key: [u8; 32], block: [u8; 16]) -> [u8; 16] {
+    let w = reference_schedule(key)
+    let state: [u8; 16] = block
+    add_key(mut state, w, 0)
+    for round in 1u64..15 {
+        for i in 0..16 { state[i] = SBOX[state[i].to_u64()] }
+        shift(mut state, false)
+        if round < 14 { mix(mut state, [2, 3, 1, 1]) }
+        add_key(mut state, w, round)
+    }
+    state
+}
+
+priv fn reference_decrypt(key: [u8; 32], block: [u8; 16]) -> [u8; 16] {
+    let w = reference_schedule(key)
+    let state: [u8; 16] = block
+    add_key(mut state, w, 14)
+    let round: u64 = 14
+    while round > 0 {
+        round -= 1
+        shift(mut state, true)
+        for i in 0..16 { state[i] = INVERSE_SBOX[state[i].to_u64()] }
+        add_key(mut state, w, round)
+        if round > 0 { mix(mut state, [14, 11, 13, 9]) }
+    }
+    state
+}
+
+priv fn draw_array32(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = t.draw<u8>() }
+    out
+}
+
+test "the bitsliced AES-256 matches a byte-wise reference on random keys and blocks" {
+    verify.property(name: "aes256_reference", trials: 100) { mut t =>
+        let key = draw_array32(mut t)
+        let rk: [u64; 120] = [0; 120]
+        expand_key(key, mut rk)
+        let batch: [u8; 64] = [0; 64]
+        for i in 0..64 { batch[i] = t.draw<u8>() }
+        let sealed: [u8; 64] = batch
+        encrypt_batch(rk, mut sealed)
+        let opened: [u8; 64] = batch
+        decrypt_batch(rk, mut opened)
+        let same = true
+        for n in 0..4 {
+            let block: [u8; 16] = [0; 16]
+            for i in 0..16 { block[i] = batch[16 * n + i] }
+            let forward = reference_encrypt(key, block)
+            let back = reference_decrypt(key, block)
+            same = same && sealed[16 * n..16 * n + 16] == forward[..] && opened[16 * n..16 * n + 16] == back[..]
+        }
+        same
+    }
+}
+
+test "the reference matches fips 197 c.3" {
+    let key: [u8; 32] = [0; 32]
+    for i in 0..32 { key[i] = i.to_u8() }
+    let plain: [u8; 16] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]
+    let sealed: [u8; 16] = [0x8e, 0xa2, 0xb7, 0xca, 0x51, 0x67, 0x45, 0xbf, 0xea, 0xfc, 0x49, 0x90, 0x4b, 0x49, 0x60, 0x89]
+    assert reference_encrypt(key, plain)[..] == sealed[..]
+    assert reference_decrypt(key, sealed)[..] == plain[..]
+}

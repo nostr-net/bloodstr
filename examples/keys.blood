@@ -1,0 +1,19 @@
+/// Makes keys, writes a note and checks its signature. Nothing leaves the machine.
+namespace examples.keys
+
+pub fn main() fails { nostr.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+
+        let note = nostr.Draft {
+            kind: .TextNote,
+            content: "Hello from Blood",
+            tags: nostr.Tags.from_rows([["t", "blood"]])?,
+        }
+        let event = note.sign(keys)?
+        event.verify()?
+
+        std.sys.Stdio.write_out("${keys.public_key().to_bech32()} wrote:\n${std.json.encode(event)}\n")?
+    }
+}

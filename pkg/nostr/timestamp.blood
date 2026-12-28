@@ -1,0 +1,39 @@
+namespace nostr
+
+/// Unix time in seconds. Any `u64` is accepted from the wire, which `std.time` cannot hold.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Timestamp { pub secs: u64 }
+
+pub fn Timestamp.from_secs(secs: u64) -> Timestamp { Timestamp { secs } }
+
+/// The time of the ambient wall clock.
+pub fn Timestamp.now() -> Timestamp needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    Timestamp { secs: if ns < 0 { 0 } else { ns.to_u64() / 1_000_000_000 } }
+}
+
+/// Parses decimal seconds.
+pub fn Timestamp.parse(text: str) -> Timestamp fails { Error } { Timestamp { secs: parse_number(text, std.u64.MAX)? } }
+
+/// `t` moved `secs` later, saturating.
+pub fn Timestamp.add_secs(t: Timestamp, secs: u64) -> Timestamp { Timestamp { secs: t.secs.saturating_add(secs) } }
+/// `t` moved `secs` earlier, saturating.
+pub fn Timestamp.sub_secs(t: Timestamp, secs: u64) -> Timestamp { Timestamp { secs: t.secs.saturating_sub(secs) } }
+
+/// A decimal number of at most `max`.
+priv fn parse_number(text: str, max: u64) -> u64 fails { Error } {
+    let value = std.num.parse_u64(text) catch { _ => fail .InvalidNumber }
+    if value > max { fail .InvalidNumber }
+    value
+}
+
+impl Show for Timestamp { fn show(x: Timestamp, mut s: str) { s.push_u64(x.secs) } }
+impl std.Json for Timestamp {
+    fn to_json(x: Timestamp, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x.secs) }
+    fn from_json(bytes: [u8], mut at: u64) -> Timestamp fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Timestamp fails { std.json.Bad } {
+        let secs: u64 = std.Json.from_json_at(bytes, mut at, depth)?
+        Timestamp { secs }
+    }
+    fn absent() -> Timestamp fails { std.json.Bad } { fail json_missing("a timestamp") }
+}

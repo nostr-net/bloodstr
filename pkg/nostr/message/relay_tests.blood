@@ -1,0 +1,138 @@
+namespace nostr
+
+priv const RELAY_EVENT_JSON: str = r#"{"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe","created_at":1612809991,"kind":1,"tags":[],"content":"test","sig":"273a9cd5d11455590f4359500bccb7a89428262b96b3ea87a756b770964472f8c3e87f5d5e64d8d2e859a71462a3f477b554565c4f2f326cb01dd7620db71502"}"#
+
+priv fn relay_parse(text: str) -> RelayMessage fails { std.json.Bad } { std.json.decode(text)? }
+priv fn rejects(text: str) -> bool { (try std.json.decode<RelayMessage>(text)) is .Err(_) }
+priv fn relay_sub(id: str) -> SubscriptionId { SubscriptionId.new(id) }
+priv fn hinted(move hints: Vec<RelayMessage.Hint>) -> RelayMessage { .Eose { subscription_id: relay_sub("sub"), hints: .Some(move hints) } }
+
+test "a valid notice" { assert relay_parse(r#"["NOTICE","Invalid event format!"]"#)? == .Notice("Invalid event format!") }
+
+test "invalid notices" {
+    assert rejects(r#"["NOTICE"]"#)
+    assert rejects(r#"["NOTICE": 404]"#)
+}
+
+test "a valid closed message" {
+    assert relay_parse(r#"["CLOSED","random-subscription-id","reason"]"#)? == .Closed { subscription_id: relay_sub("random-subscription-id"), message: "reason" }
+}
+
+test "invalid closed messages" {
+    assert rejects(r#"["CLOSED"]"#)
+    assert rejects(r#"["CLOSED", 404, "reason"]"#)
+    assert rejects(r#"["CLOSED", "random-subscription-id", 404]"#)
+}
+
+test "valid event messages" {
+    let event = std.json.decode<Event>(RELAY_EVENT_JSON)?
+    assert relay_parse(r#"["EVENT", "random_string", {"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe","created_at":1612809991,"kind":1,"tags":[],"content":"test","sig":"273a9cd5d11455590f4359500bccb7a89428262b96b3ea87a756b770964472f8c3e87f5d5e64d8d2e859a71462a3f477b554565c4f2f326cb01dd7620db71502"}]"#)? == .Event { subscription_id: relay_sub("random_string"), event }
+    let message = relay_parse(r#"["EVENT","bf7da933d6c6d67e5c97f94f17cf8762",{"content":"Think about this.\n\nThe most powerful centralized institutions in the world have been replaced by a protocol that protects the individual. #bitcoin\n\nDo you doubt that we can replace everything else?\n\nBullish on the future of humanity\nnostr:nevent1qqs9ljegkuk2m2ewfjlhxy054n6ld5dfngwzuep0ddhs64gc49q0nmqpzdmhxue69uhhyetvv9ukzcnvv5hx7un8qgsw3mfhnrr0l6ll5zzsrtpeufckv2lazc8k3ru5c3wkjtv8vlwngksrqsqqqqqpttgr27","created_at":1703184271,"id":"38acf9b08d06859e49237688a9fd6558c448766f47457236c2331f93538992c6","kind":1,"pubkey":"e8ed3798c6ffebffa08501ac39e271662bfd160f688f94c45d692d8767dd345a","sig":"f76d5ecc8e7de688ac12b9d19edaacdcffb8f0c8fa2a44c00767363af3f04dbc069542ddc5d2f63c94cb5e6ce701589d538cf2db3b1f1211a96596fabb6ecafe","tags":[["e","5fcb28b72cadab2e4cbf7311f4acf5f6d1a99a1c2e642f6b6f0d5518a940f9ec","","mention"],["p","e8ed3798c6ffebffa08501ac39e271662bfd160f688f94c45d692d8767dd345a","","mention"],["t","bitcoin"],["t","bitcoin"]]}]"#)?
+    assert message is .Event { event, .. } && (try event.verify()) is .Ok(_)
+}
+
+test "invalid event messages" {
+    assert rejects(r#"["EVENT", "random_string"]"#)
+    assert rejects(r#"["EVENT", "random_string", {"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"}]"#)
+}
+
+test "a valid eose message" {
+    assert relay_parse(r#"["EOSE","random-subscription-id"]"#)? == .Eose { subscription_id: relay_sub("random-subscription-id"), hints: .None }
+}
+
+test "invalid eose messages" {
+    assert rejects(r#"["EOSE"]"#)
+    assert rejects(r#"["EOSE", 404]"#)
+}
+
+test "a valid ok message" {
+    let id = EventId.from_hex("b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7ddeafce30")?
+    assert relay_parse(r#"["OK", "b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7ddeafce30", true, "pow: difficulty 25>=24"]"#)?
+        == .Ok { event_id: id, accepted: true, message: "pow: difficulty 25>=24" }
+}
+
+test "invalid ok messages" {
+    assert rejects(r#"["OK", "b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7ddeafce30"]"#)
+    assert rejects(r#"["OK", "b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7dde", true, ""]"#)
+    assert rejects(r#"["OK", "b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7ddeafce30", hello, ""]"#)
+    assert rejects(r#"["OK", "b1a649ebe8b435ec71d3784793f3bbf4b93e64e17568a741aecd4c7ddeafce30", hello, 404]"#)
+}
+
+test "parse a message off the wire" {
+    let event = std.json.decode<Event>(RELAY_EVENT_JSON)?
+    assert relay_parse(r#"["EVENT", "random_string", {"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe","created_at":1612809991,"kind":1,"tags":[],"content":"test","sig":"273a9cd5d11455590f4359500bccb7a89428262b96b3ea87a756b770964472f8c3e87f5d5e64d8d2e859a71462a3f477b554565c4f2f326cb01dd7620db71502"}]"#)? == .Event { subscription_id: relay_sub("random_string"), event }
+}
+
+test "parse completeness hints" {
+    assert relay_parse(r#"["EOSE","sub"]"#)? == .Eose { subscription_id: relay_sub("sub"), hints: .None }
+    assert relay_parse(r#"["EOSE","sub",[]]"#)? == hinted([])
+    assert relay_parse(r#"["EOSE","sub",["finish"]]"#)? == hinted([.Finish])
+    assert relay_parse(r#"["EOSE","sub",["more","auth"]]"#)? == hinted([.More, .Auth])
+    assert relay_parse(r#"["EOSE","sub",["Finish","future"]]"#)? == hinted([.Unknown("Finish"), .Unknown("future")])
+}
+
+test "completeness hints survive a round trip" {
+    for json in [
+        r#"["EOSE","sub"]"#,
+        r#"["EOSE","sub",[]]"#,
+        r#"["EOSE","sub",["finish"]]"#,
+        r#"["EOSE","sub",["more"]]"#,
+        r#"["EOSE","sub",["auth","finish"]]"#,
+        r#"["EOSE","sub",["future","more","more",""]]"#,
+        r#"["EOSE","sub",["hint-\"quoted\"-雪"]]"#,
+    ] {
+        assert std.json.encode(relay_parse(json)?) == json
+    }
+}
+
+test "malformed completeness hints" {
+    for json in [
+        r#"["EOSE","sub",null]"#,
+        r#"["EOSE","sub","finish"]"#,
+        r#"["EOSE","sub",{}]"#,
+        r#"["EOSE","sub",[1]]"#,
+        r#"["EOSE","sub",["finish",null]]"#,
+        r#"["EOSE","sub",[["more"]]]"#,
+    ] {
+        assert rejects(json)
+    }
+}
+
+// Trailing elements are reserved for future extensions.
+test "trailing elements of a relay message are ignored" {
+    assert relay_parse(r#"["NOTICE","hi","extra"]"#)? == .Notice("hi")
+    assert relay_parse(r#"["CLOSED","sub","reason",{"a":1}]"#)? == .Closed { subscription_id: relay_sub("sub"), message: "reason" }
+    assert relay_parse(r#"["COUNT","sub",{"count":7},"extra"]"#)? == .Count { subscription_id: relay_sub("sub"), count: 7 }
+    assert relay_parse(r#"["AUTH","challenge",1,2,3]"#)? == .Auth { challenge: "challenge" }
+    assert relay_parse(r#"["EOSE","sub",["finish"],{"future":true}]"#)? == hinted([.Finish])
+}
+
+test "every relay message survives a round trip" {
+    let event = std.json.decode<Event>(RELAY_EVENT_JSON)?
+    let id = event.id
+    let messages: Vec<RelayMessage> = [
+        .Event { subscription_id: relay_sub("sub"), event },
+        .Notice("a \"quoted\" notice"),
+        .Closed { subscription_id: relay_sub("sub"), message: "duplicate: have this already" },
+        .Eose { subscription_id: relay_sub("sub"), hints: .None },
+        .Ok { event_id: id, accepted: true, message: "" },
+        .Ok { event_id: id, accepted: false, message: "blocked: no" },
+        .Auth { challenge: "challenge" },
+        .Count { subscription_id: relay_sub("sub"), count: 42 },
+        .NegMsg { subscription_id: relay_sub("sub"), message: "deadbeef" },
+        .NegErr { subscription_id: relay_sub("sub"), message: "RESULTS_TOO_BIG" },
+    ]
+    for message in messages { assert relay_parse(std.json.encode(message))? == message }
+}
+
+test "unknown types and non arrays are malformed relay messages" {
+    for json in [r#"["NOT-A-REAL-TYPE","x"]"#, r#"{"type":"NOTICE"}"#, r#""NOTICE""#, r#"[]"#] {
+        assert rejects(json)
+    }
+}
+
+test "an event message embeds the canonical event" {
+    let event = std.json.decode<Event>(r#"{"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe","created_at":1707161500,"kind":1,"tags":[],"content":"test","sig":"0e57f2c4b6b7b4cc7cbb0e1d0b0e0c9f24b8bde9f0d51c3d9f22a5cd94e0e4d8b0e6b1dfa1e0dd5e0cd0b8b7c9c3e1e8b1b7e4f8b0d1e7c0d6b1e4a7e3b2c1d0"}"#)?
+    let json = std.json.encode(event)
+    assert std.json.encode(RelayMessage.Event { subscription_id: relay_sub("sub"), event }).contains(json)
+}

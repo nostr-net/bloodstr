@@ -1,0 +1,286 @@
+/// A connection task: serves many connections from one readiness queue and never blocks on any
+/// of them.
+namespace nostr.relay
+
+priv const LISTENER_TOKEN: u64 = 18_446_744_073_709_551_000
+/// Pause after `accept` failed, typically for want of descriptors.
+priv const ACCEPT_BACKOFF_NS: u64 = 100_000_000
+
+priv linear struct Task {
+    poller: std.sys.Poller
+    /// This task's place in the hub's links.
+    index: u64
+    /// For the jobs given to the workers.
+    home: std.sync.Shared<Hub>
+    /// Source of the serial numbers of connections.
+    serial: u64
+    connections: Vec<Option<Connection>>
+    free: Vec<u64>
+    pending: Vec<Option<Pending>>
+    free_pending: Vec<u64>
+    /// Connections with work left that no readiness event will announce.
+    ready: Vec<u64>
+    /// The same for pending ones.
+    stirred: Vec<u64>
+    listener: Option<std.os.Fd>
+    /// The listener is left alone until then.
+    accept_after: Option<u64>
+    quit: bool
+    stopped: bool
+}
+
+priv fn new_task(move poller: std.sys.Poller, index: u64, move home: std.sync.Shared<Hub>) -> Task {
+    Task {
+        poller, index, home, serial: 0, connections: Vec.new_linear(), free: [], pending: Vec.new_linear(),
+        free_pending: [], ready: [], stirred: [], listener: .None, accept_after: .None, quit: false, stopped: false,
+    }
+}
+
+priv fn close_task(move task: Task) needs { std.sys.Net, std.sys.Poll } {
+    let Task {
+        poller, index: _, home, serial: _, connections, free: _, pending, free_pending: _, ready: _, stirred: _,
+        listener, accept_after: _, quit: _, stopped: _,
+    } = move task
+    connections.drain_with { move slot => match move slot { .None => (), .Some(c) => discard_connection(move c) } }
+    pending.drain_with { move slot => match move slot { .None => (), .Some(entry) => discard_pending(move entry) } }
+    match move listener { .None => (), .Some(fd) => std.sys.Net.close_quiet(move fd) }
+    close_poller(move poller)
+    hub_release(move home)
+}
+
+/// The queue descriptor is gone either way and there is no caller to tell.
+priv fn close_poller(move queue: std.sys.Poller) needs { std.sys.Poll } {
+    let poller = queue
+    match try std.sys.Poll.close(mut poller) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+/// Takes every waiting connection and hands each to a task in turn.
+priv fn accept(hub: Hub, mut task: Task) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Peers, std.Log } {
+    let .Some(listener) = std.mem.replace(mut task.listener, .None) else { return }
+    loop {
+        match move try std.sys.Net.accept_nonblocking(listener) {
+            .Ok(fd) => {
+                if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let .Ok(peer) = try Peers.peer(fd.borrow()) else {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                if hub.handshakes.fetch_add(1, .SeqCst) >= hub.rules.limits.max_pending_handshakes {
+                    let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+                    log(.Warn, "Rejecting connection from ${peer.text()}: too many pending handshakes")
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                post(hub, next_task(hub), .Accept { fd, peer })
+            }
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) {
+                    log(.Warn, "Can't accept incoming connection: $e")
+                    unwatch(mut task.poller, listener.borrow().raw_fd())
+                    task.accept_after = .Some(std.sys.Clock.now().saturating_add(ACCEPT_BACKOFF_NS))
+                }
+                break
+            }
+        }
+    }
+    keep_listener(mut task, move listener)
+}
+
+priv fn keep_listener(mut task: Task, move listener: std.os.Fd) needs { std.sys.Net } {
+    match move std.mem.replace(mut task.listener, .Some(listener)) {
+        .None => (),
+        .Some(old) => std.sys.Net.close_quiet(move old),
+    }
+}
+
+/// Drops the listener and every connection.
+priv fn stop(hub: Hub, mut task: Task) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    task.stopped = true
+    let listened = std.mem.replace(mut task.listener, .None)
+    let was_listening = listened is .Some(_)
+    match move listened { .None => (), .Some(listener) => std.sys.Net.close_quiet(move listener) }
+    for i in 0..task.connections.len() {
+        if take(mut task, i) is .Some(c) { drop_connection(hub, mut task, i, move c, .Closed) }
+    }
+    for i in 0..task.pending.len() {
+        if take_pending(mut task, i) is .Some(entry) { abandon(hub, mut task, i, move entry) }
+    }
+    task.ready.clear()
+    if was_listening { log(.Info, "Relay listener stopped.") }
+}
+
+priv fn run_command(hub: Hub, mut task: Task, move command: Command)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    match move command {
+        .Listen(fd) => {
+            if task.stopped { return std.sys.Net.close_quiet(move fd) }
+            if (try watch(mut task.poller, fd.borrow().raw_fd(), LISTENER_TOKEN, readable())) is .Err(cause) {
+                log(.Error, "${Error.Events { cause }}")
+                return std.sys.Net.close_quiet(move fd)
+            }
+            keep_listener(mut task, move fd)
+        }
+        .Accept { fd, peer } => {
+            if task.stopped {
+                let _ = hub.handshakes.fetch_sub(1, .SeqCst)
+                return std.sys.Net.close_quiet(move fd)
+            }
+            start(hub, mut task, move fd, [], peer, .Nobody)
+        }
+        .Upgraded { fd, buffered, peer, done } => {
+            if task.stopped {
+                std.sys.Net.close_quiet(move fd)
+                return answer(move done, .Some(.Closed))
+            }
+            if !take_slot(hub) {
+                std.sys.Net.close_quiet(move fd)
+                return answer(move done, .Some(.TooManyConnections))
+            }
+            start(hub, mut task, move fd, move buffered, peer, .Caller(done))
+        }
+        .Publish(published) => {
+            fan_out(hub, mut task, published)
+            published.release()
+        }
+        .Handled { connection, serial, session, out, failure } =>
+            resume(hub, mut task, connection, serial, move session, move out, move failure),
+        .Shutdown => stop(hub, mut task),
+        .Quit => {
+            stop(hub, mut task)
+            task.quit = true
+        }
+    }
+}
+
+/// [[admit]], held back by `handshake_delay` if there is one.
+priv fn start(hub: Hub, mut task: Task, move fd: std.os.Fd, move buffered: Vec<u8>, peer: std.sys.SocketAddr, move done: Done)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    match hub.rules.handshake_delay {
+        .Some(delay) => {
+            let until = after(std.sys.Clock.now(), delay)
+            let _ = add_pending(mut task, .Delayed { fd, buffered, peer, until, done })
+        }
+        .None => admit(hub, mut task, move fd, move buffered, peer, move done),
+    }
+}
+
+priv fn run_commands(hub: Hub, mut task: Task, commands: std.sync.Channel<Command>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    // What arrives meanwhile waits for the next round, so that a flood of events cannot starve the
+    // sockets.
+    for _ in 0..commands.len() {
+        match move commands.try_recv() {
+            .Ok(command) => run_command(hub, mut task, move command),
+            .Err(_) => break,
+        }
+    }
+}
+
+/// Ends delays and handshakes that are due, and answers when the next one is.
+priv fn expire(hub: Hub, mut task: Task) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    let now = std.sys.Clock.now()
+    let next: Option<u64> = .None
+    if task.accept_after is .Some(at) {
+        if at > now {
+            next = .Some(at)
+        } else {
+            task.accept_after = .None
+            if task.listener is .Some(listener) {
+                let raw = listener.borrow().raw_fd()
+                if (try watch(mut task.poller, raw, LISTENER_TOKEN, readable())) is .Err(cause) {
+                    log(.Error, "${Error.Events { cause }}")
+                }
+            }
+        }
+    }
+    for i in 0..task.pending.len() {
+        let at: u64 = match task.pending[i] {
+            .Some(.Delayed { until, .. }) => until,
+            .Some(.Securing { deadline, .. }) => deadline,
+            .Some(.Reading { deadline, .. }) => deadline,
+            .Some(.Answering { deadline, .. }) => deadline,
+            .None => continue,
+        }
+        if at > now {
+            next = .Some(match next { .Some(n) => std.num.min(n, at), .None => at })
+            continue
+        }
+        let .Some(entry) = take_pending(mut task, i) else { continue }
+        match move entry {
+            .Delayed { fd, buffered, peer, until: _, done } => {
+                task.free_pending.push(i)
+                admit(hub, mut task, move fd, move buffered, peer, move done)
+            }
+            .Securing { handshake, raw, peer, deadline } =>
+                time_out(hub, mut task, i, .Securing { handshake, raw, peer, deadline }),
+            .Reading { socket, raw, peer, input, reads, deadline } =>
+                time_out(hub, mut task, i, .Reading { socket, raw, peer, input, reads, deadline }),
+            .Answering { socket, raw, peer, out, at, after, deadline } =>
+                time_out(hub, mut task, i, .Answering { socket, raw, peer, out, at, after, deadline }),
+        }
+    }
+    next
+}
+
+priv fn time_out(hub: Hub, mut task: Task, i: u64, move entry: Pending) needs { std.sys.Net, std.sys.Poll, std.Log } {
+    log(.Warn, "WebSocket handshake timed out")
+    abandon(hub, mut task, i, move entry)
+}
+
+/// One round: the commands, what is due, then the sockets that are ready. It waits for readiness
+/// at most `longest` nanoseconds.
+priv fn step(
+    hub: Hub,
+    mut task: Task,
+    commands: std.sync.Channel<Command>,
+    mut events: Vec<std.sys.PollEvent>,
+    longest: Option<u64>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Peers, std.Log } {
+    run_commands(hub, mut task, commands)
+    if task.quit { return }
+    let due = expire(hub, mut task)
+    let timeout: Option<u64> = if !task.ready.is_empty() || !task.stirred.is_empty() || commands.len() > 0 {
+        .Some(0)
+    } else {
+        match due {
+            .Some(at) => {
+                let left = at.saturating_sub(std.sys.Clock.now())
+                .Some(match longest { .Some(most) => std.num.min(left, most), .None => left })
+            }
+            .None => longest,
+        }
+    }
+    events.clear()
+    match try std.sys.Poll.wait(mut task.poller, mut events, timeout) {
+        // A wait cut short only brings the next round earlier.
+        .Ok(_) | .Err(_) => (),
+    }
+    let scheduled = std.mem.replace(mut task.ready, [])
+    let stirred = std.mem.replace(mut task.stirred, [])
+    for k in 0..events.len() {
+        let token = events[k].token.raw
+        if token == std.sys.WAKE_TOKEN.raw { continue }
+        if token == LISTENER_TOKEN {
+            accept(hub, mut task)
+        } else if token % 2 == 1 {
+            progress(hub, mut task, token / 2)
+        } else {
+            turn(hub, mut task, token / 2)
+        }
+    }
+    for i in stirred { progress(hub, mut task, i) }
+    for i in scheduled { turn(hub, mut task, i) }
+}
+
+/// Serves connections until told to quit.
+priv fn serve_task(hub: Hub, mut task: Task, commands: std.sync.Channel<Command>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Peers, std.Log } {
+    let events: Vec<std.sys.PollEvent> = []
+    while !task.quit { step(hub, mut task, commands, mut events, .None) }
+}

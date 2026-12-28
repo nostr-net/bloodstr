@@ -1,0 +1,77 @@
+namespace nostr
+
+/// Decodes `text` into `out`; `false` unless it is exactly `out.len()` bytes of hex, in either
+/// case. `out` holds garbage on failure.
+priv fn decode_hex(text: [u8], mut out: [u8]) -> bool {
+    if text.len() != out.len() * 2 { return false }
+    let seen: u8 = 0
+    for i in 0..out.len() {
+        let high = std.enc.HEX_VALUES[text[2 * i].to_u64()]
+        let low = std.enc.HEX_VALUES[text[2 * i + 1].to_u64()]
+        seen |= high | low
+        out[i] = (high << 4) | low
+    }
+    seen < 16
+}
+
+/// Whether `text` begins like a bech32 string of the prefix, which BIP-173 writes in either
+/// case.
+priv fn is_bech32_of(text: str, lower: str, upper: str) -> bool { text.starts_with(lower) || text.starts_with(upper) }
+
+/// Copies a slice of exactly `out.len()` bytes.
+priv fn copy_exact(bytes: [u8], mut out: [u8]) fails { Error } {
+    if bytes.len() != out.len() { fail Error.WrongLength { expected: out.len(), len: bytes.len() } }
+    for i in 0..out.len() { out[i] = bytes[i] }
+}
+
+/// A SHA-256 digest, as NIP-94, NIP-98 and Blossom write it.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Sha256Hash { pub bytes: [u8; 32] }
+
+/// Parses 64 hex characters.
+pub fn Sha256Hash.from_hex(hex: str) -> Sha256Hash fails { Error } {
+    let bytes: [u8; 32] = [0; 32]
+    if !decode_hex(hex, mut bytes) { fail .InvalidHex }
+    Sha256Hash { bytes }
+}
+/// The digest of `data`.
+pub fn Sha256Hash.digest(data: [u8]) -> Sha256Hash { Sha256Hash { bytes: std.crypto.sha256(data) } }
+/// Lowercase hex.
+pub fn Sha256Hash.to_hex(h: Sha256Hash) -> str { std.enc.hex_str(h.bytes) }
+
+impl Show for Sha256Hash { fn show(x: Sha256Hash, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) } }
+impl std.Json for Sha256Hash {
+    fn to_json(x: Sha256Hash, mut out: [u8], mut at: u64) { put_hex(mut out, mut at, x.bytes) }
+    fn from_json(bytes: [u8], mut at: u64) -> Sha256Hash fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Sha256Hash fails { std.json.Bad } {
+        let digest: [u8; 32] = [0; 32]
+        json_hex(bytes, mut at, mut digest)?
+        Sha256Hash { bytes: digest }
+    }
+    fn absent() -> Sha256Hash fails { std.json.Bad } { fail json_missing("a SHA-256 digest") }
+}
+
+/// A SHA-1 digest: a git object ID (NIP-34, NIP-35).
+@derive(Copy, Eq, Ord, Hash)
+pub struct Sha1Hash { pub bytes: [u8; 20] }
+
+/// Parses 40 hex characters.
+pub fn Sha1Hash.from_hex(hex: str) -> Sha1Hash fails { Error } {
+    let bytes: [u8; 20] = [0; 20]
+    if !decode_hex(hex, mut bytes) { fail .InvalidHex }
+    Sha1Hash { bytes }
+}
+/// Lowercase hex.
+pub fn Sha1Hash.to_hex(h: Sha1Hash) -> str { std.enc.hex_str(h.bytes) }
+
+impl Show for Sha1Hash { fn show(x: Sha1Hash, mut s: str) { std.enc.push_hex(mut s, x.bytes, 20) } }
+impl std.Json for Sha1Hash {
+    fn to_json(x: Sha1Hash, mut out: [u8], mut at: u64) { put_hex(mut out, mut at, x.bytes) }
+    fn from_json(bytes: [u8], mut at: u64) -> Sha1Hash fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Sha1Hash fails { std.json.Bad } {
+        let digest: [u8; 20] = [0; 20]
+        json_hex(bytes, mut at, mut digest)?
+        Sha1Hash { bytes: digest }
+    }
+    fn absent() -> Sha1Hash fails { std.json.Bad } { fail json_missing("a SHA-1 digest") }
+}

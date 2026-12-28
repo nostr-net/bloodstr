@@ -1,0 +1,19 @@
+namespace nostr.pow
+
+priv fn author() -> nostr.PublicKey { nostr.PublicKey { bytes: [0; 32] } }
+
+test "mining on several workers finds a valid nonce" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let mined = mine(nostr.Draft { kind: .TextNote, content: "Wait, you guys are getting paid to find nonces?" }, author(), 10)?
+        assert nostr.nip13.commitment(mined.tags) == .Some(10)
+        let id = nostr.EventId.compute(author(), mined.created_at ?? nostr.Timestamp.from_secs(0), mined.kind, mined.tags, mined.content)
+        assert nostr.nip13.difficulty(id) >= 10
+    }
+}
+
+test "mining on several workers stops when cancelled" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let mined: Option<u64> = try { with_timeout(std.time.millis(20)) { mine(nostr.Draft { kind: .TextNote }, author(), 255)?.tags.len() } }
+        assert mined == .None
+    }
+}

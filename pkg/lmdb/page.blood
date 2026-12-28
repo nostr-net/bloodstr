@@ -1,0 +1,370 @@
+// The on-disk layout of LMDB 0.9 pages, nodes, database records and meta pages (little-endian,
+// 64-bit). Readers check every offset and length before use.
+namespace lmdb;
+
+priv const PAGE_HDR: u64 = 16
+priv const NODE_HDR: u64 = 8
+
+priv const P_BRANCH: u16 = 0x01
+priv const P_LEAF: u16 = 0x02
+priv const P_OVERFLOW: u16 = 0x04
+priv const P_META: u16 = 0x08
+/// Set on sub-pages, as C leaves it there: it takes a sub-page without it for a clean page that
+/// it must copy before changing.
+priv const P_DIRTY: u16 = 0x10
+priv const P_LEAF2: u16 = 0x20
+priv const P_SUBP: u16 = 0x40
+
+priv const F_BIGDATA: u16 = 0x01
+priv const F_SUBDATA: u16 = 0x02
+priv const F_DUPDATA: u16 = 0x04
+
+priv const MD_REVERSEKEY: u16 = 0x02
+priv const MD_DUPSORT: u16 = 0x04
+priv const MD_INTEGERKEY: u16 = 0x08
+priv const MD_DUPFIXED: u16 = 0x10
+priv const MD_INTEGERDUP: u16 = 0x20
+priv const MD_REVERSEDUP: u16 = 0x40
+
+/// The root page number of an empty tree.
+priv const NO_PAGE: u64 = 0xffffffffffffffff
+
+priv const MAGIC: u32 = 0xbeefc0de
+priv const DATA_VERSION: u32 = 1
+/// Size of one `MDB_db` record.
+priv const DB_RECORD: u64 = 48
+/// Bytes of a meta page that carry information.
+priv const META_BYTES: u64 = 152
+
+@inline
+priv fn even(n: u64) -> u64 { (n + 1) & ~1u64 }
+
+@inline
+priv fn get_u16(p: [u8], at: u64) -> u64 { std.bytes.load_u16_le(p, at).to_u64() }
+
+@inline
+priv fn get_u64(p: [u8], at: u64) -> u64 { std.bytes.load_u64_le(p, at) }
+
+/// Header of a database tree, stored in meta pages and in the node of a named database.
+@derive(Copy)
+priv struct Tree {
+    /// Item size of a `LEAF2` tree; the page size in the free-list record of a meta page.
+    priv pad: u32 = 0
+    priv flags: u16 = 0
+    priv depth: u16 = 0
+    priv branch: u64 = 0
+    priv leaf: u64 = 0
+    priv overflow: u64 = 0
+    priv entries: u64 = 0
+    priv root: u64 = NO_PAGE
+}
+
+/// The leaves of this tree are packed fixed-size items (`P_LEAF2`).
+@inline
+priv fn is_leaf2(t: Tree) -> bool { (t.flags & (MD_DUPSORT | MD_DUPFIXED)) == MD_DUPFIXED }
+
+priv fn tree_read(p: [u8], at: u64) -> Tree {
+    Tree {
+        pad: std.bytes.load_u32_le(p, at),
+        flags: std.bytes.load_u16_le(p, at + 4),
+        depth: std.bytes.load_u16_le(p, at + 6),
+        branch: get_u64(p, at + 8),
+        leaf: get_u64(p, at + 16),
+        overflow: get_u64(p, at + 24),
+        entries: get_u64(p, at + 32),
+        root: get_u64(p, at + 40),
+    }
+}
+
+priv fn tree_write(t: Tree, mut out: std.bytes.Bytes) {
+    out.push_u32_le(t.pad)
+    out.push_u16_le(t.flags)
+    out.push_u16_le(t.depth)
+    out.push_u64_le(t.branch)
+    out.push_u64_le(t.leaf)
+    out.push_u64_le(t.overflow)
+    out.push_u64_le(t.entries)
+    out.push_u64_le(t.root)
+}
+
+/// The contents of one meta page.
+priv struct Meta {
+    priv mapsize: u64
+    priv free: Tree
+    priv main: Tree
+    priv last_pg: u64
+    priv txnid: u64
+}
+
+@inline
+priv fn meta_page_size(m: Meta) -> u64 { m.free.pad.to_u64() }
+
+priv const MAX_TXNID: u64 = 0x7fffffffffffffff
+
+/// Decodes the first `META_BYTES` bytes of a meta page, checking that the fields are sane.
+priv fn parse_meta(p: [u8]) -> Meta fails { Error } {
+    if p.len() < META_BYTES { fail .NotLmdb }
+    if (std.bytes.load_u16_le(p, 10) & P_META) == 0 { fail .NotLmdb }
+    if std.bytes.load_u32_le(p, 16) != MAGIC { fail .NotLmdb }
+    if std.bytes.load_u32_le(p, 20) != DATA_VERSION { fail .UnsupportedVersion }
+    let m = Meta {
+        mapsize: get_u64(p, 32),
+        free: tree_read(p, 40),
+        main: tree_read(p, 88),
+        last_pg: get_u64(p, 136),
+        txnid: get_u64(p, 144),
+    }
+    let psize: u64 = meta_page_size(m)
+    if psize < 512 || psize > 32768 || (psize & (psize - 1)) != 0 { fail .NotLmdb }
+    if m.last_pg < 1 || m.last_pg > 0xffffffffffff { fail .Corrupted }
+    // No database commits this often; a larger id would overflow the next writer's.
+    if m.txnid > MAX_TXNID { fail .Corrupted }
+    if m.free.root != NO_PAGE && (m.free.root < 2 || m.free.root > m.last_pg) { fail .Corrupted }
+    if m.main.root != NO_PAGE && (m.main.root < 2 || m.main.root > m.last_pg) { fail .Corrupted }
+    m
+}
+
+/// The first `META_BYTES` bytes of meta page `index`: everything on a meta page that means
+/// something. A commit writes them all, which also repairs a page an earlier crash tore.
+priv fn encode_meta(m: Meta, index: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(META_BYTES)
+    out.push_u64_le(index)
+    out.push_u16_le(0)
+    out.push_u16_le(P_META)
+    out.push_u32_le(0)
+    out.push_u32_le(MAGIC)
+    out.push_u32_le(DATA_VERSION)
+    out.push_u64_le(0)
+    out.push_u64_le(m.mapsize)
+    tree_write(m.free, mut out)
+    tree_write(m.main, mut out)
+    out.push_u64_le(m.last_pg)
+    out.push_u64_le(m.txnid)
+    out
+}
+
+/// The two meta pages of a new data file.
+priv fn new_meta_pages(psize: u64, mapsize: u64, env_flags: u16) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.zeroed(psize * 2)
+    for i in 0u64..2u64 {
+        let head = encode_meta(Meta {
+            mapsize,
+            free: Tree { pad: psize.to_u32(), flags: env_flags | MD_INTEGERKEY },
+            main: Tree {},
+            last_pg: 1,
+            txnid: 0,
+        }, i)
+        out.copy_from_slice(i * psize, head, 0, head.len())
+    }
+    out
+}
+
+@inline
+priv fn page_flags(p: [u8]) -> u16 { std.bytes.load_u16_le(p, 10) }
+
+/// The number of items on a page `check_page` accepted.
+@inline
+priv fn nkeys(p: [u8]) -> u64 { std.u64.saturating_sub(get_u16(p, 12), PAGE_HDR) >> 1 }
+
+/// Bytes between the pointer array and the node heap.
+@inline
+priv fn room(p: [u8]) -> u64 { get_u16(p, 14) - get_u16(p, 12) }
+
+/// Bytes of the page taken by items and their pointers.
+@inline
+priv fn used(p: [u8]) -> u64 {
+    if (page_flags(p) & P_LEAF2) != 0 { return nkeys(p) * get_u16(p, 8) }
+    p.len() - PAGE_HDR - room(p)
+}
+
+/// Validates the bounds of a branch, leaf or sub page.
+priv fn check_page(p: [u8]) fails { Error } {
+    if p.len() < PAGE_HDR { fail .Corrupted }
+    let lower: u64 = get_u16(p, 12)
+    let upper: u64 = get_u16(p, 14)
+    if lower < PAGE_HDR || upper < lower || (lower & 1) != 0 { fail .Corrupted }
+    let flags: u16 = page_flags(p)
+    let kind: u16 = flags & (P_BRANCH | P_LEAF)
+    if kind != P_BRANCH && kind != P_LEAF { fail .Corrupted }
+    if (flags & P_LEAF2) != 0 {
+        if kind != P_LEAF { fail .Corrupted }
+        // `lower` and `upper` of a `LEAF2` page only count: they may pass the end of the page.
+        let size: u64 = get_u16(p, 8)
+        if size == 0 || PAGE_HDR + nkeys(p) * size > p.len() { fail .Corrupted }
+    } else if upper > p.len() {
+        fail .Corrupted
+    }
+}
+
+/// A node header decoded from a page.
+@derive(Copy)
+priv struct Node {
+    priv off: u64
+    priv ksize: u64
+    priv flags: u16
+    priv lohi: u64
+}
+
+/// The node `i` of a branch or leaf page, with its key inside the page.
+@inline
+priv fn node(p: [u8], i: u64) -> Node fails { Error } {
+    if (page_flags(p) & P_LEAF2) != 0 || i >= nkeys(p) || PAGE_HDR + i * 2 + 2 > p.len() { fail .Corrupted }
+    let off: u64 = get_u16(p, PAGE_HDR + i * 2)
+    if off < PAGE_HDR || off + NODE_HDR > p.len() { fail .Corrupted }
+    let ksize: u64 = get_u16(p, off + 6)
+    if ksize > p.len() - off - NODE_HDR { fail .Corrupted }
+    Node { off, ksize, flags: std.bytes.load_u16_le(p, off + 4), lohi: std.bytes.load_u32_le(p, off).to_u64() }
+}
+
+/// The child page of a branch node.
+@inline
+priv fn node_child(n: Node) -> u64 { n.lohi | (n.flags.to_u64() << 32) }
+
+/// The key of the branch or leaf node `i` (not a `LEAF2` item).
+@inline
+priv fn node_key(p: [u8], n: Node) -> [u8] from { p } { p[n.off + NODE_HDR..n.off + NODE_HDR + n.ksize] }
+
+/// The bytes of a leaf node's data as stored in the page: the value, or the 8-byte number of the
+/// first overflow page when `F_BIGDATA` is set.
+@inline
+priv fn node_data(p: [u8], n: Node) -> [u8] from { p } fails { Error } {
+    let at: u64 = n.off + NODE_HDR + n.ksize
+    let size: u64 = if (n.flags & F_BIGDATA) != 0 { 8 } else { n.lohi }
+    if size > p.len() - at { fail .Corrupted }
+    p[at..at + size]
+}
+
+/// Item `i` of a `LEAF2` page.
+@inline
+priv fn leaf2_item(p: [u8], i: u64) -> [u8] from { p } fails { Error } {
+    let size: u64 = get_u16(p, 8)
+    if i >= nkeys(p) { fail .Corrupted }
+    p[PAGE_HDR + i * size..PAGE_HDR + (i + 1) * size]
+}
+
+/// Key `i` of a branch or leaf page of either kind.
+@inline
+priv fn key_at(p: [u8], i: u64) -> [u8] from { p } fails { Error } {
+    if (page_flags(p) & P_LEAF2) != 0 { return leaf2_item(p, i)? }
+    let n = node(p, i)?
+    node_key(p, n)
+}
+
+/// Total size of the node at `off` of a page, rounded to even, given whether the page is a branch.
+priv fn node_size(p: [u8], i: u64) -> u64 fails { Error } {
+    let n = node(p, i)?
+    let data: u64 = if (page_flags(p) & P_BRANCH) != 0 { 0 } else { node_data(p, n)?.len() }
+    even(NODE_HDR + n.ksize + data)
+}
+
+/// Makes `p` an empty page.
+priv fn init_page(mut p: std.bytes.Bytes, pgno: u64, flags: u16) {
+    p.put_u64_le(0, pgno)
+    p.put_u16_le(8, 0)
+    p.put_u16_le(10, flags)
+    p.put_u16_le(12, PAGE_HDR.to_u16())
+    p.put_u16_le(14, p.len().to_u16())
+}
+
+/// Reserves a node of `size` bytes at position `i`, answering its offset, or 0 when it does not fit.
+priv fn reserve_node(mut p: std.bytes.Bytes, i: u64, size: u64) -> u64 {
+    let lower: u64 = get_u16(p, 12)
+    let upper: u64 = get_u16(p, 14)
+    let need: u64 = even(size)
+    let slot: u64 = PAGE_HDR + i * 2
+    if (page_flags(p.view_of()) & P_LEAF2) != 0 || upper < lower || upper > p.len() || slot > lower || need + 2 > upper - lower {
+        return 0
+    }
+    let off: u64 = upper - need
+    p.copy_within(slot + 2, slot, lower - slot)
+    p.put_u16_le(slot, off.to_u16())
+    p.put_u16_le(12, (lower + 2).to_u16())
+    p.put_u16_le(14, off.to_u16())
+    off
+}
+
+/// Inserts a leaf node at `i`; `dsize` is the value length recorded, which differs from
+/// `data.len()` only for `F_BIGDATA`. Answers false when the page has no room.
+priv fn insert_leaf(mut p: std.bytes.Bytes, i: u64, flags: u16, key: [u8], data: [u8], dsize: u64) -> bool {
+    let off: u64 = reserve_node(mut p, i, NODE_HDR + key.len() + data.len())
+    if off == 0 { return false }
+    p.put_u32_le(off, dsize.to_u32())
+    p.put_u16_le(off + 4, flags)
+    p.put_u16_le(off + 6, key.len().to_u16())
+    p.copy_from_slice(off + NODE_HDR, key, 0, key.len())
+    p.copy_from_slice(off + NODE_HDR + key.len(), data, 0, data.len())
+    true
+}
+
+/// Inserts a branch node pointing at `child`. Answers false when the page has no room.
+priv fn insert_branch(mut p: std.bytes.Bytes, i: u64, child: u64, key: [u8]) -> bool {
+    let off: u64 = reserve_node(mut p, i, NODE_HDR + key.len())
+    if off == 0 { return false }
+    p.put_u32_le(off, (child & 0xffffffff).to_u32())
+    p.put_u16_le(off + 4, (child >> 32).to_u16())
+    p.put_u16_le(off + 6, key.len().to_u16())
+    p.copy_from_slice(off + NODE_HDR, key, 0, key.len())
+    true
+}
+
+priv fn set_child(mut p: std.bytes.Bytes, i: u64, child: u64) fails { Error } {
+    let n = node(p, i)?
+    p.put_u32_le(n.off, (child & 0xffffffff).to_u32())
+    p.put_u16_le(n.off + 4, (child >> 32).to_u16())
+}
+
+/// Copies the `size`-byte node at `off` of `src` into position `i`.
+priv fn insert_copy(mut p: std.bytes.Bytes, i: u64, src: [u8], off: u64, size: u64) -> bool {
+    let at: u64 = reserve_node(mut p, i, size)
+    if at == 0 { return false }
+    p.copy_from_slice(at, src, off, std.num.min(size, src.len() - off))
+    true
+}
+
+/// Removes node `i` and closes the gap in the node heap.
+priv fn remove_node(mut p: std.bytes.Bytes, i: u64) fails { Error } {
+    let size: u64 = node_size(p, i)?
+    let off: u64 = get_u16(p, PAGE_HDR + i * 2)
+    let lower: u64 = get_u16(p, 12)
+    let upper: u64 = get_u16(p, 14)
+    let n: u64 = nkeys(p)
+    if off < upper || off + size > p.len() || lower > p.len() { fail .Corrupted }
+    let j: u64 = 0
+    for k in 0..n {
+        if k == i { continue }
+        let at: u64 = get_u16(p, PAGE_HDR + k * 2)
+        p.put_u16_le(PAGE_HDR + j * 2, (if at < off { at + size } else { at }).to_u16())
+        j += 1
+    }
+    p.copy_within(upper + size, upper, off - upper)
+    p.put_u16_le(12, (lower - 2).to_u16())
+    p.put_u16_le(14, (upper + size).to_u16())
+}
+
+/// Inserts `item` at `i` of a `LEAF2` page. Answers false when the page has no room.
+priv fn leaf2_insert(mut p: std.bytes.Bytes, i: u64, item: [u8]) -> bool {
+    let size: u64 = item.len()
+    let n: u64 = nkeys(p)
+    if size != get_u16(p.view_of(), 8) || i > n || PAGE_HDR + (n + 1) * size > p.len() { return false }
+    let at: u64 = PAGE_HDR + i * size
+    p.copy_within(at + size, at, (n - i) * size)
+    p.copy_from_slice(at, item, 0, size)
+    set_leaf2_count(mut p, n + 1, size)
+    true
+}
+
+priv fn leaf2_remove(mut p: std.bytes.Bytes, i: u64) fails { Error } {
+    let size: u64 = get_u16(p, 8)
+    let n: u64 = nkeys(p)
+    if i >= n || PAGE_HDR + n * size > p.len() { fail .Corrupted }
+    let at: u64 = PAGE_HDR + i * size
+    p.copy_within(at, at + size, (n - i - 1) * size)
+    set_leaf2_count(mut p, n - 1, size)
+}
+
+/// Sets the item count of a `LEAF2` page the way C does: `lower` counts two bytes per item and
+/// `upper - lower` is the free space.
+priv fn set_leaf2_count(mut p: std.bytes.Bytes, n: u64, size: u64) {
+    p.put_u16_le(12, (PAGE_HDR + n * 2).to_u16())
+    p.put_u16_le(14, (p.len() - n * size + n * 2).to_u16())
+}

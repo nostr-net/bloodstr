@@ -1,0 +1,28 @@
+namespace nostr
+
+/// The hex of `bytes` as `std` writes it, quoted.
+priv fn reference_hex(bytes: [u8]) -> str { "\"${std.enc.hex_str(bytes)}\"" }
+
+priv fn written_hex(bytes: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.zeroed(bytes.len() * 2 + 2)
+    let at: u64 = 0
+    put_hex(mut out.slice_mut(0, out.len()), mut at, bytes)
+    assert at == out.len()
+    out.into_str()?
+}
+
+test "hex written a word at a time matches the reference at every length and byte value" {
+    for length in 0..70 {
+        for start in 0..256 {
+            let bytes = [((start + i * 7) % 256).to_u8() for i in 0..length]
+            assert written_hex(bytes.view_of())? == reference_hex(bytes.view_of())
+        }
+    }
+}
+
+test "hex that does not fit is counted and not written" {
+    let out: [u8; 4] = [0; 4]
+    let at: u64 = 0
+    put_hex(mut out, mut at, [1u8, 2, 3, 4])
+    assert at == 10 && out == [0u8; 4]
+}

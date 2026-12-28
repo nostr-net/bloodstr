@@ -1,0 +1,191 @@
+// BIP-340 Schnorr signatures, x-only public keys and ECDH over secp256k1.
+// Key generation, signing and ECDH run in constant time; verification does not.
+namespace bip340
+
+/// A secret or public key that is not one.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    InvalidSecretKey
+    InvalidPublicKey
+}
+
+/// A secret key ready to sign. It holds the one copy of the secret.
+pub linear struct Keypair {
+    priv secret: std.crypto.Secret<[u8; 32]>
+    priv public: [u8; 32]
+    /// All ones when the point of the secret has an odd y, so that signing negates the scalar.
+    priv negate: u64
+}
+
+/// Parses 32 big-endian bytes; fails unless they hold a value in `1..n`.
+pub fn Keypair.from_bytes(secret: [u8]) -> Keypair fails { Error } {
+    if secret.len() != 32 { fail .InvalidSecretKey }
+    let scalar = scalar_limbs(secret)
+    if scalar_in_range(scalar) & (scalar_is_zero(scalar) ^ 1) == 0 {
+        std.mem.volatile_zero_slice(mut scalar)
+        fail .InvalidSecretKey
+    }
+    let p = point_of(scalar)
+    std.mem.volatile_zero_slice(mut scalar)
+    let copy: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        copy[i] = secret[i]
+    }
+    Keypair { secret: std.crypto.Secret.from_mut<[u8; 32]>(mut copy), public: fe_to_bytes(p.x), negate: ct_mask(p.y.n0 & 1) }
+}
+
+/// The x-only public key.
+pub fn Keypair.public_key(k: Keypair) -> [u8; 32] {
+    k.public
+}
+
+/// The SEC 1 compressed public key: a parity byte (2 or 3), then x.
+pub fn Keypair.compressed_public_key(k: Keypair) -> [u8; 33] {
+    let out: [u8; 33] = [0u8; 33]
+    out[0] = 2 + (k.negate & 1).to_u8()
+    for i in 0..32 {
+        out[1 + i] = k.public[i]
+    }
+    out
+}
+
+/// The 32 secret bytes, borrowed.
+pub fn Keypair.expose_secret(k: Keypair) -> [u8] from { k } {
+    k.secret.expose_bytes()
+}
+
+/// A second copy of the key, which has to be wiped too.
+pub fn Keypair.duplicate(k: Keypair) -> Keypair {
+    let copy: [u8; 32] = [0u8; 32]
+    let secret = k.secret.expose_bytes()
+    for i in 0..32 {
+        copy[i] = secret[i]
+    }
+    Keypair { secret: std.crypto.Secret.from_mut<[u8; 32]>(mut copy), public: k.public, negate: k.negate }
+}
+
+/// Overwrites the secret with zeros.
+pub fn Keypair.wipe(move k: Keypair) {
+    let Keypair { secret, .. } = k
+    secret.wipe()
+}
+
+// The secret as a scalar; the caller wipes the copy.
+priv fn secret_scalar(k: Keypair) -> [u64; 4] {
+    scalar_limbs(k.secret.expose_bytes())
+}
+
+// scalar * G in affine form, for a secret nonzero scalar.
+priv fn point_of(scalar: [u64; 4]) -> Ge {
+    proj_to_ge(ecmult_gen(scalar))
+}
+
+/// Whether `x` is the x coordinate of a curve point.
+pub fn is_public_key(x: [u8; 32]) -> bool {
+    let p = Ge { x: FE_ZERO, y: FE_ZERO }
+    lift_x(x, mut p)
+}
+
+priv const TAG_AUX: [u8; 32] = std.crypto.sha256(b"BIP0340/aux")
+priv const TAG_NONCE: [u8; 32] = std.crypto.sha256(b"BIP0340/nonce")
+priv const TAG_CHALLENGE: [u8; 32] = std.crypto.sha256(b"BIP0340/challenge")
+
+// A hasher already fed the two copies of the tag hash that prefix a BIP-340 tagged hash.
+priv fn tagged(tag: [u8; 32]) -> std.crypto.Sha256 {
+    let h = std.crypto.Sha256.new()
+    h.update(tag)
+    h.update(tag)
+    h
+}
+
+// The challenge e = H(R.x || P.x || m) mod n.
+priv fn challenge(rx: [u8], public: [u8; 32], msg: [u8]) -> [u64; 4] {
+    let h = tagged(TAG_CHALLENGE)
+    h.update(rx)
+    h.update(public)
+    h.update(msg)
+    scalar_from_bytes(h.finish())
+}
+
+/// The BIP-340 signature of `msg`, of any length, with auxiliary randomness `aux`.
+pub fn Keypair.sign(k: Keypair, msg: [u8], aux: [u8; 32]) -> [u8; 64] {
+    let loaded = secret_scalar(k)
+    let scalar = scalar_select(k.negate, scalar_neg(loaded), loaded)
+    let secret = scalar_to_bytes(scalar)
+    let h = tagged(TAG_AUX)
+    h.update(aux)
+    let masked: [u8; 32] = h.finish()
+    for i in 0..32 {
+        masked[i] ^= secret[i]
+    }
+    let g = tagged(TAG_NONCE)
+    g.update(masked)
+    g.update(k.public)
+    g.update(msg)
+    let digest: [u8; 32] = g.finish()
+    let drawn = scalar_from_bytes(digest)
+    // Probability 2^-256; libsecp256k1 refuses it too.
+    assert scalar_is_zero(drawn) == 0
+
+    let r = point_of(drawn)
+    let negated = scalar_neg(drawn)
+    let nonce = scalar_select(ct_mask(r.y.n0 & 1), negated, drawn)
+    let rx = fe_to_bytes(r.x)
+    // The challenge is public, so this product reveals the key as much as the key itself.
+    let product = scalar_mul(challenge(rx, k.public, msg), scalar)
+    let s = scalar_add(nonce, product)
+
+    std.mem.volatile_zero_slice(mut loaded)
+    std.mem.volatile_zero_slice(mut scalar)
+    std.mem.volatile_zero(mut secret)
+    std.mem.volatile_zero(mut masked)
+    std.mem.volatile_zero(mut digest)
+    std.mem.volatile_zero_slice(mut drawn)
+    std.mem.volatile_zero_slice(mut negated)
+    std.mem.volatile_zero_slice(mut nonce)
+    std.mem.volatile_zero_slice(mut product)
+    h.wipe()
+    g.wipe()
+
+    let sig: [u8; 64] = [0u8; 64]
+    let tail = scalar_to_bytes(s)
+    for i in 0..32 {
+        sig[i] = rx[i]
+        sig[32 + i] = tail[i]
+    }
+    sig
+}
+
+/// Whether `sig` is a valid BIP-340 signature of `msg` by the x-only key `pubkey`.
+pub fn verify(pubkey: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
+    let p = Ge { x: FE_ZERO, y: FE_ZERO }
+    if !lift_x(pubkey, mut p) { return false }
+    let rx: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        rx[i] = sig[i]
+    }
+    let r = FE_ZERO
+    if !fe_from_bytes(rx, mut r) { return false }
+    let s = scalar_limbs(sig[32..64])
+    if scalar_in_range(s) == 0 { return false }
+    let e = challenge(rx, pubkey, msg)
+    let point = ecmult_verify(scalar_neg(e), p, s)
+    if point.infinity { return false }
+    // R must have x = r and an even y.
+    let zi = fe_inv(point.z)
+    let zi2 = fe_sqr(zi)
+    fe_eq(fe_mul(point.x, zi2), r) && fe_mul(point.y, fe_mul(zi2, zi)).n0 & 1 == 0
+}
+
+/// The x coordinate of the ECDH point with the public key `public_key` (its even-y point). The
+/// result is not hashed.
+pub fn Keypair.shared_secret(k: Keypair, public_key: [u8; 32]) -> std.crypto.Secret<[u8; 32]> fails { Error } {
+    let p = Ge { x: FE_ZERO, y: FE_ZERO }
+    if !lift_x(public_key, mut p) { fail .InvalidPublicKey }
+    let scalar = secret_scalar(k)
+    // The scalar is in 1..n and the group has prime order, so the product is not infinity. Its
+    // sign does not change x.
+    let x = fe_to_bytes(proj_to_ge(ecmult_secret(scalar, p)).x)
+    std.mem.volatile_zero_slice(mut scalar)
+    std.crypto.Secret.from_mut<[u8; 32]>(mut x)
+}

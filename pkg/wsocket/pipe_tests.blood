@@ -1,0 +1,36 @@
+namespace wsocket;
+
+test "a piped connection moves whole messages both ways without blocking" {
+    provide { Sim } {
+        let (conn, pipe) = Conn.piped(max_message_bytes: 4)
+        assert conn.is_connecting()
+        assert (try conn.poll()) is .Ok(.None)
+        assert (try conn.recv()) is .Err(.Timeout)
+        assert (try conn.send(.Text("out"))) is .Ok(_)
+        pipe.connected()
+        assert !conn.is_connecting()
+        assert pipe.take() == .Some(.Text("out"))
+        assert pipe.take() is .None
+
+        pipe.deliver(.Text("in"))
+        assert (try conn.recv()) is .Ok(.Text(text)) && text == "in"
+        pipe.deliver(.Text("too long"))
+        assert (try conn.recv()) is .Err(.TooLarge { len: 8, max: 4 })
+        assert pipe.is_released()
+        conn.abort()
+        pipe.release()
+    }
+}
+
+test "the end of a piped connection is read after what was delivered" {
+    provide { Sim } {
+        let (conn, pipe) = Conn.piped()
+        pipe.deliver(.Binary([1]))
+        pipe.end(.Closed)
+        assert (try conn.recv()) is .Ok(.Binary(data)) && data.len() == 1
+        assert (try conn.recv()) is .Err(.Closed)
+        conn.close()
+        assert pipe.is_released()
+        pipe.release()
+    }
+}

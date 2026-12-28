@@ -1,0 +1,73 @@
+/// The proxy as the ambient `nostr.Signer`.
+namespace nostr.signer_proxy
+
+/// The parameters of the encryption methods of `proxy.js`.
+@derive(std.Json)
+priv struct CryptoParams {
+    public_key: nostr.PublicKey
+    content: str
+}
+
+/// An account switched in the extension is noticed when it signs, not by `encrypt` or `decrypt`.
+///
+/// Signs and encrypts through the `window.nostr` of the tab that has the proxy's page open. A
+/// request made while no tab is open waits for one until the timeout of [[Config]].
+///
+/// ```blood
+/// nostr.signer_proxy.run { proxy =>
+///     provide { nostr.signer_proxy.Signer(proxy) } { publish_note()? }
+/// }
+/// ```
+pub layer Signer(proxy: Proxy): nostr.Signer needs { std.sys.Clock } {
+    /// The account the extension first reported; signatures of any other are refused.
+    let account: std.sync.Mutex<Option<nostr.PublicKey>> = std.sync.Mutex.new(.None)
+
+    fn public_key() -> nostr.PublicKey fails { nostr.Signer.Error } { account_of(proxy, account)? }
+
+    fn sign(move draft: nostr.Draft) -> nostr.Event fails { nostr.Signer.Error } {
+        let created_at = draft.created_at ?? nostr.Timestamp.now()
+        let wanted = nostr.Draft { created_at: .Some(created_at), ..move draft }
+        let user = account_of(proxy, account)?
+        let value = request(proxy, "sign_event", std.json.encode(wanted))?
+        let event: nostr.Event = std.json.decode<nostr.Event>(std.json.Value.encode(value)) catch { std.json.Bad { .. } => fail .BadResponse }
+        // What comes back has to be what was asked for, validly signed.
+        if event.pubkey != user || event.kind != wanted.kind || event.content != wanted.content || event.tags != wanted.tags || event.created_at != created_at {
+            fail .BadResponse
+        }
+        event.verify() catch { _ => fail .BadResponse }
+        event
+    }
+
+    fn encrypt(recipient: nostr.PublicKey, plaintext: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        let params = std.json.encode(CryptoParams { public_key: recipient, content: plaintext.clone() })
+        text_result(request(proxy, "${method_prefix(cipher)}_encrypt", params)?)?
+    }
+
+    fn decrypt(sender: nostr.PublicKey, payload: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        let params = std.json.encode(CryptoParams { public_key: sender, content: payload.clone() })
+        text_result(request(proxy, "${method_prefix(cipher)}_decrypt", params)?)?
+    }
+}
+
+priv fn account_of(proxy: Proxy, account: std.sync.Mutex<Option<nostr.PublicKey>>) -> nostr.PublicKey
+    fails { nostr.Signer.Error } {
+    if account.with({ a => a }) is .Some(known) { return known }
+    let hex = text_result(request(proxy, "get_public_key", "{}")?)?
+    let asked = nostr.PublicKey.from_hex(hex) catch { _ => fail nostr.Signer.Error.BadResponse }
+    // Of requests made at once, the first answer stands.
+    account.with { mut a =>
+        if a.is_none() { a = .Some(asked) }
+        a ?? asked
+    }
+}
+
+priv fn method_prefix(cipher: nostr.Cipher) -> view str {
+    match cipher { .Nip04 => "nip04", .Nip44 => "nip44" }
+}
+
+priv fn text_result(move value: std.json.Value) -> str fails { nostr.Signer.Error } {
+    match move value {
+        .Str { value: text } => text
+        _ => fail .BadResponse
+    }
+}

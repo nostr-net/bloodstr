@@ -1,0 +1,16 @@
+namespace lmdb
+
+/// Compiles only when `T` may be held by a shareable service layer.
+priv fn need_shared<T: ?Discard + std.Shareable + std.Portable>(_x: T) {}
+
+priv fn are_shared(env: Env, db: Db, multi: MultiDb, options: Options, stat: Stat) {
+    need_shared(env)
+    need_shared(db)
+    need_shared(multi)
+    need_shared(options)
+    need_shared(stat)
+}
+
+test "environments and database handles can be held by a shareable layer" {
+    assert true
+}

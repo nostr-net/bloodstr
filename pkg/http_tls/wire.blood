@@ -1,0 +1,256 @@
+/// One connection, plain or protected: deadlines, waiting and moving bytes.
+namespace http_tls
+
+priv const RECV_BYTES: u64 = 65536
+
+/// Why an exchange failed, before the request's method and URL are attached.
+priv enum Fault {
+    Url { detail: str }
+    Dns { host: str }
+    Connect { detail: str }
+    Tls { kind: http.TlsErrorKind, detail: str }
+    Timeout { phase: http.TimeoutPhase }
+    Io { detail: str }
+    Malformed { detail: str }
+    Cancelled
+}
+
+priv fn io_fault(e: std.sys.IoError) -> Fault { Fault.Io { detail: "${e.kind}" } }
+
+/// One connection, plain or protected.
+priv linear enum Wire {
+    Plain { fd: std.os.Fd }
+    Tls13 { stream: tls.io.Stream }
+    Tls12 { stream: tls12.Stream }
+    /// The connection went back to the pool.
+    Released
+}
+
+priv fn wire_close(move w: Wire) needs { std.sys.Net } {
+    match move w {
+        Wire.Plain { fd } => std.sys.Net.close_quiet(move fd)
+        Wire.Tls13 { stream } => stream.close()
+        Wire.Tls12 { stream } => stream.close()
+        Wire.Released => ()
+    }
+}
+
+// Deadlines are instants of `std.sync.wait_clock_ns`, the clock waits are measured on.
+
+/// Blocks until `fd` is ready or `deadline` passes.
+priv fn wait_ready(fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Poll } fails { Fault } {
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let waited: Result<(), Fault> = try wait_in(mut slot, fd, flag, deadline, phase)
+    // Closing drops the registration, and there is no one to tell if it fails.
+    match try slot.close() {
+        .Ok(_) | .Err(_) => (),
+    }
+    waited?
+}
+
+priv fn wait_in(mut slot: std.sync.IoSlot, fd: std.os.BorrowedFd, flag: std.sys.InterestFlag, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Poll } fails { Fault } {
+    try {
+        let source: std.sync.WaitSource = slot.io(fd, std.sys.Interest.of(flag))?
+        if std.sync.wait_any(mut slot, [source], deadline)? is .None { fail Fault.Timeout { phase } }
+    } catch {
+        std.tasks.Cancelled {} => fail Fault.Cancelled,
+        std.sys.IoError { path, kind } => fail Fault.Io { detail: "$kind $path" },
+        e => fail e,
+    }
+}
+
+/// `start` plus `ms`, where 0 means no limit.
+priv fn deadline_after(start: u64, ms: u64) -> Option<u64> {
+    if ms == 0 || ms > (std.u64.MAX - start) / 1_000_000 { .None } else { .Some(start + ms * 1_000_000) }
+}
+
+priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(std.num.min(x, y))
+}
+
+priv fn expired(deadline: Option<u64>) -> bool {
+    if deadline is .Some(at) { std.sync.wait_clock_ns() >= at } else { false }
+}
+
+/// The time left until `deadline`.
+priv fn remaining(deadline: Option<u64>) -> Option<std.time.Duration> {
+    let .Some(at) = deadline else { return .None }
+    let left: u64 = at.saturating_sub(std.sync.wait_clock_ns())
+    .Some(std.time.Duration { ns: std.num.min(left, std.i64.MAX.to_u64()).to_i64() })
+}
+
+priv fn plain_send(fd: std.os.Fd, data: std.bytes.Bytes, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    loop (at: u64 = 0) {
+        if at == data.len() { break }
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, data, at)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is std.sys.IoKind.WouldBlock) { fail Fault.Io { detail: "$kind $path" } }
+                wait_ready(fd.borrow(), .Writable, deadline, phase)?
+                continue(at)
+            }
+        }
+        continue(at + n)
+    }
+}
+
+/// Flushes a TLS 1.3 stream's queued ciphertext.
+priv fn flush13(mut s: tls.io.Stream, deadline: Option<u64>, phase: http.TimeoutPhase)
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    loop {
+        match s.flush() {
+            tls.io.Flush.Done => break
+            tls.io.Flush.Pending => wait_ready(s.borrow_fd(), .Writable, deadline, phase)?
+            tls.io.Flush.Failed { error } => fail fault13(error)
+        }
+    }
+}
+
+/// Sends the whole request. The wire is closed on failure.
+priv fn wire_send(move w: Wire, data: std.bytes.Bytes, deadline: Option<u64>) -> Wire
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    match move w {
+        Wire.Plain { fd } => {
+            try {
+                plain_send(fd, data, deadline, .Header)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                }
+            }
+            Wire.Plain { fd }
+        }
+        Wire.Tls13 { stream } => {
+            try {
+                flush13(mut stream, deadline, .Header)?
+            } catch {
+                e => {
+                    stream.close()
+                    fail e
+                }
+            }
+            let (next, flow) = stream.write(data.view_of())
+            match flow {
+                tls.io.Flow.Moved { .. } => (),
+                tls.io.Flow.Blocked | tls.io.Flow.Ended => {
+                    next.close()
+                    fail Fault.Io { detail: "TLS stream refused the request" }
+                }
+                tls.io.Flow.Failed { error } => {
+                    next.close()
+                    fail fault13(error)
+                }
+            }
+            try {
+                flush13(mut next, deadline, .Header)?
+            } catch {
+                e => {
+                    next.close()
+                    fail e
+                }
+            }
+            Wire.Tls13 { stream: next }
+        }
+        Wire.Tls12 { stream } => {
+            try {
+                stream.write_all(data.view_of(), remaining(deadline))?
+            } catch {
+                e => {
+                    stream.close()
+                    fail if e == tls12.Error.Timeout { Fault.Timeout { phase: .Header } } else { fault12(e) }
+                }
+            }
+            Wire.Tls12 { stream }
+        }
+        Wire.Released => fail Fault.Io { detail: "connection already released" }
+    }
+}
+
+priv fn plain_recv(fd: std.os.Fd, mut into: std.bytes.Bytes, deadline: Option<u64>, phase: http.TimeoutPhase) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    loop {
+        let n: u64 = try {
+            std.sys.Net.recv_upto(fd, mut into, RECV_BYTES)?
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is std.sys.IoKind.WouldBlock) { fail Fault.Io { detail: "$kind $path" } }
+                wait_ready(fd.borrow(), .Readable, deadline, phase)?
+                continue
+            }
+        }
+        break n > 0
+    }
+}
+
+/// Appends more of the response to `into`; false at a clean end. The wire is closed on failure.
+priv fn wire_recv(move w: Wire, mut into: std.bytes.Bytes, deadline: Option<u64>, phase: http.TimeoutPhase) -> (Wire, bool)
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    match move w {
+        Wire.Plain { fd } => {
+            let more: bool = try {
+                plain_recv(fd, mut into, deadline, phase)?
+            } catch {
+                e => {
+                    std.sys.Net.close_quiet(move fd)
+                    fail e
+                }
+            }
+            (Wire.Plain { fd }, more)
+        }
+        Wire.Tls13 { stream } => {
+            loop (s: tls.io.Stream = stream) {
+                let (next, flow) = s.read(mut into)
+                match flow {
+                    tls.io.Flow.Moved { .. } => break (Wire.Tls13 { stream: next }, true)
+                    tls.io.Flow.Ended => break (Wire.Tls13 { stream: next }, false)
+                    tls.io.Flow.Failed { error } => {
+                        next.close()
+                        fail fault13(error)
+                    }
+                    tls.io.Flow.Blocked => {
+                        try {
+                            wait_ready(next.borrow_fd(), if next.wants_write() { .Writable } else { .Readable }, deadline, phase)?
+                        } catch {
+                            e => {
+                                next.close()
+                                fail e
+                            }
+                        }
+                        continue(next)
+                    }
+                }
+            }
+        }
+        Wire.Tls12 { stream } => {
+            let more: bool = try {
+                recv12(mut stream, mut into, deadline, phase)?
+            } catch {
+                e => {
+                    stream.close()
+                    fail e
+                }
+            }
+            (Wire.Tls12 { stream }, more)
+        }
+        Wire.Released => fail Fault.Io { detail: "connection already released" }
+    }
+}
+
+priv fn recv12(mut s: tls12.Stream, mut into: std.bytes.Bytes, deadline: Option<u64>, phase: http.TimeoutPhase) -> bool
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    loop {
+        let flow: tls12.Flow = try { s.read(mut into)? } catch { e => fail fault12(e) }
+        match flow {
+            tls12.Flow.Moved { .. } => break true
+            tls12.Flow.Ended => break false
+            tls12.Flow.Blocked => wait_ready(s.borrow_fd(), .Readable, deadline, phase)?
+        }
+    }
+}

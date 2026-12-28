@@ -1,0 +1,70 @@
+/// NIP-32: labeling.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/32.md>
+namespace nostr.nip32
+
+/// An `l` tag: `["l", value, mark]`. On an event of another kind it labels that event itself.
+@derive(Eq, Hash, Show)
+pub struct Label {
+    pub value: str
+    /// The namespace the label is from; `ugc` is what users make up.
+    pub mark: str = "ugc"
+}
+
+/// A label without a mark is `ugc`.
+pub fn Label.parse(tag: nostr.Tag) -> Label fails { nostr.Error } {
+    if tag.name() != "l" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let mark: view str = tag.optional(2) ?? "ugc"
+    Label { value: tag.field(1)?.to_owned(), mark: mark.to_owned() }
+}
+
+impl nostr.ToTag for Label {
+    fn write_tag(x: Label, mut w: nostr.Tag.Writer) {
+        w.push("l")
+        w.push(x.value)
+        w.push(x.mark)
+    }
+}
+
+/// The valid `l` tags, in order.
+pub fn labels(tags: nostr.Tags) -> Vec<Label> {
+    let out: Vec<Label> = []
+    for i in 0..tags.len() {
+        let parsed = try Label.parse(tags.at(i))
+        if move parsed is .Ok(label) { out.push(label) }
+    }
+    out
+}
+
+/// A label event (kind 1985): labels given to events, accounts, addresses, relays or topics.
+@derive(Eq, Show)
+pub struct Labeling {
+    pub labels: Vec<Label>
+    /// What is labeled, as `e`, `p`, `a`, `r` and `t` tags: `targets.push(pubkey)`.
+    pub targets: nostr.Tags = nostr.Tags.new()
+    /// Why, at more length than a label.
+    pub content: str = ""
+}
+
+/// Writes an `L` tag for each mark, the labels, then the targets.
+pub fn Labeling.to_draft(l: Labeling) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Label, content: l.content.clone() }
+    let marks: std.BTreeSet<str> = std.BTreeSet.new()
+    for label in l.labels { if marks.insert(label.mark.clone()) { draft.tags.push_row(["L", label.mark]) } }
+    for label in l.labels { draft.tags.push(label) }
+    for i in 0..l.targets.len() { draft.tags.push(l.targets.at(i)) }
+    draft
+}
+
+pub fn Labeling.parse(event: nostr.Event) -> Labeling fails { nostr.Error } {
+    if event.kind != .Label { fail nostr.Error.WrongKind { expected: .Label, found: event.kind } }
+    let found = labels(event.tags)
+    if found.is_empty() { fail nostr.Error.MissingTag { name: "l" } }
+    let targets = nostr.Tags.new()
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let name = tag.name()
+        if name == "e" || name == "p" || name == "a" || name == "r" || name == "t" { targets.push(tag) }
+    }
+    Labeling { labels: found, targets, content: event.content.clone() }
+}

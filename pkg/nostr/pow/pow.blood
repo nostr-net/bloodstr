@@ -1,0 +1,15 @@
+/// Proof of work (NIP-13) mined on several threads.
+namespace nostr.pow
+
+/// `nostr.nip13.mine` on as many workers as the task pool is wide: provide
+/// `std.tasks.PoolTasks` for one per core.
+pub fn mine(move draft: nostr.Draft, author: nostr.PublicKey, target: u8) -> nostr.Draft needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let miner = nostr.nip13.Miner.new(move draft, author, target)
+    let found = std.sync.Atomic.new(false)
+    let workers = std.num.max(std.tasks.Tasks.width(), 1)
+    let results = std.tasks.run_workers(workers) { worker => miner.search(worker, workers, found) }
+    for result in results {
+        if result is .Some(nonce) { return miner.finish(nonce) }
+    }
+    fail std.tasks.Cancelled {}
+}

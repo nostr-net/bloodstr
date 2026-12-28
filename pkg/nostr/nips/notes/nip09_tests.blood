@@ -1,0 +1,43 @@
+namespace nostr.nip09
+
+priv const ID: str = "7469af3be8c8e06e1b50ef1caceba30392ddc0b6614507398b7d7daa4c218e96"
+priv const ADDRESS: str = "30023:aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4:ipsum"
+
+test "a deletion request names events and addresses and says why" {
+    let request = DeletionRequest {
+        ids: [nostr.EventId.from_hex(ID)?],
+        addresses: [nostr.Address.parse(ADDRESS)?],
+        reason: .Some("these posts were published by accident"),
+    }
+    let draft = request.to_draft()
+    assert draft.kind == nostr.Kind.Deletion
+    assert draft.content == "these posts were published by accident"
+    assert draft.tags == nostr.Tags.from_rows([["e", ID.clone()], ["a", ADDRESS.clone()]])?
+    assert DeletionRequest.parse(nostr.internal.event_of(draft))? == request
+}
+
+test "a deletion request without a reason has no content" {
+    let request = DeletionRequest { ids: [nostr.EventId.from_hex(ID)?] }
+    let draft = request.to_draft()
+    assert draft.content.is_empty()
+    assert draft.tags == nostr.Tags.from_rows([["e", ID.clone()]])?
+    assert DeletionRequest.parse(nostr.internal.event_of(draft))? == request
+}
+
+test "the kinds of the deleted events are k tags" {
+    let request = DeletionRequest { ids: [nostr.EventId.from_hex(ID)?], kinds: [.TextNote, .LongFormTextNote] }
+    assert request.to_draft().tags == nostr.Tags.from_rows([["e", ID.clone()], ["k", "1"], ["k", "30023"]])?
+}
+
+test "every deletion request reads back" {
+    verify.property(name: "nip09_round_trip") { mut t =>
+        let request = DeletionRequest {
+            ids: t.vec(3, nostr.internal.draw_id),
+            addresses: t.vec(3, nostr.internal.draw_address),
+            kinds: t.vec(2) { mut t => nostr.Kind.from_u16(t.pick(65536).to_u16()) },
+            reason: nostr.internal.draw_optional_text(mut t),
+        }
+        let back = try DeletionRequest.parse(nostr.internal.event_of(request.to_draft()))
+        back is .Ok(read) && read == request
+    }
+}

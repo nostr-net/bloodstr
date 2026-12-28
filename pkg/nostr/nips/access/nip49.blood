@@ -1,0 +1,197 @@
+/// NIP-49: a secret key encrypted with a password (`ncryptsec`): scrypt over the NFKC form of
+/// the password, then XChaCha20-Poly1305.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/49.md>
+namespace nostr.nip49
+
+priv const PREFIX: str = "ncryptsec"
+priv const VERSION: u8 = 2
+priv const LEN: u64 = 91
+/// The largest scrypt `log_n` there is here; about 4 GiB of memory.
+priv const LIMIT_LOG_N: u8 = 22
+
+/// The largest `log_n` [[EncryptedKey.decrypt]] accepts unless told otherwise: 256 MiB.
+pub const MAX_LOG_N: u8 = 18
+
+@derive(Copy, Eq)
+pub enum Error {
+    Bech32 { cause: bech32.Error }
+    /// A bech32 string of another kind.
+    WrongPrefix
+    WrongLength { len: u64 }
+    UnsupportedVersion { version: u8 }
+    UnknownKeySecurity { byte: u8 }
+    /// Scrypt takes a `log_n` of 1 to 22.
+    InvalidLogN { log_n: u8 }
+    /// Decrypting would take more memory than the caller allows.
+    CostTooHigh { log_n: u8, max: u8 }
+    PasswordNotUtf8
+    /// The password is wrong, or the data was altered.
+    WrongPassword
+    /// What was encrypted is no secret key.
+    InvalidKey
+    Random { errno: std.os.Errno }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Bech32 { cause } => s.push("$cause")
+            .WrongPrefix => s.push("not an ncryptsec")
+            .WrongLength { len } => s.push("an encrypted key has 91 bytes, not $len")
+            .UnsupportedVersion { version } => s.push("unknown version $version of an encrypted key")
+            .UnknownKeySecurity { byte } => s.push("unknown key security $byte")
+            .InvalidLogN { log_n } => s.push("scrypt log_n $log_n is not between 1 and 22")
+            .CostTooHigh { log_n, max } => s.push("scrypt log_n $log_n exceeds the maximum $max")
+            .PasswordNotUtf8 => s.push("the password is not UTF-8")
+            .WrongPassword => s.push("wrong password or altered data")
+            .InvalidKey => s.push("what was encrypted is not a secret key")
+            .Random { errno } => s.push("no random bytes: $errno")
+        }
+    }
+}
+
+/// How carefully the key was handled before it was encrypted.
+@derive(Copy, Eq, Show)
+pub enum KeySecurity {
+    /// It was stored or copied unencrypted.
+    Weak
+    /// It is not known to have been handled that way.
+    Medium
+    /// The client does not track this.
+    Unknown
+}
+
+priv fn security_byte(security: KeySecurity) -> u8 {
+    match security { .Weak => 0, .Medium => 1, .Unknown => 2 }
+}
+
+/// An encrypted secret key. std.Json: the `ncryptsec` string.
+@derive(Eq)
+pub struct EncryptedKey {
+    priv log_n: u8
+    priv security: KeySecurity
+    priv salt: [u8; 16]
+    priv nonce: [u8; 24]
+    priv sealed: [u8; 48]
+}
+
+/// The base 2 logarithm of the scrypt cost; memory and time double with every step.
+pub fn EncryptedKey.log_n(k: EncryptedKey) -> u8 { k.log_n }
+pub fn EncryptedKey.security(k: EncryptedKey) -> KeySecurity { k.security }
+
+/// Encrypts the secret key with a random salt and nonce. `password` is UTF-8; `log_n` 16
+/// takes 64 MiB and about 100 ms.
+pub fn encrypt(
+    keys: nostr.Keys,
+    password: std.crypto.Secret<Vec<u8>>,
+    log_n: u8 = 16,
+    security: KeySecurity = .Unknown,
+) -> EncryptedKey needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(40) catch { errno => fail Error.Random { errno } }
+    let salt: [u8; 16] = [0; 16]
+    let nonce: [u8; 24] = [0; 24]
+    let _ = std.slice.copy_bytes(mut salt, random.view_of()[..16])
+    let _ = std.slice.copy_bytes(mut nonce, random.view_of()[16..])
+    seal(keys, password, log_n, security, salt, nonce)?
+}
+
+/// A nonce must never be used twice with the same password and salt.
+priv fn seal(
+    keys: nostr.Keys,
+    password: std.crypto.Secret<Vec<u8>>,
+    log_n: u8,
+    security: KeySecurity,
+    salt: [u8; 16],
+    nonce: [u8; 24],
+) -> EncryptedKey fails { Error } {
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    derive_key(password, salt, log_n, mut key)?
+    let out = std.bytes.Bytes.new()
+    // Sealing only fails beyond the block counter, far above 32 bytes.
+    ciphers.xchacha20_poly1305_seal(key, nonce, [security_byte(security)], keys.expose_secret(), mut out) catch { _ => assert false }
+    let sealed: [u8; 48] = [0; 48]
+    let _ = std.slice.copy_bytes(mut sealed, out.view_of())
+    EncryptedKey { log_n, security, salt, nonce, sealed }
+}
+
+/// Raise `max_log_n` only for data you trust: decrypting takes `2^log_n` KiB of memory, and
+/// running out of it traps.
+pub fn EncryptedKey.decrypt(k: EncryptedKey, password: std.crypto.Secret<Vec<u8>>, max_log_n: u8 = MAX_LOG_N) -> nostr.Keys fails { Error } {
+    if k.log_n > max_log_n { fail .CostTooHigh { log_n: k.log_n, max: max_log_n } }
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    derive_key(password, k.salt, k.log_n, mut key)?
+    let plain = std.bytes.Bytes.new()
+    ciphers.xchacha20_poly1305_open(key, k.nonce, [security_byte(k.security)], k.sealed, mut plain) catch { _ => fail Error.WrongPassword }
+    let len = plain.len()
+    // `from_secret` zeroes the plaintext.
+    nostr.Keys.from_secret(mut plain.slice_mut(0, len)) catch { _ => fail Error.InvalidKey }
+}
+
+priv fn derive_key(password: std.crypto.Secret<Vec<u8>>, salt: [u8; 16], log_n: u8, mut key: [u8; 32]) fails { Error } {
+    if log_n == 0 || log_n > LIMIT_LOG_N { fail .InvalidLogN { log_n } }
+    // What scrypt needs for r = 8 and p = 1.
+    let memory = 1024 * ((1u64 << log_n) + 3)
+    let params = std.crypto.ScryptParams.new(log_n, 8, 1, memory) catch { _ => fail Error.InvalidLogN { log_n } }
+    let normalized = unicode.nfkc_secret(password.expose_bytes()) catch { std.Malformed { at: _ } => fail Error.PasswordNotUtf8 }
+    defer normalized.wipe()
+    std.crypto.scrypt_into(normalized.expose_bytes(), salt, params, mut key) catch { _ => fail Error.InvalidLogN { log_n } }
+}
+
+/// Reads the 91 bytes of an encrypted key.
+pub fn EncryptedKey.from_bytes(bytes: [u8]) -> EncryptedKey fails { Error } {
+    if bytes.len() != LEN { fail .WrongLength { len: bytes.len() } }
+    if bytes[0] != VERSION { fail .UnsupportedVersion { version: bytes[0] } }
+    let security: KeySecurity = match bytes[42] {
+        0 => .Weak
+        1 => .Medium
+        2 => .Unknown
+        other => fail Error.UnknownKeySecurity { byte: other }
+    }
+    let k = EncryptedKey { log_n: bytes[1], security, salt: [0; 16], nonce: [0; 24], sealed: [0; 48] }
+    let _ = std.slice.copy_bytes(mut k.salt, bytes[2..18])
+    let _ = std.slice.copy_bytes(mut k.nonce, bytes[18..42])
+    let _ = std.slice.copy_bytes(mut k.sealed, bytes[43..])
+    k
+}
+
+pub fn EncryptedKey.to_bytes(k: EncryptedKey) -> [u8; 91] {
+    let out: [u8; 91] = [0; 91]
+    out[0] = VERSION
+    out[1] = k.log_n
+    out[42] = security_byte(k.security)
+    let _ = std.slice.copy_bytes(mut out[2..18], k.salt)
+    let _ = std.slice.copy_bytes(mut out[18..42], k.nonce)
+    let _ = std.slice.copy_bytes(mut out[43..], k.sealed)
+    out
+}
+
+/// Reads an `ncryptsec`.
+pub fn EncryptedKey.from_bech32(text: str) -> EncryptedKey fails { Error } {
+    let decoded = bech32.decode(text) catch { e => fail Error.Bech32 { cause: e } }
+    if decoded.hrp != PREFIX { fail .WrongPrefix }
+    EncryptedKey.from_bytes(decoded.data.view_of())?
+}
+
+/// The `ncryptsec` form.
+pub fn EncryptedKey.to_bech32(k: EncryptedKey) -> str {
+    // 91 bytes are far below the length limit of bech32.
+    bech32.encode(PREFIX, k.to_bytes()) ?? ""
+}
+
+impl std.Json for EncryptedKey {
+    fn to_json(x: EncryptedKey, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.to_bech32()) }
+    fn from_json(bytes: [u8], mut at: u64) -> EncryptedKey fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EncryptedKey fails { std.json.Bad } {
+        let start = at
+        let text = std.json.get_str(bytes, mut at)?
+        EncryptedKey.from_bech32(text) catch {
+            _ => fail std.json.Bad { at: start, field: .None, expected: "an ncryptsec", found: .Str }
+        }
+    }
+    fn absent() -> EncryptedKey fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .None, expected: "an ncryptsec", found: .Missing }
+    }
+}

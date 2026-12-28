@@ -1,0 +1,66 @@
+/// NIP-17: private direct messages, sent as NIP-59 gift wraps.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/17.md>
+namespace nostr.nip17
+
+/// Where a user receives private messages (kind 10050). Without this list a user takes none.
+@derive(Eq, Show)
+pub struct InboxRelays {
+    pub relays: Vec<nostr.RelayUrl>
+}
+
+pub fn InboxRelays.to_draft(list: InboxRelays) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for relay in list.relays { tags.push_row(["relay", relay.as_str()]) }
+    nostr.Draft { kind: .InboxRelays, tags }
+}
+
+/// The valid `relay` tags of the list.
+pub fn InboxRelays.parse(event: nostr.Event) -> InboxRelays fails { nostr.Error } {
+    if event.kind != .InboxRelays { fail nostr.Error.WrongKind { expected: .InboxRelays, found: event.kind } }
+    let relays: Vec<nostr.RelayUrl> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "relay" { continue }
+        let .Some(value) = tag.value() else { continue }
+        let parsed = try nostr.RelayUrl.parse(value)
+        if move parsed is .Ok(url) { relays.push(move url) }
+    }
+    InboxRelays { relays }
+}
+
+/// A chat message (kind 14). It is never signed: make the draft a rumor and pass it to
+/// `nostr.nip59.wrap` once for each receiver and once for the author.
+@derive(Eq, Show)
+pub struct Message {
+    /// Everyone in the room but the author; together with the author they name the room.
+    pub receivers: Vec<nostr.PublicKey>
+    pub content: str
+    /// Renames the room.
+    pub subject: Option<str> = .None
+    /// The message this one answers.
+    pub reply_to: Option<nostr.EventId> = .None
+}
+
+pub fn Message.to_draft(m: Message) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for receiver in m.receivers { tags.push(receiver) }
+    if m.reply_to is .Some(id) { tags.push(id) }
+    if m.subject is .Some(subject) { tags.push_row(["subject", subject]) }
+    nostr.Draft { kind: .PrivateDirectMessage, content: m.content.clone(), tags }
+}
+
+/// Reads an unwrapped message. The author is `rumor.pubkey`.
+pub fn Message.parse(rumor: nostr.Rumor) -> Message fails { nostr.Error } {
+    if rumor.kind != .PrivateDirectMessage {
+        fail nostr.Error.WrongKind { expected: .PrivateDirectMessage, found: rumor.kind }
+    }
+    let replied = rumor.tags.event_ids()
+    let subject: Option<str> = match rumor.tags.value("subject") { .Some(s) => .Some(s.to_owned()), .None => .None }
+    Message {
+        receivers: rumor.tags.public_keys(),
+        content: rumor.content.clone(),
+        subject,
+        reply_to: if replied.is_empty() { .None } else { .Some(replied[0]) },
+    }
+}

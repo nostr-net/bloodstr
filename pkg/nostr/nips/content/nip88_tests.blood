@@ -1,0 +1,104 @@
+namespace nostr.nip88
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+/// The NIP's example poll with the tags `tags`.
+priv fn pineapple(tags: str) -> Poll fails { nostr.Error, std.json.Bad } {
+    let text = """
+{
+  "content": "Pineapple on pizza",
+  "created_at": 1719888496,
+  "id": "9d1b6b9562e66f2ecf35eb0a3c2decc736c47fddb13d6fb8f87185a153ea3634",
+  "kind": 1068,
+  "pubkey": "dee45a23c4f1d93f3a2043650c5081e4ac14a778e0acbef03de3768e4f81ac7b",
+  "sig": "7fa93bf3c430eaef784b0dacc217d3cd5eff1c520e7ef5d961381bc0f014dde6286618048d924808e54d1be03f2f2c2f0f8b5c9c2082a4480caf45a565ca9797",
+  "tags": TAGS
+}
+""".replace("TAGS", tags)
+    Poll.parse(std.json.decode<nostr.Event>(text)?)?
+}
+
+test "poll types" {
+    assert Poll.Type.SingleChoice.as_str() == "singlechoice"
+    assert Poll.Type.MultipleChoice.as_str() == "multiplechoice"
+    assert Poll.Type.parse("singlechoice")? == .SingleChoice
+    assert Poll.Type.parse("multiplechoice")? == .MultipleChoice
+    assert (try Poll.Type.parse("unknown")) is .Err(.InvalidTag { .. })
+}
+
+test "a poll from the example event" {
+    let poll = pineapple("""
+    [
+        ["option", "qj518h583", "Yay"],
+        ["option", "gga6cdnqj", "Nay"],
+        ["relay", "wss://relay.damus.io"],
+        ["relay", "wss://relay.example.com"],
+        ["polltype", "multiplechoice"],
+        ["endsAt", "1788888888"]
+    ]
+    """)?
+    assert poll == Poll {
+        question: "Pineapple on pizza",
+        type: .MultipleChoice,
+        choices: [Poll.Choice { id: "qj518h583", label: "Yay" }, Poll.Choice { id: "gga6cdnqj", label: "Nay" }],
+        relays: [nostr.RelayUrl.parse("wss://relay.damus.io")?, nostr.RelayUrl.parse("wss://relay.example.com")?],
+        ends_at: .Some(nostr.Timestamp.from_secs(1788888888)),
+    }
+}
+
+test "a missing, empty or malformed poll type means a single choice" {
+    let only = Poll { question: "Pineapple on pizza", choices: [Poll.Choice { id: "qj518h583", label: "Yay" }] }
+    assert pineapple("""
+    [["option", "qj518h583", "Yay"]]
+    """)? == only
+    assert pineapple("""
+    [["option", "qj518h583", "Yay"], ["polltype", ""]]
+    """)? == only
+    assert pineapple("""
+    [["option", "qj518h583", "Yay"], ["polltype"]]
+    """)? == only
+}
+
+test "a poll is written as type, options, relays and closing time" {
+    let poll = Poll { question: "q?", choices: [Poll.Choice { id: "a", label: "A" }], ends_at: .Some(nostr.Timestamp.from_secs(9)) }
+    let draft = poll.to_draft()
+    assert draft.kind == .Poll
+    assert draft.content == "q?"
+    assert draft.tags == nostr.Tags.from_rows([["polltype", "singlechoice"], ["option", "a", "A"], ["endsAt", "9"]])?
+}
+
+test "a vote names the poll and the chosen options" {
+    let id = "9d1b6b9562e66f2ecf35eb0a3c2decc736c47fddb13d6fb8f87185a153ea3634"
+    let vote = Response { poll: nostr.EventId.from_hex(id)?, choices: ["a", "b"] }
+    let draft = vote.to_draft()
+    assert draft.kind == .PollResponse
+    assert draft.tags == nostr.Tags.from_rows([["e", id], ["response", "a"], ["response", "b"]])?
+    assert Response.parse(event_of(draft))? == vote
+    assert (try Response.parse(event_of(nostr.Draft { kind: .PollResponse }))) is .Err(.MissingTag { .. })
+}
+
+test "any poll survives the round trip" {
+    let words = ["", "a", "gga6cdnqj", "Yay or nay?"]
+    let relays = [nostr.RelayUrl.parse("wss://a.com")?, nostr.RelayUrl.parse("ws://b.onion/path")?]
+    verify.property(name: "nip88_round_trip", trials: 100) { mut t =>
+        let poll = Poll { question: words[t.pick(4)].clone() }
+        if t.pick(2) == 1 { poll.type = .MultipleChoice }
+        for _ in 0..t.uint_span(0, 4) { poll.choices.push(Poll.Choice { id: words[t.pick(4)].clone(), label: words[t.pick(4)].clone() }) }
+        for _ in 0..t.uint_span(0, 3) { poll.relays.push(relays[t.pick(2)].clone()) }
+        if t.pick(2) == 1 { poll.ends_at = .Some(nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000))) }
+        match try Poll.parse(event_of(poll.to_draft())) {
+            .Ok(back) => back == poll
+            .Err(_) => false
+        }
+    }
+}

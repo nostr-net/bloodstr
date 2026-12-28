@@ -1,0 +1,29 @@
+/// Uploads a file to a Blossom media server as a new user, lists, downloads and deletes it:
+/// `blood run examples.blossom.main -- http://localhost:3000 photo.png`.
+namespace examples.blossom
+
+pub fn main() fails { nostr.Error, nostr.blossom.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: examples.blossom.main -- SERVER FILE")
+            return
+        }
+        let server = nostr.Url.parse(args[0])?
+        let data = std.sys.Fs.read(args[1])?
+        let keys = nostr.Keys.generate()?
+        let user = keys.public_key()
+        provide { http.DnsLookup, nostr.Signer.Local(move keys) } {
+            // Without `Authorizer.Signed` nothing is signed, and servers refuse to store or delete.
+            provide { http_tls.Live(.None), nostr.blossom.Authorizer.Signed } {
+                let blob = nostr.blossom.upload(server, move data)?
+                std.sys.Stdio.write_out("uploaded ${blob.size} bytes to ${blob.url}\n")?
+                for stored in nostr.blossom.list(server, user)? { std.sys.Stdio.write_out("listed ${stored.sha256}\n")? }
+                let bytes = nostr.blossom.download(server, blob.sha256)?
+                std.sys.Stdio.write_out("downloaded ${bytes.len()} bytes with the same hash\n")?
+                nostr.blossom.delete(server, blob.sha256)?
+                std.sys.Stdio.write_out("deleted\n")?
+            }
+        }
+    }
+}

@@ -1,0 +1,15 @@
+/// A broad use of package `nostr` built for WebAssembly; `check.mjs` builds and runs it.
+Package {
+    name: "wasm_check"
+    entry: "wasm_check.main"
+    caps: [.Clock, .Random, .Stdio]
+    ffi: Ffi {
+        symbols: ["wasm_*"]
+        // `std.sys.Clock` and `std.sys.Random` import `__wasi_clock_time_get` and `getentropy`.
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [
+        Dep { name: "bip340" }
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+    ]
+}

@@ -1,0 +1,15 @@
+/// Signs a note with the NIP-07 extension of a browser. Open the printed address in the browser:
+/// `blood run examples.signer_proxy.main`
+namespace examples.signer_proxy
+
+pub fn main() fails { nostr.signer_proxy.Error, nostr.Signer.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        nostr.signer_proxy.run(timeout: std.time.seconds(120)) { proxy =>
+            std.sys.Stdio.write_out("open ${proxy.url()}\n")?
+            provide { nostr.signer_proxy.Signer(proxy) } {
+                let note = nostr.Signer.sign(.{ kind: .TextNote, content: "Signed in the browser" })?
+                std.sys.Stdio.write_out("${std.json.encode(note)}\n")?
+            }
+        }?
+    }
+}

@@ -1,0 +1,75 @@
+namespace negentropy
+
+/// The length of an id in bytes.
+const ID_LEN: u64 = 32
+/// The length of the fingerprint of a range in bytes.
+const FINGERPRINT_LEN: u64 = 16
+
+/// The id of an item, ordered byte by byte.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Id {
+    pub bytes: [u8; 32]
+}
+
+/// A timestamped id; items order by timestamp, then id.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct Item {
+    pub timestamp: u64
+    pub id: Id
+}
+
+/// The set one side brings to a reconciliation.
+pub struct Storage {
+    /// Sorted, without duplicates.
+    priv items: Vec<Item>
+}
+
+pub fn Storage.from_items(move items: Vec<Item>) -> Storage {
+    items.sort_unstable()
+    items.dedup()
+    Storage { items }
+}
+
+/// The number of distinct items.
+pub fn Storage.len(s: Storage) -> u64 { s.items.len() }
+
+pub fn Storage.is_empty(s: Storage) -> bool { s.items.is_empty() }
+
+/// The first index at or after `from` whose item is not below `item`.
+priv fn lower_bound(s: Storage, from: u64, item: Item) -> u64 {
+    let low = from
+    let high = s.items.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if s.items[mid] < item { low = mid + 1 } else { high = mid }
+    }
+    low
+}
+
+/// Adds an id to a sum modulo 2^256, ids and limbs read as little-endian numbers.
+@inline
+@overflow(wrap)
+priv fn add_id(mut sum: [u64; 4], id: Id) {
+    let carry: u64 = 0
+    for i in 0..4 {
+        let before = sum[i]
+        let added = before + std.bytes.load_u64_le(id.bytes, 8 * i)
+        let total = added + carry
+        carry = if added < before || total < added { 1 } else { 0 }
+        sum[i] = total
+    }
+}
+
+/// The digest of the items in `from..to`: SHA-256 of the sum of their ids and their number, cut to
+/// 16 bytes.
+priv fn fingerprint(s: Storage, from: u64, to: u64) -> [u8; 16] {
+    let sum: [u64; 4] = [0; 4]
+    for i in from..to { add_id(mut sum, s.items[i].id) }
+    let input = Vec.with_capacity<u8>(ID_LEN + 10)
+    for limb in sum { input.push_u64_le(limb) }
+    push_var_int(mut input, to - from)
+    let hash = std.crypto.sha256(input)
+    let out: [u8; 16] = [0; 16]
+    for i in 0..FINGERPRINT_LEN { out[i] = hash[i] }
+    out
+}

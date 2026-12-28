@@ -1,0 +1,17 @@
+/// Writes a profile with its relays as an `nprofile` and reads it back from a `nostr:` link.
+namespace examples.entities
+
+pub fn main() fails { nostr.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let profile = nostr.nip19.Profile {
+            pubkey: nostr.PublicKey.parse("npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6")?,
+            relays: [nostr.RelayUrl.parse("wss://nos.lol")?],
+        }
+        let link = nostr.nip21.format(.Profile(profile))?
+        std.sys.Stdio.write_out("$link\n")?
+
+        if nostr.nip21.parse(link)? is .Profile(found) {
+            for relay in found.relays { std.sys.Stdio.write_out("${found.pubkey} writes to $relay\n")? }
+        }
+    }
+}

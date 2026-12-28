@@ -1,0 +1,147 @@
+// Differential tests against libsecp256k1; its answers are in reference_tests.blood.
+namespace bip340
+
+// Message `i` of the reference data: the first `i % 100` bytes of four derived blocks.
+priv fn reference_msg(i: u64) -> Vec<u8> {
+    let msg: Vec<u8> = []
+    for j in 0..4 {
+        msg.push_bytes(derive("msg", i * 4 + j))
+    }
+    msg.truncate(i % 100)
+    msg
+}
+
+// Checks one reference line: public key, signature, verification and ECDH, plus the rejection
+// of a signature, message or key with one bit flipped.
+priv fn check_case(line: str, secret_bytes: [u8; 32], i: u64) fails { std.Malformed, Error } {
+    let f = line.split(" ")
+    let compressed = unhex(f[0])?
+    let sig = array64(unhex(f[1])?)
+    let keys = keys_of(secret_bytes)?
+    defer Keypair.wipe(move keys)
+    let public = array32(compressed[1..33])
+    assert keys.compressed_public_key() == compressed
+    assert keys.public_key() == public
+    assert keys.expose_secret() == secret_bytes
+    assert is_public_key(public)
+
+    let msg = reference_msg(i)
+    assert keys.sign(msg, derive("aux", i)) == sig
+    assert verify(public, msg, sig)
+
+    let bad = sig
+    bad[i % 64] ^= 1u8 << (i % 8).to_u8()
+    assert !verify(public, msg, bad)
+    let longer = reference_msg(i)
+    longer.push(0)
+    assert !verify(public, longer, sig)
+    let peer = keys_of(derive("peer", i))?
+    let other = peer.public_key()
+    peer.wipe()
+    assert !verify(other, msg, sig)
+
+    assert shared_x(keys, other)? == hex32(f[2])?
+}
+
+test "random keys match secp256k1" {
+    let i: u64 = 0
+    for line in REFERENCE_CASES.lines() {
+        if line.is_empty() { continue }
+        check_case(line, derive("sk", i), i)?
+        i += 1
+    }
+    assert i == 220
+}
+
+test "secret keys 1, 2, n - 2 and n - 1 match secp256k1" {
+    let n = unhex("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")?
+    let low = array32(n)
+    low[31] -= 2
+    let high = array32(n)
+    high[31] -= 1
+    let secrets: [[u8; 32]; 4] = [small32(1), small32(2), low, high]
+    let i: u64 = 0
+    for line in REFERENCE_EDGES.lines() {
+        if line.is_empty() { continue }
+        check_case(line, secrets[i], i)?
+        i += 1
+    }
+    assert i == 4
+}
+
+test "x coordinates on and off the curve match secp256k1" {
+    let keys = keys_of(small32(3))?
+    defer Keypair.wipe(move keys)
+    for i in 0..128 {
+        let x = derive("x", i)
+        let on = REFERENCE_ON_CURVE.byte(i) == '1'
+        assert is_public_key(x) == on
+        assert has_shared_x(keys, x) == on
+    }
+    for i in 0..64 {
+        assert is_public_key(small32(i.to_u8())) == (REFERENCE_SMALL_X.byte(i) == '1')
+    }
+}
+
+test "x coordinates not below p are rejected" {
+    let keys = keys_of(small32(3))?
+    defer Keypair.wipe(move keys)
+    let p = hex32("fffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2f")?
+    // p + 1 and 2^256 - 1; reduced mod p, p + 1 would be the valid x = 1.
+    let above = p
+    above[31] += 1
+    for x in [p, above, [0xffu8; 32]] {
+        assert !is_public_key(x)
+        assert !has_shared_x(keys, x)
+        assert !verify(x, "m", [0u8; 64])
+    }
+    assert is_public_key(small32(1))
+}
+
+test "secret keys outside 1..n-1 or of the wrong length are rejected" {
+    let n = hex32("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141")?
+    let above = n
+    above[31] += 1
+    for b in [small32(0), n, above, [0xffu8; 32]] {
+        assert !accepts_secret(b)
+    }
+    assert !accepts_secret([1u8; 31])
+    assert !accepts_secret([1u8; 33])
+    assert !accepts_secret([])
+}
+
+test "a duplicate signs like the original" {
+    let keys = keys_of(small32(5))?
+    let copy = keys.duplicate()
+    assert copy.expose_secret() == small32(5)
+    assert copy.sign("m", [0u8; 32]) == keys.sign("m", [0u8; 32])
+    keys.wipe()
+    copy.wipe()
+}
+
+priv fn accepts_secret(b: [u8]) -> bool {
+    match move (try Keypair.from_bytes(b)) {
+        .Ok(keys) => {
+            keys.wipe()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn shared_x(keys: Keypair, public_key: [u8; 32]) -> [u8; 32] fails { Error } {
+    let shared = keys.shared_secret(public_key)?
+    let out = array32(shared.expose_bytes())
+    shared.wipe()
+    out
+}
+
+priv fn has_shared_x(keys: Keypair, public_key: [u8; 32]) -> bool {
+    match move (try keys.shared_secret(public_key)) {
+        .Ok(shared) => {
+            shared.wipe()
+            true
+        }
+        .Err(_) => false
+    }
+}

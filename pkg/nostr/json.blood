@@ -1,0 +1,127 @@
+// Shared by the hand-written `std.Json` impls: events and messages are read in one pass with
+// their own scanner, so that a nested event is not scanned twice.
+//
+// Kernel: put_hex turns four bytes into eight hex digits with one 64-bit word.
+// Reference: pkg/nostr/json_tests.blood#reference_hex
+// Test: pkg/nostr/json_tests.blood#hex written a word at a time matches the reference at every length and byte value
+namespace nostr
+
+/// The failure for a value of the wrong shape at byte `at`.
+priv fn json_expected(at: u64, what: str) -> std.json.Bad {
+    std.json.Bad { at, field: .None, expected: what.clone(), found: .Other }
+}
+
+/// The failure for a required value that is not there.
+priv fn json_missing(what: str) -> std.json.Bad {
+    std.json.Bad { at: 0, field: .None, expected: what.clone(), found: .Missing }
+}
+
+/// The failure for an object that has the same key twice.
+priv fn json_duplicate(at: u64, key: str) -> std.json.Bad {
+    std.json.Bad { at, field: .Some(key.clone()), expected: "a unique key", found: .Str }
+}
+
+/// Writes `value` in decimal.
+@inline
+priv fn put_u64(mut out: [u8], mut at: u64, value: u64) {
+    let digits: [u8; 20] = [0; 20]
+    let n = std.text.write_decimal(mut digits, 0, value)
+    put_bytes(mut out, mut at, digits[0..n])
+}
+
+/// Writes `bytes` as they are.
+@inline
+priv fn put_bytes(mut out: [u8], mut at: u64, bytes: [u8]) {
+    let end = at + bytes.len()
+    if end <= out.len() { let _ = std.slice.copy_bytes(mut out[at..end], bytes) }
+    at = end
+}
+
+/// Writes `bytes` as a quoted lowercase hex string.
+priv fn put_hex(mut out: [u8], mut at: u64, bytes: [u8]) {
+    let end = at + bytes.len() * 2 + 2
+    if end <= out.len() {
+        out[at] = '"'
+        let w = at + 1
+        let i: u64 = 0
+        while i + 4 <= bytes.len() {
+            std.bytes.store_u64_le_slice(mut out, w, hex_word(std.bytes.load_u32_le(bytes, i)))
+            i += 4
+            w += 8
+        }
+        while i < bytes.len() {
+            out[w] = std.enc.hex_digit_lower((bytes[i] >> 4).to_u64())
+            out[w + 1] = std.enc.hex_digit_lower((bytes[i] & 15).to_u64())
+            i += 1
+            w += 2
+        }
+        out[w] = '"'
+    }
+    at = end
+}
+
+/// The eight hex digits of the four bytes of `word`, the first digit in the lowest byte.
+priv fn hex_word(word: u32) -> u64 {
+    // One byte in each 16-bit lane, then its high nibble below its low one.
+    let x = word.to_u64()
+    x = (x | (x << 16)) & 0x0000_FFFF_0000_FFFF
+    x = (x | (x << 8)) & 0x00FF_00FF_00FF_00FF
+    let nibbles = ((x >> 4) & 0x000F_000F_000F_000F) | ((x & 0x000F_000F_000F_000F) << 8)
+    // '0' + n, and 39 more for the digits from 'a'; no byte carries into the next.
+    let letters = ((nibbles + 0x0606_0606_0606_0606) >> 4) & 0x0101_0101_0101_0101
+    nibbles + 0x3030_3030_3030_3030 + letters * 39
+}
+
+/// Writes `,` unless this is the first member, then `"name":`.
+priv fn put_key(mut out: [u8], mut at: u64, name: str, mut first: bool) {
+    if !first { put_bytes(mut out, mut at, b",") }
+    first = false
+    std.json.put_str(mut out, mut at, name)
+    put_bytes(mut out, mut at, b":")
+}
+
+/// A parser over `bytes` that refuses unpaired surrogate escapes: replacing them would change
+/// the event ID.
+priv fn json_pull(bytes: [u8]) -> std.json.Pull from { bytes } { std.json.Pull.with_surrogates(bytes, .Reject) }
+
+/// Reads the value at `at`.
+priv fn json_value<T: std.Json>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 1)? }
+
+/// Reads the string at `at`.
+priv fn json_string(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    let p = json_pull(bytes[at..])
+    let text = p.read_str()?
+    at += p.offset()
+    text
+}
+
+/// Reads a string of exactly `out.len()` bytes of hex into `out`, without allocating.
+priv fn json_hex(bytes: [u8], mut at: u64, mut out: [u8]) fails { std.json.Bad } {
+    let p = json_pull(bytes[at..])
+    let raw = p.read_str_raw()?
+    if !decode_hex(raw, mut out) { fail json_expected(at, "a hex string") }
+    at += p.offset()
+}
+
+/// Moves `at` past whitespace and the byte `open`.
+priv fn json_open(bytes: [u8], mut at: u64, open: u8) fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len() || bytes[at] != open { fail json_expected(at, if open == '{' { "an object" } else { "an array" }) }
+    at += 1
+}
+
+/// Whether the object or array closed by `close` has another member, stepping over the comma
+/// before it unless it is the `first`. Consumes `close` otherwise.
+priv fn json_more(bytes: [u8], mut at: u64, close: u8, first: bool) -> bool fails { std.json.Bad } {
+    at = std.json.skip_ws(bytes, at)
+    if at >= bytes.len() { fail json_expected(at, "the rest of the value") }
+    if bytes[at] == close {
+        at += 1
+        return false
+    }
+    if !first {
+        if bytes[at] != ',' { fail json_expected(at, "`,`") }
+        at += 1
+    }
+    true
+}

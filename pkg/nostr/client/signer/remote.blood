@@ -1,0 +1,269 @@
+/// Signing with a key that lives in another program, reached through relays (NIP-46).
+namespace nostr.client
+
+/// Shows the user the page a remote signer asks them to visit before it answers (`auth_url`).
+pub shareable service AuthPrompt {
+    fn show(url: nostr.Url)
+}
+
+/// Lets the request wait without telling anyone; it times out if the signer keeps waiting.
+pub layer AuthPrompt.Ignore: AuthPrompt {
+    fn show(_url: nostr.Url) {}
+}
+
+/// Where a remote signer is and whether it knows this client already. Made by
+/// [[SignerPairing.from_bunker]], [[invite_signer]] or, from what an earlier run kept,
+/// [[SignerPairing.known]].
+pub linear enum SignerPairing {
+    /// The `bunker://` URI the signer handed out: the first request is `connect`, with its secret.
+    Bunker(nostr.nip46.BunkerUri)
+    /// A signer that accepted this client before: by [[invite_signer]], or in an earlier run.
+    Paired { signer: nostr.PublicKey, relays: Vec<nostr.RelayUrl> }
+}
+
+/// The first pairing with the signer that handed out this `bunker://` URI.
+pub fn SignerPairing.from_bunker(move uri: nostr.nip46.BunkerUri) -> SignerPairing { .Bunker(move uri) }
+
+/// A signer that accepted this client's keys before.
+pub fn SignerPairing.known(signer: nostr.PublicKey, move relays: Vec<nostr.RelayUrl>) -> SignerPairing {
+    .Paired { signer, relays }
+}
+
+/// The signer's key: what [[SignerPairing.known]] needs again, with the relays.
+pub fn SignerPairing.signer(p: SignerPairing) -> nostr.PublicKey {
+    match p { .Bunker(uri) => uri.signer, .Paired { signer, .. } => signer }
+}
+
+pub fn SignerPairing.relays(p: SignerPairing) -> Vec<nostr.RelayUrl> {
+    match p { .Bunker(uri) => uri.relays.clone(), .Paired { relays, .. } => relays.clone() }
+}
+
+pub struct RemoteSignerConfig {
+    /// How long each request may take, the user's approval included.
+    pub timeout: std.time.Duration = std.time.seconds(60)
+    /// Sent with `connect`, so that the signer can name this client to its user.
+    pub metadata: Option<nostr.nip46.Metadata> = .None
+    /// What this client intends to do, asked for with `connect`.
+    pub permissions: Vec<nostr.nip46.Permission> = []
+}
+
+pub struct InvitationConfig {
+    /// Where to listen for the signer and to reach it.
+    pub relays: Vec<nostr.RelayUrl>
+    /// What the signer shows its user about this client.
+    pub metadata: nostr.nip46.Metadata = nostr.nip46.Metadata {}
+    pub permissions: Vec<nostr.nip46.Permission> = []
+    /// How long the user may take to hand the URI to a signer.
+    pub timeout: std.time.Duration = std.time.seconds(120)
+}
+
+/// Invites a remote signer with a `nostrconnect://` URI: `show` hands it to the user, and the call
+/// waits for the signer that answers with its secret. The result opens [[RemoteSigner]] with the
+/// same `keys`, now and in later runs.
+///
+/// ```blood
+/// let pairing = nostr.client.invite_signer(keys, relays: [url]) { uri => show_qr_code(uri.to_uri()) }?
+/// provide { nostr.client.RemoteSigner(move pairing, move keys, .{}) } { publish_note()? }
+/// ```
+@inline
+pub fn invite_signer(keys: nostr.Keys, move config: InvitationConfig, show: nostr.nip46.ConnectUri -> ()) -> SignerPairing
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let secret = nostr.nip46.Secret.generate() catch { e => fail nostr.Signer.Error.Unavailable { reason: "$e" } }
+    let uri = nostr.nip46.ConnectUri.new(
+        keys.public_key(), config.relays.clone(), move secret, config.permissions.clone(), config.metadata.clone(),
+    )
+    defer uri.wipe()
+    // Listening before the URI is shown: the answer is not kept by relays.
+    let replies = nostr.Relays.subscribe([signer_filter(keys.public_key(), .None)], .Some(config.relays)) catch { e => fail relay_failed(e) }
+    defer replies.close()
+    show(uri)
+    let signer = awaited_signer(replies.id(), keys, uri.secret, config.timeout)?
+    .Paired { signer, relays: config.relays.clone() }
+}
+
+/// The author of the response that echoes the secret. `ack` is not enough: anyone on the relay
+/// could send it and become the signer.
+priv fn awaited_signer(subscription: u64, keys: nostr.Keys, secret: nostr.nip46.Secret, timeout: std.time.Duration) -> nostr.PublicKey
+    needs { nostr.Relays, std.sys.Clock } fails { nostr.Signer.Error } {
+    let deadline = std.sys.Clock.now().saturating_add(timeout.ns.to_u64())
+    loop {
+        let found = next_event(subscription, deadline) catch { e => fail relay_failed(e) }
+        let .Some(event) = move found else { fail .TimedOut }
+        let opened = try nostr.nip46.Reply.from_event(event, keys)
+        let .Ok(reply) = move opened else { continue }
+        if (reply.error ?? "").is_empty() && secret.confirms(reply) { return event.pubkey }
+    }
+}
+
+/// The signer of an open session.
+priv struct Remote {
+    signer: nostr.PublicKey
+    relays: Vec<nostr.RelayUrl>
+    timeout: std.time.Duration
+}
+
+priv struct Session {
+    remote: Remote
+    user: nostr.PublicKey
+}
+
+/// Signs and encrypts through a remote signer. `keys` identify this program to the signer; they are
+/// not the user's, and keeping them lets a later run pair without a new secret.
+///
+/// Opening it connects and asks for the user's public key. Requests may be made from several tasks
+/// at once.
+///
+/// ```blood
+/// let uri = nostr.nip46.BunkerUri.parse(text)?
+/// let keys = nostr.Keys.generate()?
+/// provide { nostr.client.RemoteSigner(.from_bunker(move uri), move keys, .{}) } {
+///     publish_note()?
+/// }
+/// ```
+pub layer RemoteSigner(move pairing: SignerPairing, move keys: nostr.Keys, move config: RemoteSignerConfig): nostr.Signer
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    // Linear values are not shareable between workers by themselves.
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_client_keys(move own)
+    let offered: std.sync.Mutex<SignerPairing> = std.sync.Mutex.new(move pairing)
+    defer drop_pairing(move offered)
+    let session: Session = open_session(offered, own, config)?
+
+    fn public_key() -> nostr.PublicKey { session.user }
+
+    fn sign(move draft: nostr.Draft) -> nostr.Event fails { nostr.Signer.Error } {
+        let created_at = draft.created_at ?? nostr.Timestamp.now()
+        let wanted = nostr.Draft { created_at: .Some(created_at), ..move draft }
+        let request: nostr.nip46.Request = .SignEvent { draft: wanted.clone(), author: .Some(session.user) }
+        let .Signed(event) = ask_session(session.remote, own, request)? else { fail .BadResponse }
+        // What comes back has to be what was asked for, validly signed by the user.
+        if event.pubkey != session.user || event.kind != wanted.kind || event.content != wanted.content
+            || event.tags != wanted.tags || event.created_at != created_at { fail .BadResponse }
+        event.verify() catch { _ => fail .BadResponse }
+        event
+    }
+
+    fn encrypt(recipient: nostr.PublicKey, plaintext: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        let request: nostr.nip46.Request = .Encrypt { cipher, peer: recipient, plaintext: plaintext.clone() }
+        let .Encrypted(payload) = ask_session(session.remote, own, request)? else { fail .BadResponse }
+        payload
+    }
+
+    fn decrypt(sender: nostr.PublicKey, payload: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        let request: nostr.nip46.Request = .Decrypt { cipher, peer: sender, payload: payload.clone() }
+        let .Decrypted(plaintext) = ask_session(session.remote, own, request)? else { fail .BadResponse }
+        plaintext
+    }
+}
+
+priv fn wipe_client_keys(move keys: std.sync.Mutex<nostr.Keys>) { keys.into_inner().wipe() }
+
+priv fn drop_pairing(move pairing: std.sync.Mutex<SignerPairing>) {
+    match move pairing.into_inner() {
+        .Bunker(uri) => uri.wipe()
+        .Paired { .. } => {}
+    }
+}
+
+priv fn open_session(pairing: std.sync.Mutex<SignerPairing>, keys: std.sync.Mutex<nostr.Keys>, config: RemoteSignerConfig) -> Session
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let remote = pairing.with { p =>
+        match p {
+            .Bunker(uri) => Remote { signer: uri.signer, relays: uri.relays.clone(), timeout: config.timeout }
+            .Paired { signer, relays } => Remote { signer, relays: relays.clone(), timeout: config.timeout }
+        }
+    }
+    let mine = keys.with { k => k.duplicate() }
+    defer mine.wipe()
+    let offered: Option<nostr.nip46.BunkerUri> = pairing.with { p =>
+        match p {
+            .Bunker(uri) => .Some(uri.duplicate())
+            .Paired { .. } => .None
+        }
+    }
+    if move offered is .Some(uri) { connect(remote, mine, uri, config)? }
+    let .PublicKey(user) = ask(remote, mine, .GetPublicKey)? else { fail .BadResponse }
+    Session { remote, user }
+}
+
+/// The `connect` request of a `bunker://` URI.
+priv fn connect(remote: Remote, keys: nostr.Keys, move uri: nostr.nip46.BunkerUri, config: RemoteSignerConfig)
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    defer uri.wipe()
+    let request: nostr.nip46.Request = .Connect {
+        signer: uri.signer, permissions: config.permissions.clone(), metadata: config.metadata.clone(),
+    }
+    let call = request.to_call(fresh_id()?)
+    if uri.secret is .Some(secret) { secret.add_to(mut call) }
+    let reply = call_signer(remote, keys, call, .Connect)?
+    // As in `Reply.response`, an empty `error` is none.
+    if reply.error is .Some(reason) && !reason.is_empty() { fail .Rejected { reason: reason.clone() } }
+    // `ack` and the echoed secret both accept.
+    let echoed = match uri.secret { .Some(secret) => secret.confirms(reply), .None => false }
+    if !(echoed || (reply.result is .Some(result) && result == "ack")) { fail .BadResponse }
+}
+
+priv fn fresh_id() -> str needs { std.sys.Random } fails { nostr.Signer.Error } {
+    nostr.nip46.request_id() catch { e => fail nostr.Signer.Error.Unavailable { reason: "$e" } }
+}
+
+/// [[ask]] with a copy of the client keys of an open session, which several tasks may use.
+priv fn ask_session(remote: Remote, keys: std.sync.Mutex<nostr.Keys>, move request: nostr.nip46.Request) -> nostr.nip46.Response
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let mine = keys.with { k => k.duplicate() }
+    defer mine.wipe()
+    ask(remote, mine, move request)?
+}
+
+/// Sends one request and reads the signer's answer to it.
+priv fn ask(remote: Remote, keys: nostr.Keys, move request: nostr.nip46.Request) -> nostr.nip46.Response
+    needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let method = request.method()
+    let call = request.to_call(fresh_id()?)
+    let reply = call_signer(remote, keys, call, method)?
+    match move try reply.response(method) {
+        .Ok(response) => match move response {
+            .Failed(reason) => fail .Rejected { reason }
+            other => other
+        }
+        .Err(_) => fail .BadResponse
+    }
+}
+
+/// Publishes the call and waits for the reply with its id, passing `auth_url` replies to
+/// [[AuthPrompt]] on the way.
+priv fn call_signer(remote: Remote, keys: nostr.Keys, call: nostr.nip46.Call, method: nostr.nip46.Method)
+    -> nostr.nip46.Reply needs { nostr.Relays, AuthPrompt, std.sys.Clock, std.sys.Random } fails { nostr.Signer.Error } {
+    let event = call.to_event(keys, remote.signer) catch { e => fail nostr.Signer.Error.Unavailable { reason: "$e" } }
+    // Listening before the request goes out: responses are ephemeral.
+    let replies = nostr.Relays.subscribe([signer_filter(keys.public_key(), .Some(remote.signer))], .Some(remote.relays)) catch { e => fail relay_failed(e) }
+    defer replies.close()
+    let receipt = nostr.Relays.publish(event, .Some(remote.relays)) catch { e => fail relay_failed(e) }
+    if !may_have_arrived(receipt) { fail nostr.Signer.Error.Unavailable { reason: "no relay took the request" } }
+    let deadline = std.sys.Clock.now().saturating_add(remote.timeout.ns.to_u64())
+    loop {
+        let found = next_event(replies.id(), deadline) catch { e => fail relay_failed(e) }
+        let .Some(received) = move found else { fail nostr.Signer.Error.TimedOut }
+        // Whatever else arrives on this address is not an answer.
+        if received.pubkey != remote.signer { continue }
+        let opened = try nostr.nip46.Reply.from_event(received, keys)
+        let .Ok(reply) = move opened else { continue }
+        if reply.id != call.id { continue }
+        if (try reply.response(method)) is .Ok(.AuthUrl(url)) {
+            if url.scheme() != "http" && url.scheme() != "https" { fail nostr.Signer.Error.BadResponse }
+            AuthPrompt.show(url)
+            continue
+        }
+        return reply
+    }
+}
+
+priv fn relay_failed(e: nostr.Relays.Error) -> nostr.Signer.Error { .Unavailable { reason: "$e" } }
+
+/// Subscribes to the NIP-46 messages addressed to the keys, from one author if given.
+priv fn signer_filter(me: nostr.PublicKey, author: Option<nostr.PublicKey>) -> nostr.Filter {
+    let filter = nostr.Filter { kinds: .Some([.NostrConnect]), limit: .Some(0) }
+    if author is .Some(signer) { filter.authors = .Some([signer]) }
+    filter.insert_tag(nostr.TagLetter.P, me.to_hex())
+    filter
+}

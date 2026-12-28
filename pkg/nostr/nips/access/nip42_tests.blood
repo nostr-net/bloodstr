@@ -1,0 +1,47 @@
+namespace nostr.nip42
+
+/// The draft as an event; `answers` reads neither the ID nor the signature.
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "the answer tags the challenge and the relay" {
+    let draft = auth(nostr.RelayUrl.parse("wss://relay.damus.io")?, "1234567890")
+    assert draft.kind == .Authentication
+    assert draft.content.is_empty()
+    assert draft.tags == nostr.Tags.from_rows([["challenge", "1234567890"], ["relay", "wss://relay.damus.io"]])?
+}
+
+test "an answer is for one relay and one challenge" {
+    let relay = nostr.RelayUrl.parse("wss://relay.damus.io")?
+    assert answers(event_of(auth(relay, "1234567890")), relay, "1234567890")
+    assert answers(event_of(auth(nostr.RelayUrl.parse("wss://relay.damus.io/")?, "1234567890")), relay, "1234567890")
+    assert !answers(event_of(auth(relay, "abcd")), relay, "1234567890")
+    assert !answers(event_of(auth(nostr.RelayUrl.parse("wss://example.com")?, "1234567890")), relay, "1234567890")
+}
+
+test "another kind or tags without a value answer nothing" {
+    let relay = nostr.RelayUrl.parse("wss://relay.damus.io")?
+    let note = auth(relay, "c")
+    note.kind = .TextNote
+    assert !answers(event_of(note), relay, "c")
+    let bare = nostr.Draft { kind: .Authentication, tags: nostr.Tags.from_rows([["challenge"], ["relay", "x"], ["other", "c"]])? }
+    assert !answers(event_of(bare), relay, "c")
+}
+
+test "any challenge is answered and no other one" {
+    let relay = nostr.RelayUrl.parse("wss://relay.damus.io")?
+    verify.property(name: "nip42_challenge", trials: 200) { mut t =>
+        let challenge = t.utf8(32)
+        let event = event_of(auth(relay, challenge))
+        answers(event, relay, challenge) && !answers(event, relay, "${challenge}x")
+    }
+}

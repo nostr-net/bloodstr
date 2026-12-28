@@ -1,0 +1,199 @@
+/// The reconciliation with one relay as a state machine without I/O: what the relay sends and the
+/// time go in; what to send, store and ask for comes out. `sync.blood` carries it out. Times are
+/// nanoseconds of `std.sys.Clock`.
+namespace nostr.client
+
+/// The largest `NEG-MSG` payload, in bytes.
+priv const FRAME_LIMIT: u64 = 60_000
+/// `NEG-MSG`s one relay gets to finish a reconciliation in: enough for millions of differences.
+priv const MAX_ROUNDS: u64 = 10_000
+/// Uploads under way at most.
+priv const UPLOADS: u64 = 100
+/// Events asked for in one request.
+priv const DOWNLOAD_BATCH: u64 = 100
+
+/// Where an event stands that a sync fetches. One map over all the relays of the sync, so that an
+/// event is asked of one relay at a time and of no other once it arrived.
+@derive(Copy, Eq)
+priv enum Fetch {
+    Asked
+    Arrived
+}
+
+priv struct Side {
+    session: negentropy.Initiator
+    /// What a fetched event has to match; NIP-50 `search` is left to the relay.
+    matcher: nostr.Filter.Matcher
+    direction: SyncDirection
+    /// The longest silence accepted while something is expected of the relay.
+    idle: u64
+    deadline: u64 = 0
+    rounds: u64 = 0
+    /// The relay has answered with a `NEG-MSG`: it speaks NIP-77.
+    supported: bool = false
+    reconciled: bool = false
+    /// Nothing more happens with this relay: it is through, or failed.
+    over: bool = false
+    /// What the reconciliation has named already.
+    named: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    /// Only the store has them, and they are not published yet.
+    have: Vec<nostr.EventId> = []
+    uploading: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    /// Only the relay has them, and they are not asked for yet.
+    need: Vec<nostr.EventId> = []
+    /// Of those, the ones another relay is asked for right now.
+    deferred: Vec<nostr.EventId> = []
+    downloading: bool = false
+    /// The events of the running download that have not arrived.
+    missing: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+}
+
+/// What one `NEG-MSG` of the relay brought.
+priv struct Round {
+    /// Newly found: only the store has them.
+    local: Vec<nostr.EventId> = []
+    /// Newly found: only the relay has them.
+    remote: Vec<nostr.EventId> = []
+    /// The payload that continues the reconciliation; `.None` once it is complete.
+    reply: Option<str> = .None
+}
+
+priv fn new_side(move items: Vec<negentropy.Item>, filter: nostr.Filter, direction: SyncDirection, idle: u64) -> Side {
+    let session = negentropy.Initiator.new(negentropy.Storage.from_items(move items), .Some(FRAME_LIMIT)) catch {
+        negentropy.Error.FrameLimitTooSmall { .. } => assert false
+        _ => assert false
+    }
+    let checked = filter.clone()
+    checked.search = .None
+    Side { session: move session, matcher: checked.matcher(), direction, idle }
+}
+
+/// The payload of the `NEG-OPEN`. The relay has `patience` to show that it speaks NIP-77.
+priv fn open_side(mut s: Side, now: u64, patience: u64) -> str {
+    s.deadline = now.saturating_add(patience)
+    std.enc.hex_str(s.session.initiate().view_of())
+}
+
+priv fn side_progressed(mut s: Side, now: u64) { s.deadline = now.saturating_add(s.idle) }
+
+priv fn broken(message: str) -> nostr.Relays.Refusal { .Rejected { prefix: .None, message: message.clone() } }
+
+/// Takes the payload of a `NEG-MSG`; `.None` when no reconciliation is running.
+priv fn take_neg_msg(mut s: Side, message: str, now: u64) -> Option<Round> fails { nostr.Relays.Refusal } {
+    if s.over || s.reconciled { return .None }
+    s.rounds += 1
+    if s.rounds > MAX_ROUNDS { fail broken("the reconciliation does not end") }
+    let decoded: Option<Vec<u8>> = try std.enc.hex_decode_vec(message)
+    let .Some(bytes) = move decoded else { fail broken("the NEG-MSG is not hex") }
+    let difference = negentropy.Difference {}
+    let next: Option<Vec<u8>> = s.session.reconcile(bytes.view_of(), mut difference) catch { e => fail broken("$e") }
+    s.supported = true
+    side_progressed(mut s, now)
+    let round = Round {}
+    for found in difference.have {
+        let id = nostr.EventId { bytes: found.bytes }
+        if s.named.contains(id) { continue }
+        s.named.insert(id, ())
+        round.local.push(id)
+        if s.direction is .Up | .Both { s.have.push(id) }
+    }
+    for found in difference.need {
+        let id = nostr.EventId { bytes: found.bytes }
+        if s.named.contains(id) { continue }
+        s.named.insert(id, ())
+        round.remote.push(id)
+        if s.direction is .Down | .Both { s.need.push(id) }
+    }
+    match next {
+        .Some(payload) => round.reply = .Some(std.enc.hex_str(payload.view_of()))
+        .None => s.reconciled = true
+    }
+    .Some(move round)
+}
+
+/// The next event to publish, unless enough are under way. The caller reports it with
+/// [[upload_queued]] once it is queued.
+priv fn take_upload(mut s: Side) -> Option<nostr.EventId> {
+    if s.over || s.uploading.len() >= UPLOADS { return .None }
+    (try s.have.pop()).ok()
+}
+
+priv fn upload_queued(mut s: Side, id: nostr.EventId, now: u64) {
+    s.uploading.insert(id, ())
+    side_progressed(mut s, now)
+}
+
+/// Whether an `OK` answers one of the uploads.
+priv fn take_ok(mut s: Side, id: nostr.EventId, now: u64) -> bool {
+    if s.over || s.uploading.remove(id) is .None { return false }
+    side_progressed(mut s, now)
+    true
+}
+
+/// The IDs to ask the relay for next, one batch at a time.
+priv fn take_batch(mut s: Side, mut fetches: std.BTreeMap<nostr.EventId, Fetch>, now: u64) -> Option<Vec<nostr.EventId>> {
+    if s.over || s.downloading { return .None }
+    // Those another relay was asked for are looked at first: its download may be over.
+    while (try s.deferred.pop()) is .Ok(id) { s.need.push(id) }
+    let ids: Vec<nostr.EventId> = []
+    while ids.len() < DOWNLOAD_BATCH {
+        let .Ok(id) = try s.need.pop() else { break }
+        match fetches.get_cloned(id) {
+            .Some(.Arrived) => {}
+            .Some(.Asked) => s.deferred.push(id)
+            .None => {
+                fetches.insert(id, .Asked)
+                s.missing.insert(id, ())
+                ids.push(id)
+            }
+        }
+    }
+    if ids.is_empty() { return .None }
+    s.downloading = true
+    side_progressed(mut s, now)
+    .Some(move ids)
+}
+
+/// Whether `event` is one the running download waits for. Only such an event may be stored.
+priv fn take_fetched(mut s: Side, event: nostr.Event, mut fetches: std.BTreeMap<nostr.EventId, Fetch>, now: u64) -> bool {
+    if s.over || !s.missing.contains(event.id) || !s.matcher.matches(event) { return false }
+    s.missing.remove(event.id)
+    fetches.insert(event.id, .Arrived)
+    side_progressed(mut s, now)
+    true
+}
+
+/// Ends the running download; the events that did not arrive are free for other relays.
+priv fn end_batch(mut s: Side, mut fetches: std.BTreeMap<nostr.EventId, Fetch>, now: u64) -> Vec<nostr.EventId> {
+    let undelivered: Vec<nostr.EventId> = [id for id in s.missing.keys_cloned()]
+    for id in undelivered { fetches.remove(id) }
+    s.missing.clear()
+    s.downloading = false
+    side_progressed(mut s, now)
+    undelivered
+}
+
+/// Gives the relay up.
+priv fn abandon_side(mut s: Side, mut fetches: std.BTreeMap<nostr.EventId, Fetch>) {
+    for id in s.missing.keys_cloned() { fetches.remove(id) }
+    s.over = true
+}
+
+/// Whether everything the relay was part of has happened.
+priv fn side_done(s: Side) -> bool {
+    s.reconciled && s.have.is_empty() && s.uploading.len() == 0 && s.need.is_empty() && s.deferred.is_empty() && !s.downloading
+}
+
+/// Until when the relay may stay silent; `.None` while nothing is expected of it.
+priv fn side_due(s: Side) -> Option<u64> {
+    if s.over || (s.reconciled && s.uploading.len() == 0 && !s.downloading) { return .None }
+    .Some(s.deadline)
+}
+
+/// Whether a `NOTICE` is how a relay without NIP-77 answers `NEG-OPEN`.
+priv fn refused_by(s: Side, notice: str) -> bool {
+    if s.supported { return false }
+    if notice == "ERROR: negentropy error: negentropy query missing elements" { return true }
+    notice.contains("bad msg")
+        && (notice.contains("unknown cmd") || notice.contains("negentropy") || notice.contains("NEG-"))
+}

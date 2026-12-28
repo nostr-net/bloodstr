@@ -1,0 +1,76 @@
+/// NIP-51: lists and sets, with public and private entries.
+///
+/// A list with public entries only is a plain `nostr.Draft` of its kind and tags; reading them
+/// needs `event.tags` only.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/51.md>
+namespace nostr.nip51
+
+/// A list or set of any kind. The entries are tags, in the order they were added.
+@derive(Eq, Show)
+pub struct List {
+    pub kind: nostr.Kind
+    /// The tags of the event, a set's `d`, `title`, `image` and `description` among them.
+    pub public: nostr.Tags = nostr.Tags.new()
+    /// Entries only the author can read: encrypted to the author's own key in the content.
+    pub private: nostr.Tags = nostr.Tags.new()
+}
+
+/// Encrypts the private entries with NIP-44; without any, the content stays empty.
+pub fn List.to_draft(list: List) -> nostr.Draft needs { nostr.Signer } fails { nostr.Signer.Error } {
+    let content = ""
+    if !list.private.is_empty() {
+        content = nostr.Signer.encrypt(nostr.Signer.public_key()?, std.json.encode(list.private), .Nip44)?
+    }
+    nostr.Draft { kind: list.kind, content, tags: list.public.clone() }
+}
+
+/// Reads a list of the signer's user and decrypts its private entries, NIP-44 or the older NIP-04.
+pub fn List.parse(event: nostr.Event) -> List needs { nostr.Signer } fails { nostr.Signer.Error, std.json.Bad } {
+    let list = List { kind: event.kind, public: event.tags.clone() }
+    if !event.content.is_empty() {
+        let cipher: nostr.Cipher = if event.content.contains("?iv=") { .Nip04 } else { .Nip44 }
+        let plaintext = nostr.Signer.decrypt(event.pubkey, event.content, cipher)?
+        list.private = std.json.decode<nostr.Tags>(plaintext)?
+    }
+    list
+}
+
+/// The entries that are no `p`, `e`, `a` or `d` tag of NIP-01.
+@derive(Eq, Hash, Show)
+pub enum Tag {
+    /// `t`, written in lowercase.
+    Hashtag(str)
+    /// `relay`
+    Relay(nostr.RelayUrl)
+    /// `word`: a muted word, in lowercase.
+    Word(str)
+}
+
+pub fn Tag.parse(tag: nostr.Tag) -> Tag fails { nostr.Error } {
+    match tag.name() {
+        "t" => .Hashtag(tag.field(1)?.to_owned())
+        "relay" => .Relay(tag.relay_url(1)?)
+        "word" => .Word(tag.field(1)?.to_owned())
+        _ => fail nostr.Error.UnknownTag { name: tag.name().to_owned() }
+    }
+}
+
+impl nostr.ToTag for Tag {
+    fn write_tag(x: Tag, mut w: nostr.Tag.Writer) {
+        match x {
+            .Hashtag(hashtag) => {
+                w.push("t")
+                w.push(unicode.lowercase(hashtag))
+            }
+            .Relay(relay) => {
+                w.push("relay")
+                w.push(relay.as_str())
+            }
+            .Word(word) => {
+                w.push("word")
+                w.push(word)
+            }
+        }
+    }
+}

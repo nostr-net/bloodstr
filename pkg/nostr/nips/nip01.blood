@@ -1,0 +1,64 @@
+/// NIP-01: the tags of the base protocol.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/01.md>
+namespace nostr.nip01
+
+/// The `a`, `e`, `d` and `p` tags.
+@derive(Eq, Hash, Show)
+pub enum Tag {
+    /// `a`
+    Address { address: nostr.Address, relay: Option<nostr.RelayUrl> }
+    /// `e`
+    Event { id: nostr.EventId, relay: Option<nostr.RelayUrl>, author: Option<nostr.PublicKey> }
+    /// `d`
+    Identifier(str)
+    /// `p`
+    PublicKey { pubkey: nostr.PublicKey, relay: Option<nostr.RelayUrl> }
+}
+
+pub fn Tag.parse(tag: nostr.Tag) -> Tag fails { nostr.Error } {
+    match tag.name() {
+        "a" => .Address { address: tag.address(1)?, relay: tag.optional_relay_url(2)? }
+        "e" => .Event { id: tag.event_id(1)?, relay: tag.optional_relay_url(2)?, author: tag.optional_public_key(3)? }
+        "d" => .Identifier(tag.field(1)?.to_owned())
+        "p" => .PublicKey { pubkey: tag.public_key(1)?, relay: tag.optional_relay_url(2)? }
+        _ => fail nostr.Error.UnknownTag { name: tag.name().to_owned() }
+    }
+}
+
+impl nostr.ToTag for Tag {
+    fn write_tag(x: Tag, mut w: nostr.Tag.Writer) {
+        match x {
+            .Address { address, relay } => write_address_tag(mut w, "a", address, relay)
+            .Event { id, relay, author } => write_event_tag(mut w, "e", id, relay, author)
+            .Identifier(identifier) => {
+                w.push("d")
+                w.push(identifier)
+            }
+            .PublicKey { pubkey, relay } => write_public_key_tag(mut w, "p", pubkey, relay)
+        }
+    }
+}
+
+/// Writes `[name, address, relay?]`, the shape of `a` and `A`.
+pub fn write_address_tag(mut w: nostr.Tag.Writer, name: str, address: nostr.Address, relay: Option<nostr.RelayUrl>) {
+    w.push(name)
+    w.push("$address")
+    if relay is .Some(url) { w.push(url.as_str()) }
+}
+
+/// Writes `[name, id, relay?, author?]`, the shape of `e` and `E`. An author without a relay
+/// leaves the relay field empty.
+pub fn write_event_tag(mut w: nostr.Tag.Writer, name: str, id: nostr.EventId, relay: Option<nostr.RelayUrl>, author: Option<nostr.PublicKey>) {
+    w.push(name)
+    w.push_hex(id.bytes)
+    if relay is .Some(url) { w.push(url.as_str()) } else if author.is_some() { w.push("") }
+    if author is .Some(key) { w.push_hex(key.bytes) }
+}
+
+/// Writes `[name, pubkey, relay?]`, the shape of `p` and `P`.
+pub fn write_public_key_tag(mut w: nostr.Tag.Writer, name: str, pubkey: nostr.PublicKey, relay: Option<nostr.RelayUrl>) {
+    w.push(name)
+    w.push_hex(pubkey.bytes)
+    if relay is .Some(url) { w.push(url.as_str()) }
+}

@@ -1,0 +1,145 @@
+/// NIP-58: badges.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/58.md>
+namespace nostr.nip58
+
+/// The `d` tag of the kind 30008 events that showed badges before kind 10008.
+priv const DEPRECATED_PROFILE: str = "profile_badges"
+
+/// The picture of a badge.
+@derive(Eq, Hash, Show)
+pub struct Picture {
+    pub url: nostr.Url
+    pub dimensions: Option<nostr.image.Dimensions> = .None
+}
+
+/// A badge an issuer offers (kind 30009).
+@derive(Eq, Show)
+pub struct Definition {
+    /// Unique among the issuer's badges, such as `bravery`.
+    pub identifier: str
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub image: Option<Picture> = .None
+    pub thumbnails: Vec<Picture> = []
+}
+
+pub fn Definition.to_draft(d: Definition) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["d", d.identifier])
+    if d.name is .Some(name) { tags.push_row(["name", name]) }
+    if d.description is .Some(description) { tags.push_row(["description", description]) }
+    if d.image is .Some(image) { push_picture(mut tags, "image", image) }
+    for thumbnail in d.thumbnails { push_picture(mut tags, "thumb", thumbnail) }
+    nostr.Draft { kind: .BadgeDefinition, tags }
+}
+
+priv fn push_picture(mut tags: nostr.Tags, name: str, picture: Picture) {
+    if picture.dimensions is .Some(size) {
+        let dimensions = "$size"
+        tags.push_row([name, picture.url.as_str(), dimensions])
+    } else {
+        tags.push_row([name, picture.url.as_str()])
+    }
+}
+
+/// Reads a definition; pictures that do not parse are skipped.
+pub fn Definition.parse(event: nostr.Event) -> Definition fails { nostr.Error } {
+    if event.kind != .BadgeDefinition { fail nostr.Error.WrongKind { expected: .BadgeDefinition, found: event.kind } }
+    let .Some(identifier) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let definition = Definition {
+        identifier: identifier.to_owned(),
+        name: event.tags.value("name").map { move name => name.to_owned() },
+        description: event.tags.value("description").map { move description => description.to_owned() },
+    }
+    if event.tags.find("image") is .Some(tag) { definition.image = picture(tag) }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "thumb" { continue }
+        if picture(tag) is .Some(thumbnail) { definition.thumbnails.push(thumbnail.clone()) }
+    }
+    definition
+}
+
+priv fn picture(tag: nostr.Tag) -> Option<Picture> {
+    let url = (try nostr.Url.parse(tag.value() ?? "")).ok()?
+    let dimensions: Option<nostr.image.Dimensions> = match tag.optional(2) {
+        .Some(size) => (try nostr.image.Dimensions.parse(size)).ok()
+        .None => .None
+    }
+    .Some(Picture { url, dimensions })
+}
+
+/// An issuer giving a badge to users (kind 8).
+@derive(Eq, Show)
+pub struct Award {
+    /// The address of the badge's definition.
+    pub definition: nostr.Address
+    pub recipients: Vec<nostr.PublicKey>
+}
+
+pub fn Award.to_draft(a: Award) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push(a.definition.clone())
+    for recipient in a.recipients { tags.push(recipient) }
+    nostr.Draft { kind: .BadgeAward, tags }
+}
+
+pub fn Award.parse(event: nostr.Event) -> Award fails { nostr.Error } {
+    if event.kind != .BadgeAward { fail nostr.Error.WrongKind { expected: .BadgeAward, found: event.kind } }
+    let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
+    let definition = tag.address(1) catch { _ => fail nostr.Error.InvalidTag { name: "a" } }
+    Award { definition, recipients: event.tags.public_keys() }
+}
+
+/// A badge a user chose to show: its definition and the award that gave it.
+@derive(Eq, Hash, Show)
+pub struct Badge {
+    pub definition: nostr.Address
+    pub definition_relay: Option<nostr.RelayUrl> = .None
+    pub award: nostr.EventId
+    pub award_relay: Option<nostr.RelayUrl> = .None
+}
+
+/// The badge an award gives `recipient`, if it is an award naming them.
+pub fn Badge.from_award(event: nostr.Event, recipient: nostr.PublicKey) -> Option<Badge> {
+    if event.kind != .BadgeAward || !event.tags.public_keys().contains(recipient) { return .None }
+    let tag = event.tags.find("a")?
+    let definition = (try tag.address(1)).ok()?
+    let definition_relay: Option<nostr.RelayUrl> = (try tag.relay_url(2)).ok()
+    .Some(Badge { definition: definition.clone(), definition_relay, award: event.id })
+}
+
+/// The badges on a user's profile, in the order to show them (kind 10008).
+@derive(Eq, Show)
+pub struct Profile {
+    pub badges: Vec<Badge> = []
+}
+
+pub fn Profile.to_draft(p: Profile) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for badge in p.badges {
+        tags.push(nostr.nip01.Tag.Address { address: badge.definition.clone(), relay: badge.definition_relay.clone() })
+        tags.push(nostr.nip01.Tag.Event { id: badge.award, relay: badge.award_relay.clone(), author: .None })
+    }
+    nostr.Draft { kind: .ProfileBadges, tags }
+}
+
+/// Reads the pairs of consecutive `a` and `e` tags; one without the other is ignored. Also takes
+/// the deprecated form, a kind 30008 event named `profile_badges`.
+pub fn Profile.parse(event: nostr.Event) -> Profile fails { nostr.Error } {
+    let deprecated = event.kind == .BadgeSet && (event.tags.identifier() ?? "") == DEPRECATED_PROFILE
+    if event.kind != .ProfileBadges && !deprecated { fail nostr.Error.WrongKind { expected: .ProfileBadges, found: event.kind } }
+    let profile = Profile {}
+    for i in 1..event.tags.len() {
+        let first = event.tags.at(i - 1)
+        let second = event.tags.at(i)
+        if first.name() != "a" || second.name() != "e" { continue }
+        let .Ok(definition) = move (try first.address(1)) else { continue }
+        let .Ok(award) = (try second.event_id(1)) else { continue }
+        let definition_relay: Option<nostr.RelayUrl> = (try first.relay_url(2)).ok()
+        let award_relay: Option<nostr.RelayUrl> = (try second.relay_url(2)).ok()
+        profile.badges.push(Badge { definition, definition_relay, award, award_relay })
+    }
+    profile
+}

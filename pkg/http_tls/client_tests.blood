@@ -1,0 +1,487 @@
+/// The layer against servers on `std.sim`'s virtual network: scripted HTTP/1.1 bytes, a
+/// `pkg/tls` TLS 1.3 server, and a server that turns TLS 1.3 away.
+namespace http_tls
+
+/// The network, clock and randomness of one test, without a socket of the host.
+priv bundle Sim = {
+    std.sim.SimTapeStore,
+    std.sim.SimClockStore,
+    std.sim.SimNetStore,
+    std.sim.NetEnv,
+    std.sim.SimRandom,
+    std.sys.Dns.Memory,
+    std.sys.TlsRoots.Empty,
+}
+
+priv const DAY_NS: i64 = 86_400_000_000_000
+
+/// A non-blocking listener, so that a server task lets the others run while it waits.
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    match try std.sys.Net.set_nonblocking(listener, true) {
+        .Ok(_) => listener,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move listener)
+            fail e
+        }
+    }
+}
+
+priv fn wait_readable(fd: std.os.BorrowedFd) needs { std.sys.Poll } {
+    match try wait_ready(fd, .Readable, .None, .Connect) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn accept(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    wait_readable(listener.borrow())
+    let conn = std.sys.Net.accept(listener)?
+    match try std.sys.Net.set_nonblocking(conn, true) {
+        .Ok(_) => conn,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move conn)
+            fail e
+        }
+    }
+}
+
+/// Appends what arrives next, waiting for it; `0` at the end of the stream.
+priv fn receive(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        match try std.sys.Net.recv(fd, mut into) {
+            .Ok(n) => return n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { return 0 }
+                wait_readable(fd.borrow())
+            }
+        }
+    }
+}
+
+/// Reads one request: its head and, by `Content-Length`, its body.
+priv fn read_request(fd: std.os.Fd) -> str needs { std.sys.Net, std.sys.Poll } {
+    let got = std.bytes.Bytes.new()
+    loop {
+        let text: str = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n") {
+            let head_len: u64 = (text.find("\r\n\r\n") ?? 0) + 4
+            let body_len: u64 = 0
+            for line in text.split("\r\n") {
+                if line.starts_with("Content-Length: ") { body_len = std.num.parse_u64(line[16..line.len()]) ?? 0 }
+            }
+            if text.len() >= head_len + body_len { return text }
+        }
+        if receive(fd, mut got) == 0 { return text }
+    }
+}
+
+/// Answers one connection per entry of `replies`, sending each in pieces of `piece` bytes, and
+/// returns the requests received.
+priv fn serve(listener: std.os.Fd, replies: Vec<str>, piece: u64) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+    let requests: Vec<str> = []
+    for reply in replies {
+        let conn: std.os.Fd = try { accept(listener)? } catch { std.sys.IoError { .. } => return requests }
+        requests.push(read_request(conn))
+        let bytes: [u8] = reply
+        loop (at: u64 = 0) {
+            if at >= bytes.len { break }
+            let n: u64 = if bytes.len - at < piece { bytes.len - at } else { piece }
+            try { std.sys.Net.send(conn, bytes[at..at + n])? } catch { std.sys.IoError { .. } => break }
+            continue(at + n)
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    requests
+}
+
+/// What a request came to, in one line.
+priv fn outcome(req: http.ClientRequest) -> str needs { http.Client } {
+    try {
+        let r = http.Client.execute(req)?
+        "${r.status} ${std.text.from_utf8_lossy(r.body.view_of())}"
+    } catch {
+        http.ClientError.Request { kind, .. } => "request $kind"
+        http.ClientError.Response { kind, .. } => "response $kind"
+    }
+}
+
+/// Runs `req` through the layer and redirects against a server scripted with `replies`.
+priv fn against(replies: Vec<str>, piece: u64, path: str, move req: http.ClientRequest) -> (str, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener: std.os.Fd = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    req.url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}$path"
+    let result: str = ""
+    let seen: Vec<str> = []
+    scope {
+        let server: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { serve(listener, replies, piece) }
+        provide { Live(.Some(tls.TrustStore.new())) } {
+            provide { http.Client.Redirects(http.RedirectConfig {}) } {
+                result = outcome(req)
+            }
+        }
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    (result, seen)
+}
+
+priv fn get() -> http.ClientRequest { http.ClientRequest.get("") }
+
+test "bodies are delimited by length, chunks or the end of the connection" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let sized = against(["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello-extra"], 3, "/a", get())?
+        assert sized.0 == "200 hello"
+        assert sized.1[0].starts_with("GET /a HTTP/1.1\r\nHost: 127.0.0.1:")
+        let chunked = against(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;x=1\r\n world\r\n0\r\nT: 1\r\n\r\n"], 1, "/", get())?
+        assert chunked.0 == "200 hello world"
+        let closed = against(["HTTP/1.1 200 OK\r\n\r\nall of it"], 4, "/", get())?
+        assert closed.0 == "200 all of it"
+        let interim = against(["HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"], 7, "/", get())?
+        assert interim.0 == "204 "
+        let head = against(["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n"], 64, "/", http.ClientRequest.head(""))?
+        assert head.0 == "200 "
+    }
+}
+
+test "cut off and malformed responses are errors" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        assert against(["HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nshort"], 64, "/", get())?.0.starts_with("request RequestError.Transport")
+        assert against(["HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"], 64, "/", get())?.0.starts_with("response ResponseError.Malformed")
+        assert against(["not http\r\n\r\n"], 64, "/", get())?.0.starts_with("response ResponseError.Malformed")
+        assert against([""], 64, "/", get())?.0.starts_with("request RequestError.Transport")
+        let small = get()
+        small.max_response_bytes = 3
+        assert against(["HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfour"], 64, "/", move small)?.0.starts_with("response ResponseError.BodyTooLarge")
+    }
+}
+
+test "a byte body has a default content type, and none with an empty one" {
+    provide { std.tasks.PoolTasks, Sim, http.DnsLookup } {
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let (_, plain) = against([reply.clone()], 4096, "/u", http.ClientRequest.put("").with_bytes_body(std.bytes.of_str("x")))?
+        assert plain[0].contains("\r\nContent-Type: application/octet-stream\r\n")
+        let req = http.ClientRequest.put("").with_bytes_body(std.bytes.of_str("x")).with_header("content-type", "")?
+        let (_, bare) = against([reply], 4096, "/u", move req)?
+        assert !std.text.ascii_lower_str(bare[0].clone()).contains("content-type")
+    }
+}
+
+test "redirects stack on the layer: 303 turns a POST into a GET" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let post = http.ClientRequest.post("").with_text_body("payload")
+        let done = against([
+            "HTTP/1.1 303 See Other\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok",
+        ], 64, "/first", move post)?
+        assert done.0 == "200 ok"
+        assert done.1[0].starts_with("POST /first ") && done.1[0].contains("Content-Length: 7\r\n") && done.1[0].ends_with("\r\n\r\npayload")
+        assert done.1[1].starts_with("GET /next ") && !done.1[1].contains("payload")
+    }
+}
+
+test "a silent server times out" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let listener: std.os.Fd = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = http.ClientRequest.get("http://127.0.0.1:${std.sys.Net.local_port(listener)?}/")
+        req.timeout = http.ClientTimeout { total_ms: 50 }
+        provide { Live(.Some(tls.TrustStore.new())) } {
+            assert outcome(req).starts_with("request RequestError.Timeout")
+        }
+    }
+}
+
+/// A CA and a leaf for `127.0.0.1`, valid around now.
+priv struct Pki { priv ca: Vec<u8>, priv leaf: Vec<u8> }
+
+priv const CA_KEY: [u8; 32] = [11; 32]
+priv const LEAF_KEY: [u8; 32] = [12; 32]
+
+priv fn pki() -> Pki needs { std.sys.Clock } fails { tls.CertWriteError } {
+    let now: i64 = std.sys.Clock.wall().ns
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: now - DAY_NS }, not_after: std.time.Timestamp { ns: now + DAY_NS } }
+    let ca: Vec<u8> = tls.cert_ca_p256(tls.CertAuthority { common_name: "test ca", key: CA_KEY, serial: [1; 16], validity })?
+    let leaf: Vec<u8> = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), CA_KEY, LEAF_KEY, [2; 16])?
+    Pki { ca, leaf }
+}
+
+priv fn trusting(der: [u8]) -> tls.TrustStore fails { tls.CertRejected } {
+    let roots = tls.TrustStore.new()
+    roots.insert_der(der)?
+    roots
+}
+
+/// One TLS 1.3 connection answering `reply`. Fails when the client refuses the certificate.
+priv fn serve_tls(listener: std.os.Fd, leaf: Vec<u8>, reply: str) -> bool needs { std.sys.Net, std.sys.Poll } fails { tls.Error, tls.ServerConfigError, std.sys.IoError } {
+    let identity = tls.ServerIdentity { chain: [leaf.clone()], key: tls.ServerKey.p256(LEAF_KEY)? }
+    let server = tls.TlsServer.from_config(tls.ServerConfig { identities: [move identity], fallback: .Some(0) })?
+    let conn: std.os.Fd = try {
+        accept(listener)?
+    } catch {
+        e => {
+            server.close()
+            fail e
+        }
+    }
+    let hs = tls.io.Handshake.server_manual(server, move conn, [5; 32])
+    server.close()
+    loop (current: tls.io.Handshake = hs) {
+        match current.advance()? {
+            tls.io.Drive.Waiting { hs: next } => {
+                wait_readable(next.borrow_fd())
+                continue(next)
+            }
+            tls.io.Drive.Open { stream } => {
+                let request = std.bytes.Bytes.new()
+                let received = loop (s: tls.io.Stream = stream) {
+                    let (read, flow) = s.read(mut request)
+                    if flow is tls.io.Flow.Blocked {
+                        wait_readable(read.borrow_fd())
+                        continue(read)
+                    }
+                    break read
+                }
+                let (written, _) = received.write(reply)
+                let _ = written.shutdown_write().close()
+                break true
+            }
+        }
+    }
+}
+
+test "a TLS 1.3 server is reached, and its certificate is checked without a second connection" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let keys = pki()?
+        for trusted in [true, false] {
+            let listener: std.os.Fd = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let req = http.ClientRequest.get("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")
+            let roots = if trusted { trusting(keys.ca.view_of())? } else { tls.TrustStore.new() }
+            let result: str = ""
+            let served: bool = false
+            scope {
+                let server: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                    serve_tls(listener, keys.leaf, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure") ?? false
+                }
+                provide { Live(.Some(move roots)) } { result = outcome(req) }
+                served = std.tasks.Task.join_ok(move server)
+            }
+            if trusted {
+                assert served && result == "200 secure"
+            } else {
+                assert !served && result.starts_with("request RequestError.Tls { kind: TlsErrorKind.UnknownCa")
+                let again: bool = try {
+                    std.sys.Net.close_quiet(std.sys.Net.accept_nonblocking(listener)?)
+                    true
+                } catch { std.sys.IoError { .. } => false }
+                assert !again
+            }
+        }
+    }
+}
+
+/// Refuses the first ClientHello with `protocol_version`, then records the second connection's
+/// hello and hangs up.
+priv fn turn_away(listener: std.os.Fd) -> Vec<Vec<u8>> needs { std.sys.Net, std.sys.Poll } {
+    let hellos: Vec<Vec<u8>> = []
+    for round in 0..2 {
+        let conn: std.os.Fd = try { accept(listener)? } catch { std.sys.IoError { .. } => return hellos }
+        let got = std.bytes.Bytes.new()
+        let _ = receive(conn, mut got)
+        hellos.push(std.slice.to_vec(got.view_of()))
+        if round == 0 {
+            let alert: [u8; 7] = [21, 3, 3, 0, 2, 2, 70]
+            let _ = try std.sys.Net.send(conn, alert)
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+    hellos
+}
+
+/// Whether a ClientHello record carries the `supported_versions` extension naming TLS 1.3.
+priv fn offers_tls13(hello: Vec<u8>) -> bool {
+    let want: [u8; 4] = [0, 43, 0, 3]
+    if hello.len() < 4 { return false }
+    for i in 0..hello.len() - 3 {
+        if std.slice.eq(hello.view_of()[i..i + 4], want) { return true }
+    }
+    false
+}
+
+test "a server that refuses TLS 1.3 is dialed again with TLS 1.2" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let listener: std.os.Fd = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let req = http.ClientRequest.get("https://127.0.0.1:${std.sys.Net.local_port(listener)?}/")
+        let result: str = ""
+        let hellos: Vec<Vec<u8>> = []
+        scope {
+            let server: std.tasks.Task<Vec<Vec<u8>>, std.tasks.NoError> = fork { turn_away(listener) }
+            provide { Live(.Some(tls.TrustStore.new())) } { result = outcome(req) }
+            hellos = std.tasks.Task.join_ok(move server)
+        }
+        assert hellos.len() == 2
+        assert offers_tls13(hellos[0])
+        assert !offers_tls13(hellos[1]) && hellos[1][0] == 22
+        assert result.starts_with("request RequestError.Tls")
+    }
+}
+
+/// Answers on as few connections as the client uses: `replies[i]` answers the i-th request, and
+/// an empty reply closes the connection instead. Returns each request with its connection number.
+priv fn serve_kept(listener: std.os.Fd, replies: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Poll } {
+    let seen: Vec<str> = []
+    let number: u64 = 0
+    loop {
+        if seen.len() == replies.len() { return seen }
+        let conn: std.os.Fd = try { accept(listener)? } catch { std.sys.IoError { .. } => return seen }
+        number += 1
+        while seen.len() < replies.len() {
+            let request: str = read_request(conn)
+            if request.is_empty() { break }
+            let reply: str = replies[seen.len()].clone()
+            seen.push("$number $request")
+            if reply.is_empty() { break }
+            try { std.sys.Net.send(conn, reply)? } catch { std.sys.IoError { .. } => break }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+/// Runs `requests` in turn through one `Live` against `serve_kept`.
+priv fn on_one_transport(replies: Vec<str>, move requests: Vec<http.ClientRequest>) -> (Vec<str>, Vec<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener: std.os.Fd = listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let base: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let results: Vec<str> = []
+    let seen: Vec<str> = []
+    scope {
+        let server: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { serve_kept(listener, replies) }
+        provide { Live(.Some(tls.TrustStore.new())) } {
+            for req in mut requests {
+                req.url = "$base/"
+                results.push(outcome(req))
+            }
+        }
+        // The transport has closed its pooled connections, so the server is not left reading.
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    (results, seen)
+}
+
+priv fn connections(seen: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for request in seen { out.push(request[0..1].clone()) }
+    out
+}
+
+priv const OK_A: str = "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\na"
+priv const OK_B: str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nb\r\n0\r\n\r\n"
+
+test "a finished response leaves its connection for the next request" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let done = on_one_transport([OK_A, OK_B, OK_A], [get(), get(), http.ClientRequest.post("")])?
+        assert done.0 == ["200 a", "200 b", "200 a"]
+        assert connections(done.1) == ["1", "1", "1"]
+    }
+}
+
+test "Connection: close, on either side, is not pooled" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let closing = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nc"
+        let asks = get().with_header("Connection", "close")?
+        let done = on_one_transport([closing, OK_A, OK_A], [get(), move asks, get()])?
+        assert done.0 == ["200 c", "200 a", "200 a"]
+        assert connections(done.1) == ["1", "2", "3"]
+    }
+}
+
+test "a reused connection the server drops is retried once, unless the method is not idempotent" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let again = on_one_transport([OK_A, "", OK_B], [get(), get()])?
+        assert again.0 == ["200 a", "200 b"]
+        assert connections(again.1) == ["1", "1", "2"]
+        let once = on_one_transport([OK_A, ""], [get(), http.ClientRequest.post("")])?
+        assert once.0[1].starts_with("request RequestError.Transport")
+        assert connections(once.1) == ["1", "1"]
+    }
+}
+
+test "forked tasks share one client" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let listener: std.os.Fd = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url: str = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let closing = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 1\r\n\r\nc"
+        let first: str = ""
+        let second: str = ""
+        provide { Live(.Some(tls.TrustStore.new())) } {
+            scope {
+                let server: std.tasks.Task<Vec<str>, std.tasks.NoError> = fork { serve(listener, [closing.clone(), closing.clone()], 64) }
+                let one: std.tasks.Task<str, std.tasks.NoError> = fork { outcome(http.ClientRequest.get(url)) }
+                let two: std.tasks.Task<str, std.tasks.NoError> = fork { outcome(http.ClientRequest.get(url)) }
+                first = std.tasks.Task.join_ok(move one)
+                second = std.tasks.Task.join_ok(move two)
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+        }
+        assert first == "200 c" && second == "200 c"
+    }
+}
+
+/// A system whose only trust anchor is `ca`.
+priv layer SystemCa(ca: Vec<u8>): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        .Der { certs: [ca.clone()] }
+    }
+}
+
+test "without anchors of its own the layer trusts the system's" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let keys = pki()?
+        let listener: std.os.Fd = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "https://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let result: str = ""
+        scope {
+            let server: std.tasks.Task<bool, std.tasks.NoError> = fork {
+                serve_tls(listener, keys.leaf, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecure") ?? false
+            }
+            provide { SystemCa(keys.ca.clone()) } {
+                provide { Live(.None) } { result = outcome(http.ClientRequest.get(url)) }
+            }
+            let _ = std.tasks.Task.join_ok(move server)
+        }
+        assert result == "200 secure"
+    }
+}
+
+priv fn request_into(url: str, result: std.sync.Channel<str>) needs { http.Client } {
+    let req = http.ClientRequest.get(url)
+    req.timeout = http.ClientTimeout { total_ms: 0, connect_ms: 0, headers_ms: 0, idle_ms: 0 }
+    let _ = result.try_send(outcome(req))
+}
+
+// Real threads over the virtual network: a cancel does not reach a waiting VM fiber.
+test "cancelling the task scope ends a request that waits for the response" {
+    provide { std.tasks.PoolTasks, Sim, http.LiteralLookup } {
+        let listener: std.os.Fd = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let url = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/"
+        let result: std.sync.Channel<str> = std.sync.Channel.new(1)
+        defer result.release()
+        provide { Live(.Some(tls.TrustStore.new())) } {
+            // The server outlives the caller: a closed connection is another way to fail.
+            let accepted = scope {
+                let caller = fork { request_into(url, result) }
+                let accepted = try accept(listener)
+                if accepted is .Ok(conn) { let _ = read_request(conn) }
+                caller.cancel()
+                move accepted
+            }
+            std.sys.Net.close_quiet(move accepted?)
+        }
+        assert (result.recv() ?? "nothing") == "request RequestError.Cancelled"
+    }
+}

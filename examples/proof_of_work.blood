@@ -1,0 +1,16 @@
+/// Mines a note with 20 leading zero bits on every core, then signs it (NIP-13).
+namespace examples.proof_of_work
+
+pub fn main() fails { nostr.Error, nostr.nip13.Error, std.tasks.Cancelled, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+
+        let draft = nostr.Draft { kind: .TextNote, content: "This note took some work" }
+        let mined = nostr.pow.mine(move draft, keys.public_key(), 20)?
+        let event = mined.sign(keys)?
+        nostr.nip13.check(event, 20)?
+
+        std.sys.Stdio.write_out("${event.id} has ${nostr.nip13.difficulty(event.id)} bits\n")?
+    }
+}

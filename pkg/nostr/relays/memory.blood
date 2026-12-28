@@ -1,0 +1,146 @@
+/// A network kept in memory, so that code written against [[Relays]] is tested without one.
+namespace nostr
+
+/// The relay of [[Relays.Memory]] when a request names none.
+pub const Relays.MEMORY_URL: str = "wss://memory.invalid"
+
+/// A network of one relay with contents of its own, which follow the rules of [[Store.Memory]];
+/// `publish` puts events on it. The relays a request names all answer, as that one relay. A
+/// subscription never ends by itself: `next` waits for another task to publish, without a deadline
+/// for ever, with one for as long as the deadline was away when it was called.
+pub layer Relays.Memory: Relays needs { std.sys.Clock } {
+    let relay: std.sync.Shared<std.sync.Mutex<Relays.Fake>> = Relays.Fake.shared()
+
+    fn publish_to(event: Event, to: Option<[RelayUrl]>) -> Relays.Receipt fails { Relays.Error } {
+        event.verify() catch { cause => fail Relays.Error.InvalidEvent { cause } }
+        let urls = Relays.Fake.targets(to)?
+        let now = Timestamp.now()
+        relay.with_mutex { mut r => r.publish(event, urls.view_of(), now) }
+    }
+    fn fetch_from(filters: [Filter], to: Option<[RelayUrl]>) -> Vec<Event> fails { Relays.Error } {
+        let _ = Relays.Fake.targets(to)?
+        let now = Timestamp.now()
+        relay.with_mutex { mut r => r.matches(filters, now) }
+    }
+    fn count(filter: Filter) -> u64 {
+        let now = Timestamp.now()
+        relay.with_mutex { mut r => StoreIndex.ids(r.index, filter, now).len() }
+    }
+    fn subscribe_to(filters: [Filter], to: Option<[RelayUrl]>) -> Relays.Subscription fails { Relays.Error } {
+        let urls = Relays.Fake.targets(to)?
+        let now = Timestamp.now()
+        Relays.Subscription.new(relay.with_mutex { mut r => r.subscribe(filters, urls[0].clone(), now) })
+    }
+    fn receive(id: u64, deadline: Option<u64>) -> Option<Relays.Update> fails { Relays.Error } {
+        let wait: u64 = match deadline { .Some(at) => at.saturating_sub(std.sys.Clock.now()), .None => std.u64.MAX }
+        // Nothing is ever sent: waiting on it is a pause that no test clock cuts short.
+        let never: std.sync.Channel<u64> = std.sync.Channel.new(1)
+        defer never.release()
+        loop (waited: u64 = 0) {
+            let next = relay.with_mutex { mut r => r.receive(id)? }
+            if next is .Some(_) || waited >= wait { break next }
+            // Closed means the waiting task is cancelled.
+            if never.recv_timeout(1_000_000) is .Err(.Closed) { break next }
+            continue(waited.saturating_add(1_000_000))
+        }
+    }
+    fn unsubscribe(id: u64) { relay.with_mutex { mut r => r.subscriptions.retain { open => open.id != id } } }
+}
+
+priv struct Relays.Fake {
+    index: StoreIndex
+    subscriptions: Vec<Relays.Watcher> = []
+    last_id: u64 = 0
+}
+
+priv struct Relays.Watcher {
+    id: u64
+    matchers: Vec<Filter.Matcher>
+    relay: RelayUrl
+    queue: std.VecDeque<Relays.Update>
+}
+
+priv fn Relays.Fake.shared() -> std.sync.Shared<std.sync.Mutex<Relays.Fake>> {
+    std.sync.Shared.new_mutex(Relays.Fake { index: StoreIndex { config: Store.Config {} } })
+}
+
+priv fn Relays.Fake.targets(to: Option<[RelayUrl]>) -> Vec<RelayUrl> fails { Relays.Error } {
+    if to is .Some(named) {
+        if named.is_empty() { fail Relays.Error.NoRelays }
+        return [url.clone() for url in named]
+    }
+    let home = RelayUrl.parse(Relays.MEMORY_URL) catch { _ => fail Relays.Error.NoRelays }
+    [home]
+}
+
+priv fn Relays.Fake.publish(mut r: Relays.Fake, event: Event, urls: [RelayUrl], now: Timestamp) -> Relays.Receipt {
+    let refused: Option<Store.Rejection> = if event.is_expired(now) {
+        .Some(.Expired)
+    } else if event.kind.is_ephemeral() {
+        r.deliver(event)
+        .None
+    } else {
+        match StoreIndex.save(mut r.index, event, now) {
+            .Stored => {
+                r.deliver(event)
+                .None
+            }
+            // NIP-01: a relay that has the event accepts it.
+            .Rejected(.Duplicate) => .None
+            .Rejected(why) => .Some(why)
+        }
+    }
+    let receipt = Relays.Receipt { id: event.id }
+    for url in urls {
+        match refused {
+            .Some(why) => {
+                let prefix = match why {
+                    .Superseded | .Duplicate => "duplicate"
+                    .Full => "error"
+                    .Ephemeral | .Expired | .Deleted | .Vanished | .ForeignDeletion => "blocked"
+                }
+                let refusal = Relays.Refusal.rejected("$prefix: $why")
+                receipt.refused.push(Relays.Failure { relay: url.clone(), refusal })
+            }
+            .None => receipt.accepted.push(url.clone())
+        }
+    }
+    receipt
+}
+
+/// Queues a new event for every subscription it matches.
+priv fn Relays.Fake.deliver(mut r: Relays.Fake, event: Event) {
+    for i in 0..r.subscriptions.len() {
+        let wanted = r.subscriptions[i].matchers.any { matcher => matcher.matches(event) }
+        if wanted {
+            let relay = r.subscriptions[i].relay.clone()
+            r.subscriptions[i].queue.push_back(.Event { event: event.clone(), relay })
+        }
+    }
+}
+
+priv fn Relays.Fake.matches(r: Relays.Fake, filters: [Filter], now: Timestamp) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for filter in filters { out.append_move(StoreIndex.query(r.index, filter)) }
+    out.retain { event => !event.is_expired(now) }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn Relays.Fake.subscribe(mut r: Relays.Fake, filters: [Filter], move relay: RelayUrl, now: Timestamp) -> u64 {
+    let queue: std.VecDeque<Relays.Update> = std.VecDeque.new()
+    for event in move r.matches(filters, now) { queue.push_back(.Event { event, relay: relay.clone() }) }
+    queue.push_back(.CaughtUp)
+    r.last_id += 1
+    let matchers: Vec<Filter.Matcher> = [filter.matcher() for filter in filters]
+    r.subscriptions.push(Relays.Watcher { id: r.last_id, matchers, relay, queue })
+    r.last_id
+}
+
+priv fn Relays.Fake.receive(mut r: Relays.Fake, id: u64) -> Option<Relays.Update> fails { Relays.Error } {
+    for i in 0..r.subscriptions.len() {
+        if r.subscriptions[i].id == id { return r.subscriptions[i].queue.pop_front() }
+    }
+    fail Relays.Error.Closed
+}

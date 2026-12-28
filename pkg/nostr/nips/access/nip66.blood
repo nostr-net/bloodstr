@@ -1,0 +1,148 @@
+/// NIP-66: relay discovery events, in which monitors describe relays they probed.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/66.md>
+namespace nostr.nip66
+
+/// The network a relay is reachable on: the `n` tag.
+@derive(Eq)
+pub enum Network {
+    Clearnet
+    Tor
+    I2p
+    Loki
+    Other(str)
+}
+
+/// Any other value is `Other`.
+pub fn Network.parse(value: str) -> Network from {} {
+    match value {
+        "clearnet" => .Clearnet
+        "tor" => .Tor
+        "i2p" => .I2p
+        "loki" => .Loki
+        _ => .Other(value.clone())
+    }
+}
+
+pub fn Network.as_str(network: Network) -> view str {
+    match network {
+        .Clearnet => "clearnet"
+        .Tor => "tor"
+        .I2p => "i2p"
+        .Loki => "loki"
+        .Other(name) => name
+    }
+}
+
+impl Show for Network { fn show(x: Network, mut s: str) { s.push(x.as_str()) } }
+
+/// An `R` tag: `auth`, `writes`, `pow` or `payment`, with `!` in front when not required.
+@derive(Eq, Show)
+pub struct Requirement {
+    pub name: str
+    pub required: bool = true
+}
+
+/// A `k` tag: a kind, with `!` in front when the relay does not accept it.
+@derive(Copy, Eq, Show)
+pub struct KindSupport {
+    pub kind: nostr.Kind
+    pub accepted: bool = true
+}
+
+/// What a monitor found out about one relay (kind 30166).
+@derive(Eq, Show)
+pub struct Discovery {
+    /// The `d` tag: the normalized relay URL, or a hex public key for a relay without one.
+    pub relay: str
+    /// The relay's NIP-11 document as JSON, or empty.
+    pub document: str = ""
+    /// Round-trip times, written in milliseconds.
+    pub rtt_open: Option<std.time.Duration> = .None
+    pub rtt_read: Option<std.time.Duration> = .None
+    pub rtt_write: Option<std.time.Duration> = .None
+    pub network: Option<Network> = .None
+    /// `T` tags, in PascalCase, such as `PrivateInbox`.
+    pub types: Vec<str> = []
+    /// Supported NIPs (`N`), such as `40` or `C7`.
+    pub nips: Vec<str> = []
+    pub requirements: Vec<Requirement> = []
+    pub topics: Vec<str> = []
+    pub kinds: Vec<KindSupport> = []
+    /// A NIP-52 geohash.
+    pub geohash: Option<str> = .None
+}
+
+priv const NANOS_PER_MILLI: i64 = 1_000_000
+
+pub fn Discovery.to_draft(d: Discovery) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["d", d.relay])
+    if d.network is .Some(network) { tags.push_row(["n", network.as_str()]) }
+    for name in d.types { tags.push_row(["T", name]) }
+    for nip in d.nips { tags.push_row(["N", nip]) }
+    for requirement in d.requirements {
+        let value = "${if requirement.required { "" } else { "!" }}${requirement.name}"
+        tags.push_row(["R", value])
+    }
+    for support in d.kinds {
+        let value = "${if support.accepted { "" } else { "!" }}${support.kind.to_u16()}"
+        tags.push_row(["k", value])
+    }
+    for topic in d.topics { tags.push_row(["t", topic]) }
+    if d.geohash is .Some(geohash) { tags.push_row(["g", geohash]) }
+    push_time(mut tags, "rtt-open", d.rtt_open)
+    push_time(mut tags, "rtt-read", d.rtt_read)
+    push_time(mut tags, "rtt-write", d.rtt_write)
+    nostr.Draft { kind: .RelayDiscovery, content: d.document.clone(), tags }
+}
+
+priv fn push_time(mut tags: nostr.Tags, name: str, round_trip: Option<std.time.Duration>) {
+    let .Some(time) = round_trip else { return }
+    let millis = "${time.ns / NANOS_PER_MILLI}"
+    tags.push_row([name, millis])
+}
+
+/// Reads the tags; one without a valid value is skipped, and of a repeated `n`, `g` or `rtt-`
+/// tag the first counts.
+pub fn Discovery.parse(event: nostr.Event) -> Discovery fails { nostr.Error } {
+    if event.kind != .RelayDiscovery { fail nostr.Error.WrongKind { expected: .RelayDiscovery, found: event.kind } }
+    let .Some(relay) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let found = Discovery { relay: relay.to_owned(), document: event.content.clone() }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let .Some(value) = tag.value() else { continue }
+        match tag.name() {
+            "n" => if found.network.is_none() { found.network = .Some(Network.parse(value.to_owned())) }
+            "T" => found.types.push(value.to_owned())
+            "N" => found.nips.push(value.to_owned())
+            "R" => {
+                let (name, required) = negated(value)
+                found.requirements.push(Requirement { name: name.to_owned(), required })
+            }
+            "k" => {
+                let (number, accepted) = negated(value)
+                if (try nostr.Kind.parse(number)) is .Ok(kind) { found.kinds.push(KindSupport { kind, accepted }) }
+            }
+            "t" => found.topics.push(value.to_owned())
+            "g" => if found.geohash.is_none() { found.geohash = .Some(value.to_owned()) }
+            "rtt-open" => if found.rtt_open.is_none() { found.rtt_open = time_of(value) }
+            "rtt-read" => if found.rtt_read.is_none() { found.rtt_read = time_of(value) }
+            "rtt-write" => if found.rtt_write.is_none() { found.rtt_write = time_of(value) }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The value without a leading `!`, and whether there was none.
+priv fn negated(value: str) -> (view str, bool) from { value } {
+    if value.starts_with("!") { (value[1..], false) } else { (value[0..], true) }
+}
+
+/// Milliseconds that fit a `Duration`.
+priv fn time_of(value: str) -> Option<std.time.Duration> {
+    let millis = (try std.num.parse_u64(value)).ok()?
+    if millis > (std.i64.MAX / NANOS_PER_MILLI).to_u64() { return .None }
+    .Some(std.time.millis(millis.to_i64()))
+}

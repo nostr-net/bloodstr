@@ -1,0 +1,139 @@
+/// What crosses the socket: a peer that talks first, and the upgrade and SOCKS5 requests.
+namespace nostr.client
+
+priv const FRAMES: u64 = 300
+priv const BIG: u64 = 12_000_000
+
+/// Asks for authentication and floods the client before it reads anything, then reports the verbs
+/// of what it read until the big event, and accepts that.
+priv fn talking_first(listener: std.os.Fd, notice: str, big: nostr.EventId, heard: std.sync.Channel<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let .Ok(conn) = try wsocket.accept(move fd) else { return }
+    let patience: Option<std.time.Duration> = .Some(std.time.seconds(60))
+    let _ = try conn.send(.Text("[\"AUTH\",\"first\"]"), patience)
+    for _ in 0..FRAMES { let _ = try conn.send(.Text(notice.clone()), patience) }
+    loop {
+        let .Ok(message) = move try conn.recv(patience) else { break }
+        let .Text(text) = move message else { continue }
+        let verb: str = if text.starts_with("[\"AUTH\"") { "AUTH" } else { "EVENT" }
+        let _ = heard.try_send(verb)
+        if text.len() > BIG {
+            let _ = try conn.send(.Text("[\"OK\",\"$big\",true,\"\"]"), patience)
+            break
+        }
+    }
+    // Stays until the client is done.
+    while (try conn.recv(patience)) is .Ok(_) {}
+    conn.abort()
+}
+
+test "a peer that writes before it reads stalls neither direction" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let notice = std.json.encode(nostr.RelayMessage.Notice("x".repeat(30_000)))
+        let big = nostr.Draft { kind: .TextNote, content: "y".repeat(BIG) }.sign(keys)?
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let heard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer heard.release()
+        scope {
+            let peer = fork { talking_first(listener, notice, big.id, heard) }
+            defer peer.join_ok()
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: ["ws://127.0.0.1:$port"], publish_timeout: .Some(std.time.seconds(60))) { client =>
+                    // The answer to the challenge is the first thing the client says.
+                    let .Ok(first) = move heard.recv_timeout(20_000_000_000) else { fail Error.TimedOut }
+                    assert first == "AUTH"
+                    provide { nostr.client.Live(client) } { assert nostr.Relays.publish(big)?.is_accepted() }
+                    let .Some(info) = client.relay(nostr.RelayUrl.parse("ws://127.0.0.1:$port")?) else {
+                        fail Error.NoRelays
+                    }
+                    assert info.stats.bytes_received >= FRAMES * notice.len()
+                    assert info.status == .Connected
+                }?
+            }
+        }
+    }
+}
+
+/// What a connection sends first, until `enough` says so.
+priv fn read_request(fd: std.os.Fd, answer: [u8], enough: ([u8]) -> bool) -> Vec<u8>
+    needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    let got = std.bytes.Bytes.new()
+    if !answer.is_empty() {
+        // The SOCKS5 greeting, answered before the request comes.
+        let _ = std.sys.Net.recv_upto(fd, mut got, 3)?
+        let _ = std.sys.Net.send(fd, [5, 0])?
+        got.clear()
+    }
+    while !enough(got.view_of()) {
+        if std.sys.Net.recv_upto(fd, mut got, 4096)? == 0 { break }
+    }
+    if !answer.is_empty() { let _ = std.sys.Net.send(fd, answer)? }
+    got.into_vec()
+}
+
+/// Reports what the next connection sends first, answers with `answer` and closes it.
+priv fn first_request(listener: std.os.Fd, answer: [u8], enough: ([u8]) -> bool, out: std.sync.Channel<Vec<u8>>)
+    needs { std.sys.Net } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    if (try read_request(fd, answer, enough)) is .Ok(got) { let _ = out.try_send(got.clone()) }
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "the upgrade request over a socket carries the user agent" {
+    provide { Sockets } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        defer out.release()
+        scope {
+            let peer = fork {
+                first_request(listener, "", { got => got.len() >= 4 && got[got.len() - 4..] == [13, 10, 13, 10] }, out)
+            }
+            defer peer.join_ok()
+            run(reconnect: .None) { client =>
+                let at = nostr.RelayUrl.parse("ws://127.0.0.1:$port")?
+                let _ = client.add_relay(at)?
+                let _ = client.wait_connected(std.time.seconds(20))?
+            }?
+        }
+        let .Ok(request) = move out.recv_timeout(20_000_000_000) else { fail Error.TimedOut }
+        let text = std.bytes.to_str(request.view_of()) ?? ""
+        assert text.contains("user-agent: bloodstr/0.1.0\r\n")
+    }
+}
+
+test "through a SOCKS5 proxy the proxy is asked for the onion host" {
+    provide { Sockets } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let out: std.sync.Channel<Vec<u8>> = std.sync.Channel.unbounded()
+        defer out.release()
+        let host = "2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion"
+        scope {
+            // Refuses the connection after reading whom it was for.
+            let peer = fork {
+                first_request(listener, [5, 1, 0, 1, 0, 0, 0, 0, 0, 0],
+                    { got => got.len() >= 5 && got.len() >= got[4].to_u64() + 7 }, out)
+            }
+            defer peer.join_ok()
+            run(proxy: .Onion(std.sys.SocketAddr.localhost(port))) { client =>
+                let at = nostr.RelayUrl.parse("ws://$host")?
+                let _ = client.add_relay(at, RelayOptions { connect: false })?
+                let attempted = try { client.try_connect(at)? }
+                assert attempted is .Err(.Unreachable { .. })
+            }?
+        }
+        let .Ok(request) = move out.recv_timeout(20_000_000_000) else { fail Error.TimedOut }
+        // Version, connect, reserved, a domain name and its length, then the name and port 80.
+        assert request[0] == 5 && request[1] == 1 && request[3] == 3
+        assert (std.bytes.to_str(request.view_of()[5..5 + host.len()]) ?? "") == host
+    }
+}

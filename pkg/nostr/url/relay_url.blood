@@ -1,0 +1,98 @@
+namespace nostr
+
+/// Longest accepted relay URL in bytes.
+priv const MAX_RELAY_URL_LEN: u64 = 1024
+
+/// The `ws://` or `wss://` address of a relay. It is shown with a trailing slash only if it
+/// was written with one, and compares equal either way when the path is empty.
+pub struct RelayUrl {
+    priv url: Url
+    priv has_trailing_slash: bool
+}
+
+/// Parses a relay URL of at most 1024 bytes.
+pub fn RelayUrl.parse(text: str) -> RelayUrl fails { Error } {
+    if text.len() > MAX_RELAY_URL_LEN { fail Error.UrlTooLong { len: text.len(), max: MAX_RELAY_URL_LEN } }
+    // Two URLs written without a separator between them.
+    if (try text.find("://")) is .Ok(first) {
+        if (try text.find_from("://", first + 3)) is .Ok(second) { fail Error.InvalidUrl { at: second } }
+    }
+    let url = Url.parse(text)?
+    if url.parts.scheme != "ws" && url.parts.scheme != "wss" { fail Error.UnsupportedScheme { scheme: url.parts.scheme.clone() } }
+    RelayUrl { url, has_trailing_slash: text.ends_with("/") }
+}
+
+/// The serialization, with a trailing slash only if the parsed text had one.
+pub fn RelayUrl.as_str(u: RelayUrl) -> view str {
+    if u.has_trailing_slash { u.url.parts.text } else { u.as_str_without_trailing_slash() }
+}
+
+/// The serialization without trailing slashes.
+pub fn RelayUrl.as_str_without_trailing_slash(u: RelayUrl) -> view str {
+    let text: view str = u.url.parts.text
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[..end]
+}
+
+/// The whole URL: host, path, port.
+pub fn RelayUrl.as_url(u: RelayUrl) -> view Url { u.url }
+
+/// Whether the connection uses TLS.
+pub fn RelayUrl.is_secure(u: RelayUrl) -> bool { u.url.parts.scheme == "wss" }
+
+/// Whether the host is `localhost` or a loopback address.
+pub fn RelayUrl.is_localhost(u: RelayUrl) -> bool {
+    let host: view str = u.url.parts.host
+    if ipv6_of(host) is .Some(ip) { return ip == std.sys.Ipv6Addr.LOCALHOST }
+    match try std.sys.Ipv4Addr.parse(host) { .Ok(ip) => ip.octets()[0] == 127, .Err(_) => host == "localhost" }
+}
+
+/// Whether the host is `localhost`, `*.localhost` or a private, link-local, shared or
+/// loopback address.
+pub fn RelayUrl.is_local_addr(u: RelayUrl) -> bool {
+    let host: view str = u.url.parts.host
+    if ipv6_of(host) is .Some(ip) {
+        if ip.hi == 0 && (ip.lo >> 32) == 0xffff { return is_local_ipv4(std.sys.Ipv4Addr.from_bits((ip.lo & 0xffff_ffff).to_u32())) }
+        let first = ip.hi >> 48
+        return (ip.hi == 0 && ip.lo <= 1) || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+    }
+    match try std.sys.Ipv4Addr.parse(host) {
+        .Ok(ip) => is_local_ipv4(ip)
+        .Err(_) => host == "localhost" || host.ends_with(".localhost")
+    }
+}
+
+/// Whether the host is an onion service.
+pub fn RelayUrl.is_onion(u: RelayUrl) -> bool { u.url.parts.host.ends_with(".onion") }
+
+/// The address of a bracketed host.
+priv fn ipv6_of(host: str) -> Option<std.sys.Ipv6Addr> {
+    if !host.starts_with("[") || !host.ends_with("]") { return .None }
+    (try std.sys.Ipv6Addr.parse(host[1..host.len() - 1])).ok()
+}
+
+priv fn is_local_ipv4(ip: std.sys.Ipv4Addr) -> bool {
+    let o = ip.octets()
+    o[0] == 127 || o[0] == 10 || (o[0] == 172 && (o[1] & 0xf0) == 16) || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 169 && o[1] == 254) || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || ip.bits() == 0 || ip.bits() == std.u32.MAX
+}
+
+impl Eq for RelayUrl { fn eq(a: RelayUrl, b: RelayUrl) -> bool { a.url == b.url } }
+impl Ord for RelayUrl {
+    fn cmp(a: RelayUrl, b: RelayUrl) -> Ordering { a.url.cmp(b.url) }
+    fn unordered(_v: RelayUrl) -> bool { false }
+}
+impl Hash for RelayUrl { fn hash(v: RelayUrl) -> u64 { Hash.hash(v.url) } }
+impl Show for RelayUrl { fn show(x: RelayUrl, mut s: str) { s.push(x.as_str()) } }
+impl std.Json for RelayUrl {
+    fn to_json(x: RelayUrl, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
+    fn from_json(bytes: [u8], mut at: u64) -> RelayUrl fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RelayUrl fails { std.json.Bad } {
+        let start = at
+        let text = json_string(bytes, mut at)?
+        (try RelayUrl.parse(text)).ok() ?? fail json_expected(start, "a relay URL")
+    }
+    fn absent() -> RelayUrl fails { std.json.Bad } { fail json_missing("a relay URL") }
+}

@@ -1,0 +1,125 @@
+/// The program is the one a native application writes; only the layers around it are the browser's.
+namespace wasm_check.sdk
+
+/// What the test harness does for the program.
+shareable extern service Harness {
+    /// Records a line of the report.
+    fn log(line: [u8]) = "app_log"
+    /// Publishes an event to the relay from another client.
+    fn publish(event: [u8]) = "app_publish"
+    /// Stops the relay and starts it again on the same port.
+    fn restart() = "app_restart"
+}
+
+priv const SECRET: str = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99"
+
+priv fn log(line: str) needs { Harness } { Harness.log(line) }
+
+priv fn note(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    nostr.Draft { kind: .TextNote, content: content.clone() }.sign(keys)?
+}
+
+/// Reads status changes until the relay reports `wanted`.
+priv fn await_status(mut changes: nostr.client.StatusStream, wanted: nostr.client.Status) -> bool
+    needs { nostr.client.Services } {
+    let deadline = std.sys.Clock.now().saturating_add(30_000_000_000)
+    while changes.next(.Some(deadline)) is .Some(change) {
+        if change.status == wanted { return true }
+    }
+    false
+}
+
+/// Reads the subscription until the event with `content` arrives, or the stored events are through
+/// if `content` is empty.
+priv fn await_update(mut updates: nostr.Relays.Subscription, content: str) -> bool
+    needs { nostr.Relays, std.sys.Clock } fails { nostr.Relays.Error } {
+    let deadline = std.sys.Clock.now().saturating_add(10_000_000_000)
+    while updates.next(.Some(deadline))? is .Some(update) {
+        match update {
+            .CaughtUp => if content.is_empty() { return true }
+            .Event { event, .. } => if event.content == content { return true }
+            .Closed { .. } | .Lagged { .. } => {}
+        }
+    }
+    false
+}
+
+priv fn relay_steps(client: nostr.client.Client, relay: str, keys: nostr.Keys)
+    needs { nostr.client.Services, nostr.Relays, nostr.Store, Harness }
+    fails { nostr.Error, nostr.client.Error, nostr.Relays.Error } {
+    let url = nostr.RelayUrl.parse(relay)?
+    let _ = client.add_relay(url)?
+    log("connected: ${client.wait_connected(std.time.seconds(10))? == 1}")
+    let changes = client.status_changes()?
+    defer changes.close()
+
+    let filter = nostr.Filter { authors: .Some([keys.public_key()]), kinds: .Some([.TextNote]) }
+    let updates = nostr.Relays.subscribe([filter.clone()])?
+    defer updates.close()
+    // The relay asks for authentication before it answers a REQ (NIP-42).
+    log("subscribed: ${await_update(mut updates, "")?}")
+
+    let sent = nostr.Relays.publish(note(keys, "from the browser")?)?
+    log("published: ${sent.accepted.len()}")
+
+    Harness.publish(std.json.encode(note(keys, "from elsewhere")?))
+    log("notified: ${await_update(mut updates, "from elsewhere")?}")
+
+    let events = nostr.Relays.fetch([filter.clone()])?
+    log("fetched: ${events.len()}")
+
+    let synced = client.sync(filter)?
+    log("synced: ${synced.received.len()}")
+
+    Harness.restart()
+    log("lost: ${await_status(mut changes, .Disconnected)}")
+    log("reconnected: ${await_status(mut changes, .Connected)}")
+    let again = nostr.Relays.publish(note(keys, "after the restart")?)?
+    log("published again: ${again.accepted.len()}")
+    Harness.publish(std.json.encode(note(keys, "once more from elsewhere")?))
+    log("still subscribed: ${await_update(mut updates, "once more from elsewhere")?}")
+}
+
+priv fn wallet_steps(uri: str) needs { nostr.Relays, std.sys.Clock, std.sys.Random, Harness } fails { nostr.nip47.Error, nostr.client.Wallet.Error } {
+    let connection = nostr.nip47.Uri.parse(uri)?
+    provide { nostr.client.Wallet.Live(move connection, .{}) } {
+        log("balance: ${nostr.client.Wallet.balance()?}")
+    }
+}
+
+priv fn scenario(client: nostr.client.Client, relay: str, wallet: str, keys: nostr.Keys)
+    needs { nostr.client.Services, nostr.Relays, nostr.Store, Harness } {
+    try {
+        relay_steps(client, relay, keys)?
+        wallet_steps(wallet)?
+        log("done")
+    } catch {
+        nostr.client.Error.TimedOut => log("error: timed out")
+        e => log("error: failed")
+    }
+}
+
+/// Runs the scenario against the relay at `url` and the wallet of the `uri`.
+@export("app_run")
+pub fn run(url: [u8], uri: [u8]) {
+    provide { Harness, nostr.browser.Defaults } {
+        // The host passes text; anything else fails the scenario as an empty one.
+        let relay: str = std.text.from_utf8_slice(url) ?? ""
+        let wallet: str = std.text.from_utf8_slice(uri) ?? ""
+        match move try nostr.Keys.parse(SECRET) {
+            .Ok(keys) => provide { nostr.Signer.Local(keys.duplicate()) } {
+                provide { nostr.client.Admission.Signing, nostr.Store.Memory } {
+                    try {
+                        nostr.client.run { client =>
+                            provide { nostr.client.Live(client) } { scenario(client, relay, wallet, keys) }
+                        }?
+                    } catch {
+                        e => log("error: the client did not start")
+                    }
+                }
+                keys.wipe()
+            }
+            .Err(_) => log("error: key")
+        }
+    }
+}

@@ -1,0 +1,24 @@
+namespace nostr.nip48
+
+test "protocols have the names of the NIP" {
+    for name in ["activitypub", "atproto", "rss", "web", "gopher"] { assert Protocol.parse(name).as_str() == name }
+    assert Protocol.parse("rss") == .Rss
+    assert Protocol.parse("RSS") == .Custom("RSS")
+}
+
+test "a proxy tag reads and writes the source of a bridged event" {
+    let id = "https://gleasonator.com/objects/8f6fac53-4f66-4c6e-ac7d-92e5e78c3e79"
+    let proxy = Proxy { id: id.clone(), protocol: .ActivityPub }
+    assert Proxy.parse(nostr.internal.row(["proxy", id, "activitypub"]).at(0))? == proxy
+    assert nostr.internal.writes(proxy, ["proxy", id, "activitypub"])
+}
+
+test "every proxy tag reads back" {
+    verify.property(name: "nip48_round_trip") { mut t =>
+        let proxy = Proxy { id: t.utf8(24), protocol: Protocol.parse(nostr.internal.draw_text(mut t)) }
+        let tags = nostr.Tags.new()
+        tags.push(proxy)
+        let back = try Proxy.parse(tags.at(0))
+        back is .Ok(read) && read == proxy
+    }
+}

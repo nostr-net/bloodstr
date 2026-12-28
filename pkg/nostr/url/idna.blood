@@ -1,0 +1,112 @@
+// The checks of UTS #46 that `std.url` leaves out:
+// every `xn--` label must be a valid A-label, joiners need their context, and names with
+// right-to-left text must satisfy the Bidi rule of RFC 5893.
+namespace nostr
+
+/// Whether a host name, already lowercase ASCII, has only valid labels.
+priv fn is_valid_idna(host: str) -> bool {
+    let labels: Vec<str> = []
+    let right_to_left = false
+    for label in host.split(".") {
+        if !label.starts_with("xn--") {
+            labels.push(label.clone())
+            continue
+        }
+        let .Some(text) = decode_label(label) else { return false }
+        for c in text.chars() {
+            let class = bidi_class(c)
+            if class >= 1 && class <= 3 { right_to_left = true }
+        }
+        if !has_valid_joiners(text) { return false }
+        labels.push(text.clone())
+    }
+    if right_to_left { for label in labels { if !satisfies_bidi_rule(label) { return false } } }
+    true
+}
+
+/// The Unicode form of an `xn--` label, if it is the one encoding of a mapped, normalized,
+/// non-ASCII text.
+priv fn decode_label(label: str) -> Option<str> {
+    // `idna` bounds its quadratic decoder; so do we.
+    if label.len() > 2000 { return .None }
+    let text = std.url.punycode_decode(label[4..]) catch { std.Malformed { .. } => return .None }
+    let ascii = true
+    for c in text.chars() { if c >= 128 { ascii = false } }
+    if ascii { return .None }
+    let options = std.url.IdnaOptions { verify_dns_length: false, check_hyphens: false, use_std3_ascii_rules: false }
+    let again = std.url.domain_to_ascii_with(text, options) catch { std.Malformed { .. } => return .None }
+    if again != label { return .None }
+    .Some(text)
+}
+
+/// The value of the range of a generated table that holds `c`.
+priv fn lookup(starts: [u32], values: [u8], c: u32) -> u8 {
+    let low: u64 = 0
+    let high = starts.len()
+    while high - low > 1 {
+        let middle = low + (high - low) / 2
+        if starts[middle] <= c { low = middle } else { high = middle }
+    }
+    values[low]
+}
+
+priv fn bidi_class(c: u32) -> u8 { lookup(BIDI_STARTS, BIDI_VALUES, c) }
+priv fn joining_type(c: u32) -> u8 { lookup(JOINING_STARTS, JOINING_VALUES, c) }
+
+priv fn is_virama(c: u32) -> bool {
+    for v in VIRAMAS { if v == c { return true } }
+    false
+}
+
+/// The CONTEXTJ rules of RFC 5892 for U+200C and U+200D.
+priv fn has_valid_joiners(label: str) -> bool {
+    let chars: Vec<u32> = []
+    for c: u32 in label.chars() { chars.push(c) }
+    for i in 0..chars.len() {
+        let c = chars[i]
+        if c != 0x200C && c != 0x200D { continue }
+        if i == 0 { return false }
+        if is_virama(chars[i - 1]) { continue }
+        if c == 0x200D { return false }
+        // Between a left or dual joining character and a right or dual joining one,
+        // ignoring transparent characters.
+        let before = i
+        while before > 0 && joining_type(chars[before - 1]) == 4 { before -= 1 }
+        if before == 0 { return false }
+        let left = joining_type(chars[before - 1])
+        if left != 1 && left != 2 { return false }
+        let after = i + 1
+        while after < chars.len() && joining_type(chars[after]) == 4 { after += 1 }
+        if after == chars.len() { return false }
+        let right = joining_type(chars[after])
+        if right != 2 && right != 3 { return false }
+    }
+    true
+}
+
+/// The Bidi rule of RFC 5893 for one label.
+priv fn satisfies_bidi_rule(label: str) -> bool {
+    let classes: Vec<u8> = []
+    for c in label.chars() { classes.push(bidi_class(c)) }
+    if classes.is_empty() { return true }
+    let first = classes[0]
+    if first > 2 { return false }
+    let end = classes.len()
+    while end > 1 && classes[end - 1] == 6 { end -= 1 }
+    if first == 0 {
+        // Left to right: no R, AL or AN, and it ends in L or EN.
+        if end > 1 && classes[end - 1] != 0 && classes[end - 1] != 4 { return false }
+        for i in 1..end { if classes[i] != 0 && (classes[i] < 4 || classes[i] > 6) { return false } }
+        return true
+    }
+    // Right to left: no L, it ends in R, AL, AN or EN, and it does not mix EN with AN.
+    if end > 1 && (classes[end - 1] < 1 || classes[end - 1] > 4) { return false }
+    let european = false
+    let arabic = false
+    for i in 1..end {
+        if classes[i] == 0 || classes[i] == 7 { return false }
+        if classes[i] == 4 { european = true }
+        if classes[i] == 3 { arabic = true }
+    }
+    !(european && arabic)
+}

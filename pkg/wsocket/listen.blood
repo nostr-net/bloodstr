@@ -1,0 +1,83 @@
+/// A TCP listener for servers. Each accepted socket goes to [[accept]] in its own task.
+namespace wsocket;
+
+/// Connections the kernel holds for the listener until they are accepted.
+priv const BACKLOG: i32 = 1024
+
+/// A listening socket. It must be consumed by [[Listener.close]].
+pub linear struct Listener {
+    priv fd: std.os.Fd,
+    priv slot: std.sync.IoSlot,
+    priv addr: std.sys.SocketAddr,
+}
+
+/// Listens on `addr`. Port `0` picks a free port, see [[Listener.local_addr]].
+pub fn listen(addr: std.sys.SocketAddr) -> Listener needs { std.sys.Net } fails { Error } {
+    let fd = try { std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: BACKLOG })? } catch {
+        e => fail io_error(e),
+    }
+    let fd = set_nonblocking(move fd)?
+    match move try std.sys.Net.local_port(fd) {
+        .Ok(port) => Listener { fd, slot: std.sync.IoSlot.new(), addr: addr.with_port(port) },
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_error(e)
+        }
+    }
+}
+
+/// The bound address, with the port that was chosen.
+pub fn Listener.local_addr(l: Listener) -> std.sys.SocketAddr {
+    l.addr
+}
+
+/// The socket of the pending connection, if one can be taken now.
+priv fn take_pending(fd: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net } fails { Error } {
+    match move try std.sys.Net.accept_nonblocking(fd) {
+        .Ok(socket) => .Some(set_nonblocking(move socket)?),
+        .Err(e) => {
+            // The peer may have given up while it was queued.
+            if e.kind is .WouldBlock || (e.kind is .Other { code } && code == std.os.ECONNABORTED) { return .None }
+            fail io_error(e)
+        }
+    }
+}
+
+/// The non-blocking socket of the next connection, waiting at most `timeout` for one (then
+/// `Timeout`). Hand it to [[accept]].
+pub fn Listener.accept(mut l: Listener, timeout: Option<std.time.Duration> = .None) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline = deadline_after(timeout)
+    loop {
+        match move take_pending(l.fd)? {
+            .Some(socket) => return socket,
+            .None => (),
+        }
+        await_fd(mut l.slot, l.fd.borrow(), std.sys.Interest.of(.Readable), deadline)?
+    }
+}
+
+/// Blocks until a connection is pending (`Socket`), one of `sources` (minted by `slot`) is ready,
+/// or `deadline_ns` passes, as for [[Conn.wait]].
+pub fn Listener.wait(l: Listener, mut slot: std.sync.IoSlot, sources: [std.sync.WaitSource], deadline_ns: Option<u64> = .None) -> Wake
+    needs { std.sys.Poll } fails { Error } {
+    let src = watch_fd(l.fd.borrow(), mut slot, std.sys.Interest.of(.Readable))?
+    let all: Vec<std.sync.WaitSource> = Vec.with_capacity(sources.len() + 1)
+    all.push(src)
+    for s in sources {
+        all.push(s)
+    }
+    let ready: Result<Option<u32>, Error> = try wait_sources(mut slot, all.view_of(), deadline_ns)
+    unwatch(mut slot, src)?
+    match ready? {
+        .None => .Timeout,
+        .Some(i) => if i == 0 { Wake.Socket } else { Wake.Source(i - 1) },
+    }
+}
+
+/// Stops listening and releases the socket.
+pub fn Listener.close(move l: Listener) needs { std.sys.Net, std.sys.Poll } {
+    let Listener { fd, slot, addr } = move l
+    close_slot(move slot)
+    std.sys.Net.close_quiet(move fd)
+}

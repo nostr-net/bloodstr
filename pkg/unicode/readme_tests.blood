@@ -1,0 +1,17 @@
+/// The code of README.md.
+namespace unicode.readme
+
+priv fn example() fails { std.Malformed } {
+    assert unicode.nfc("e\u{301}") == "\u{e9}"
+    assert unicode.nfd("\u{e9}") == "e\u{301}"
+    assert unicode.nfkc("\u{fb01}") == "fi"
+    assert unicode.lowercase("ΟΔΟΣ") == "οδος"
+
+    let password = unicode.nfkc_secret("\u{ff50}ass")?
+    defer password.wipe()
+    assert password.with_bytes { bytes => bytes == std.bytes.of_str("pass") }
+}
+
+test "the README example" {
+    example()?
+}

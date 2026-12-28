@@ -1,0 +1,30 @@
+/// NIP-42: authentication of clients to relays.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/42.md>
+namespace nostr.nip42
+
+/// The event (kind 22242) a client signs and sends in `AUTH` to answer a relay's challenge.
+pub fn auth(relay: nostr.RelayUrl, challenge: str) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["challenge", challenge])
+    tags.push_row(["relay", relay.as_str()])
+    nostr.Draft { kind: .Authentication, tags }
+}
+
+/// Whether the event is of kind 22242 and its tags name `relay` and `challenge`. The relay
+/// also has to verify the signature and that `created_at` is recent.
+pub fn answers(event: nostr.Event, relay: nostr.RelayUrl, challenge: str) -> bool {
+    if event.kind != .Authentication { return false }
+    let relay_named = false
+    let challenge_named = false
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let .Some(value) = tag.value() else { continue }
+        match tag.name() {
+            "challenge" => challenge_named = challenge_named || value == challenge
+            "relay" => if (try nostr.RelayUrl.parse(value)) is .Ok(named) && named == relay { relay_named = true }
+            _ => {}
+        }
+    }
+    relay_named && challenge_named
+}

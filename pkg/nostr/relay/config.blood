@@ -1,0 +1,119 @@
+/// How a relay is set up: everything of [[run]] that is not a service.
+namespace nostr.relay
+
+/// The settings of a relay, passed as labels: `run(auth: .Read, ..)`.
+pub struct Config {
+    /// Where to listen; port `0` picks a free one.
+    pub address: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    /// The URL NIP-42 `relay` tags must name; `.None` is `ws://` (under [[run_tls]], `wss://`) and
+    /// the address listened on.
+    pub url: Option<nostr.RelayUrl> = .None
+    pub auth: Auth = .OnDemand
+    pub gift_wraps: GiftWraps = .Anyone
+    /// Accept only events this key wrote or is tagged in.
+    pub owner: Option<nostr.PublicKey> = .None
+    /// Refused besides the kinds that mean nothing on their own: seals, zap requests and the
+    /// authentication events of NIP-42, NIP-98 and Blossom.
+    pub blocked_kinds: Vec<nostr.Kind> = []
+    /// The NIP-13 difficulty every event must have and commit to.
+    pub min_difficulty: Option<u8> = .None
+    pub limits: Limits = Limits {}
+    pub rates: Rates = Rates {}
+    /// The NIP-11 document, served over HTTP on the same port. Without `supported_nips` or
+    /// `limitation` the relay fills in its own.
+    pub info: nostr.nip11.Document = nostr.nip11.Document {}
+    /// For tests of clients: a new connection is answered only after this long.
+    pub handshake_delay: Option<std.time.Duration> = .None
+}
+
+/// When NIP-42 authentication is required. A policy can ask for it at any time by refusing with
+/// `.AuthRequired`, and NIP-70 protected events always need it.
+@derive(Copy, Eq, Show)
+pub enum Auth {
+    OnDemand
+    /// To publish.
+    Write
+    /// To query and subscribe.
+    Read
+    ReadAndWrite
+}
+
+priv fn covers_writes(a: Auth) -> bool { a is .Write | .ReadAndWrite }
+priv fn covers_reads(a: Auth) -> bool { a is .Read | .ReadAndWrite }
+
+/// Who is served gift wraps (NIP-59).
+@derive(Copy, Eq, Show)
+pub enum GiftWraps {
+    Anyone
+    /// Only the authenticated key named in their `p` tag.
+    Recipient
+}
+
+/// What one relay and each of its connections may hold.
+pub struct Limits {
+    /// Connections open at once; `.None` is no limit.
+    pub max_connections: Option<u64> = .None
+    /// Connections that have not finished their HTTP request.
+    pub max_pending_handshakes: u64 = 128
+    pub handshake_timeout: std.time.Duration = std.time.seconds(10)
+    /// Largest WebSocket message and frame.
+    pub max_message_bytes: u64 = 5_242_880
+    /// Largest event, as bytes of JSON.
+    pub max_event_bytes: u64 = 65_536
+    /// Subscriptions open at once on a connection.
+    pub max_subscriptions: u64 = 500
+    /// The `REQ` messages of the open subscriptions of a connection, together.
+    pub max_subscription_bytes: u64 = 1_048_576
+    /// Longest subscription ID in UTF-8 bytes.
+    pub max_subscription_id_bytes: u64 = 250
+    /// Filters in one `REQ`.
+    pub max_filters: u64 = 20
+    /// Stored events one filter is answered with.
+    pub max_results: u64 = 500
+    /// NIP-77 reconciliations open at once on a connection.
+    pub max_sync_subscriptions: u64 = 10
+    /// Events the open reconciliations of a connection cover, together.
+    pub max_sync_items: u64 = 50_000
+    /// Live events a connection may fall behind before its subscriptions are closed.
+    pub max_backlog: u64 = 1024
+}
+
+/// What a connection may send, each kind of message from a bucket of its own.
+pub struct Rates {
+    /// WebSocket messages of any type; a connection over this rate is dropped.
+    pub messages: ratelimit.Config = ratelimit.Config { rate: ratelimit.Rate.per_minute(6_000), burst: 6_000 }
+    pub events: ratelimit.Config = ratelimit.Config { rate: ratelimit.Rate.per_minute(60), burst: 60 }
+    /// `REQ`, `COUNT` and `NEG-OPEN`.
+    pub queries: ratelimit.Config = ratelimit.Config { rate: ratelimit.Rate.per_minute(1_200), burst: 1_200 }
+    /// `NEG-MSG`.
+    pub sync_messages: ratelimit.Config = ratelimit.Config { rate: ratelimit.Rate.per_minute(1_200), burst: 1_200 }
+    /// `AUTH`, counted before the signature is checked.
+    pub auth: ratelimit.Config = ratelimit.Config { rate: ratelimit.Rate.per_minute(30), burst: 30 }
+}
+
+/// What the tasks and workers of a running relay read of its [[Config]].
+priv struct Rules {
+    auth: Auth
+    gift_wraps: GiftWraps
+    owner: Option<nostr.PublicKey>
+    blocked_kinds: Vec<nostr.Kind>
+    min_difficulty: Option<u8>
+    limits: Limits
+    rates: Rates
+    handshake_delay: Option<std.time.Duration>
+}
+
+priv fn rules_of(config: Config) -> Rules {
+    Rules {
+        auth: config.auth, gift_wraps: config.gift_wraps, owner: config.owner,
+        blocked_kinds: config.blocked_kinds.clone(), min_difficulty: config.min_difficulty,
+        limits: config.limits.clone(), rates: config.rates.clone(), handshake_delay: config.handshake_delay,
+    }
+}
+
+priv fn close_tls(move tls: Option<tls.TlsServer>) {
+    match move tls {
+        .Some(server) => server.close(),
+        .None => (),
+    }
+}

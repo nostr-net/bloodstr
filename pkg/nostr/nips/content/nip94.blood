@@ -1,0 +1,131 @@
+/// NIP-94: file metadata.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/94.md>
+namespace nostr.nip94
+
+/// A shared file (kind 1063). NIP-96 and Blossom servers answer with the same tags.
+@derive(Eq, Show)
+pub struct File {
+    pub url: nostr.Url
+    /// The MIME type, in lowercase.
+    pub mime_type: str
+    /// SHA-256 of the file.
+    pub hash: nostr.Sha256Hash
+    /// The caption.
+    pub description: str = ""
+    /// SHA-256 of the file before the server transformed it.
+    pub original_hash: Option<nostr.Sha256Hash> = .None
+    /// In bytes.
+    pub size: Option<u64> = .None
+    /// In pixels.
+    pub dimensions: Option<nostr.image.Dimensions> = .None
+    pub magnet: Option<str> = .None
+    pub torrent_infohash: Option<str> = .None
+    /// Shown while the file loads.
+    pub blurhash: Option<str> = .None
+    /// A small picture of the same aspect ratio.
+    pub thumbnail: Option<Preview> = .None
+    /// A preview of the same dimensions.
+    pub image: Option<Preview> = .None
+    /// A text excerpt.
+    pub summary: Option<str> = .None
+    /// Description for accessibility.
+    pub alt: Option<str> = .None
+    /// Other places to download from.
+    pub fallbacks: Vec<nostr.Url> = []
+    /// The type of the serving service, such as `nip96`.
+    pub service: Option<str> = .None
+}
+
+/// A picture standing for a file.
+@derive(Eq, Hash, Show)
+pub struct Preview {
+    pub url: nostr.Url
+    pub hash: Option<nostr.Sha256Hash> = .None
+}
+
+pub fn File.to_draft(f: File) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["url", f.url.as_str()])
+    tags.push_row(["m", f.mime_type])
+    tags.push_row(["x", f.hash.to_hex()])
+    if f.original_hash is .Some(hash) { tags.push_row(["ox", hash.to_hex()]) }
+    if f.size is .Some(size) {
+        let bytes = "$size"
+        tags.push_row(["size", bytes])
+    }
+    if f.dimensions is .Some(dimensions) {
+        let pixels = "$dimensions"
+        tags.push_row(["dim", pixels])
+    }
+    push_text(mut tags, "magnet", f.magnet)
+    push_text(mut tags, "i", f.torrent_infohash)
+    push_text(mut tags, "blurhash", f.blurhash)
+    if f.thumbnail is .Some(preview) { push_preview(mut tags, "thumb", preview) }
+    if f.image is .Some(preview) { push_preview(mut tags, "image", preview) }
+    push_text(mut tags, "summary", f.summary)
+    push_text(mut tags, "alt", f.alt)
+    for url in f.fallbacks { tags.push_row(["fallback", url.as_str()]) }
+    push_text(mut tags, "service", f.service)
+    nostr.Draft { kind: .FileMetadata, content: f.description.clone(), tags }
+}
+
+priv fn push_text(mut tags: nostr.Tags, name: str, value: Option<str>) {
+    if value is .Some(text) { tags.push_row([name, text]) }
+}
+
+priv fn push_preview(mut tags: nostr.Tags, name: str, preview: Preview) {
+    if preview.hash is .Some(hash) {
+        tags.push_row([name, preview.url.as_str(), hash.to_hex()])
+    } else {
+        tags.push_row([name, preview.url.as_str()])
+    }
+}
+
+pub fn File.parse(event: nostr.Event) -> File fails { nostr.Error } {
+    if event.kind != .FileMetadata { fail nostr.Error.WrongKind { expected: .FileMetadata, found: event.kind } }
+    let file = File.from_tags(event.tags)?
+    file.description = event.content.clone()
+    file
+}
+
+/// Reads the metadata from tags. The first tag of a name wins; an optional one that does not
+/// parse is skipped.
+pub fn File.from_tags(tags: nostr.Tags) -> File fails { nostr.Error } {
+    let .Some(address) = tags.value("url") else { fail nostr.Error.MissingTag { name: "url" } }
+    let url = nostr.Url.parse(address) catch { _ => fail nostr.Error.InvalidTag { name: "url" } }
+    let .Some(mime_type) = tags.value("m") else { fail nostr.Error.MissingTag { name: "m" } }
+    let .Some(digest) = tags.value("x") else { fail nostr.Error.MissingTag { name: "x" } }
+    let hash = nostr.Sha256Hash.from_hex(digest) catch { _ => fail nostr.Error.InvalidTag { name: "x" } }
+    let file = File {
+        url,
+        mime_type: mime_type.to_owned(),
+        hash,
+        magnet: text(tags, "magnet"),
+        torrent_infohash: text(tags, "i"),
+        blurhash: text(tags, "blurhash"),
+        thumbnail: preview(tags, "thumb"),
+        image: preview(tags, "image"),
+        summary: text(tags, "summary"),
+        alt: text(tags, "alt"),
+        service: text(tags, "service"),
+    }
+    if tags.value("ox") is .Some(value) { file.original_hash = (try nostr.Sha256Hash.from_hex(value)).ok() }
+    if tags.find("size") is .Some(tag) { file.size = (try tag.number(1)).ok() }
+    if tags.value("dim") is .Some(value) { file.dimensions = (try nostr.image.Dimensions.parse(value)).ok() }
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        if tag.name() != "fallback" { continue }
+        if (try nostr.Url.parse(tag.value() ?? "")) is .Ok(fallback) { file.fallbacks.push(fallback.clone()) }
+    }
+    file
+}
+
+priv fn text(tags: nostr.Tags, name: str) -> Option<str> { tags.value(name).map { move value => value.to_owned() } }
+
+priv fn preview(tags: nostr.Tags, name: str) -> Option<Preview> {
+    let tag = tags.find(name)?
+    let url = (try nostr.Url.parse(tag.value() ?? "")).ok()?
+    let hash: Option<nostr.Sha256Hash> = match tag.optional(2) { .Some(hex) => (try nostr.Sha256Hash.from_hex(hex)).ok(), .None => .None }
+    .Some(Preview { url, hash })
+}

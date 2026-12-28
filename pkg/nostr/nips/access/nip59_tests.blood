@@ -1,0 +1,146 @@
+namespace nostr.nip59
+
+priv fn alice() -> nostr.Keys fails { nostr.Error } {
+    nostr.Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+}
+priv fn bob() -> nostr.Keys fails { nostr.Error } {
+    nostr.Keys.parse("7b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+}
+
+priv fn public_key_of(move keys: nostr.Keys) -> nostr.PublicKey {
+    let public_key = keys.public_key()
+    keys.wipe()
+    public_key
+}
+
+/// A note by `author`, ready to be wrapped.
+priv fn rumor_of(content: str, author: nostr.PublicKey) -> nostr.Rumor needs { std.sys.Clock } {
+    nostr.Draft { kind: .TextNote, content: content.clone() }.to_rumor(author)
+}
+
+/// `gift_wrap` opened with `keys`.
+priv fn open_with(move keys: nostr.Keys, gift_wrap: nostr.Event) -> Result<Gift, Error> needs { std.sys.Clock, std.sys.Random } {
+    provide { nostr.Signer.Local(move keys) } { try unwrap(gift_wrap) }
+}
+
+priv const WEEK: i64 = 604_800
+
+/// Whether the expiration tag lies one week after the event's own timestamp.
+priv fn expires_after_a_week(e: nostr.Event) -> bool {
+    match e.tags.expiration() {
+        .Some(at) => at.secs - e.created_at.secs == 604_800
+        .None => false
+    }
+}
+
+test "the receiver opens what the sender wrapped" {
+    provide { std.sys.Host } {
+        let sender = public_key_of(alice()?)
+        let receiver = public_key_of(bob()?)
+        let rumor = rumor_of("Test", sender)
+        let wrapped = provide { nostr.Signer.Local(alice()?) } { wrap(rumor, receiver)? }
+        assert wrapped.kind == .GiftWrap
+        assert wrapped.tags == nostr.Tags.from_rows([["p", receiver.to_hex()]])?
+        assert wrapped.pubkey != sender
+        assert open_with(bob()?, wrapped) == .Ok(Gift { sender, rumor })
+        assert open_with(alice()?, wrapped) is .Err(.Signer { .. })
+    }
+}
+
+test "only an untouched gift wrap is opened" {
+    provide { std.sys.Host } {
+        let receiver = public_key_of(bob()?)
+        let rumor = rumor_of("Test", public_key_of(alice()?))
+        let wrapped = provide { nostr.Signer.Local(alice()?) } { wrap(rumor, receiver)? }
+        wrapped.created_at = wrapped.created_at.add_secs(1)
+        assert open_with(bob()?, wrapped) == .Err(.Invalid { cause: .IdMismatch })
+        wrapped.kind = .TextNote
+        assert open_with(bob()?, wrapped) == .Err(.NotGiftWrap { found: .TextNote })
+    }
+}
+
+test "a seal is signed by the author and names no receiver" {
+    provide { std.sys.Host } {
+        let sender = public_key_of(alice()?)
+        let before = nostr.Timestamp.now()
+        let sealed = provide { nostr.Signer.Local(alice()?) } { seal(rumor_of("Test", sender), public_key_of(bob()?))? }
+        sealed.verify()?
+        assert sealed.kind == .Seal && sealed.pubkey == sender && sealed.tags.is_empty()
+        assert sealed.created_at <= nostr.Timestamp.now()
+        assert sealed.created_at.secs > before.secs - TIMESTAMP_SPREAD_SECS
+    }
+}
+
+test "a rumor of another author is refused" {
+    provide { std.sys.Host } {
+        let receiver = public_key_of(bob()?)
+        let other = nostr.Keys.parse("5b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+        let rumor = rumor_of("spoofed", public_key_of(move other))
+        let wrapped = provide { nostr.Signer.Local(alice()?) } { wrap(rumor, receiver)? }
+        assert open_with(bob()?, wrapped) == .Err(.SenderMismatch)
+    }
+}
+
+priv fn signed_by_alice(move draft: nostr.Draft) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let keys = alice()?
+    defer keys.wipe()
+    draft.sign(keys)?
+}
+
+/// A gift wrap for bob around any `inner` event, as a careless sender could build it.
+priv fn wrapping(inner: nostr.Event) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.nip44.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let content = nostr.nip44.encrypt(keys, public_key_of(bob()?), std.json.encode(inner))?
+    nostr.Draft { kind: .GiftWrap, content }.sign(keys)?
+}
+
+test "a wrap around anything but an empty seal is refused" {
+    provide { std.sys.Host } {
+        let note = signed_by_alice(nostr.Draft { kind: .TextNote })?
+        assert open_with(bob()?, wrapping(note)?) == .Err(.NotSeal { found: .TextNote })
+        let tagged = signed_by_alice(nostr.Draft { kind: .Seal, tags: nostr.Tags.from_rows([["t", "x"]])? })?
+        assert open_with(bob()?, wrapping(tagged)?) == .Err(.SealHasTags)
+        let forged = signed_by_alice(nostr.Draft { kind: .Seal })?
+        forged.content = "x"
+        assert open_with(bob()?, wrapping(forged)?) == .Err(.Invalid { cause: .IdMismatch })
+    }
+}
+
+test "the expiration is counted from the wrap's own timestamp" {
+    provide { std.sys.Host } {
+        let receiver = public_key_of(bob()?)
+        let rumor = rumor_of("Test", public_key_of(alice()?))
+        provide { nostr.Signer.Local(alice()?) } {
+            let expiring = wrap(rumor, receiver, retention: .Expire(std.time.seconds(WEEK)))?
+            assert expiring.kind == .GiftWrap && expires_after_a_week(expiring)
+            let ephemeral = wrap(rumor, receiver, retention: .Ephemeral)?
+            assert ephemeral.kind == .GiftWrapEphemeral && ephemeral.tags.expiration() == .None
+            assert wrap(rumor, receiver)?.tags.expiration() == .None
+        }
+    }
+}
+
+test "extra tags stay on the wrap" {
+    provide { std.sys.Host } {
+        let receiver = public_key_of(bob()?)
+        let rumor = rumor_of("Test", public_key_of(alice()?))
+        let extra = nostr.Tags.from_rows([["d", "wrap"]])?
+        let wrapped = provide { nostr.Signer.Local(alice()?) } { wrap(rumor, receiver, tags: extra)? }
+        assert wrapped.tags.identifier() == .Some("wrap")
+        assert open_with(bob()?, wrapped) is .Ok(gift) && gift.rumor.tags.is_empty()
+    }
+}
+
+test "any rumor survives the wrap" {
+    provide { std.sys.Host } {
+        let sender = public_key_of(alice()?)
+        let receiver = public_key_of(bob()?)
+        for content in ["", "a", "\n\"\\ \u{1} ünïcode", std.text.repeat("x", 4096)] {
+            let tags = nostr.Tags.from_rows([["subject", content.clone()], ["p", receiver.to_hex()]])?
+            let rumor = nostr.Draft { kind: .PrivateDirectMessage, content: content.clone(), tags }.to_rumor(sender)
+            let wrapped = provide { nostr.Signer.Local(alice()?) } { wrap(rumor, receiver)? }
+            assert open_with(bob()?, wrapped) == .Ok(Gift { sender, rumor })
+        }
+    }
+}

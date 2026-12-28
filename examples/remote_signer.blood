@@ -1,0 +1,43 @@
+/// Signs a note with a key that stays in a remote signer (NIP-46). Pass the signer's `bunker://`
+/// URI, or nothing to invite a signer with a `nostrconnect://` URI:
+/// `blood run examples.remote_signer.main -- <bunker-uri>`
+namespace examples.remote_signer
+
+priv const RELAY: str = "wss://nos.lol"
+
+/// Shows the page the signer asks the user to open before it answers.
+priv layer Print: nostr.client.AuthPrompt needs { std.sys.Stdio } {
+    fn show(url: nostr.Url) { std.sys.Stdio.eprintln("approve the request at $url") }
+}
+
+priv fn sign_remotely(keys: nostr.Keys)
+    needs { nostr.Relays, nostr.client.AuthPrompt, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Stdio }
+    fails { nostr.Error, nostr.nip46.Error, nostr.Signer.Error, std.sys.IoError } {
+    let pairing: nostr.client.SignerPairing = match std.sys.Env.arg(0) {
+        .Some(text) => .from_bunker(nostr.nip46.BunkerUri.parse(text)?)
+        .None => nostr.client.invite_signer(keys, relays: [nostr.RelayUrl.parse(RELAY)?]) { uri =>
+            let text = uri.to_uri()
+            std.sys.Stdio.eprintln("give this to your signer:")
+            std.sys.Stdio.write_out(text.expose_bytes()) catch { e => std.sys.Stdio.eprintln("$e") }
+            std.sys.Stdio.eprintln("")
+            text.wipe()
+        }?
+    }
+    provide { nostr.client.RemoteSigner(move pairing, keys.duplicate(), .{}) } {
+        let note = nostr.Signer.sign(.{ kind: .TextNote, content: "Signed by a remote signer" })?
+        std.sys.Stdio.write_out("${std.json.encode(note)}\n")?
+    }
+}
+
+pub fn main() fails { nostr.Error, nostr.nip46.Error, nostr.Signer.Error, nostr.client.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.client.Defaults } {
+        // This program's own key towards the signer; keeping it would pair once for good.
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        provide { Print } {
+            nostr.client.run { client =>
+                provide { nostr.client.Live(client) } { sign_remotely(keys)? }
+            }?
+        }
+    }
+}

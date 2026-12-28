@@ -1,0 +1,56 @@
+namespace nostr
+
+/// The name a client gives to a subscription.
+@derive(Eq, Ord, Hash)
+pub struct SubscriptionId { priv id: str }
+
+pub fn SubscriptionId.new(id: str) -> SubscriptionId { SubscriptionId { id: id.clone() } }
+
+/// 16 random bytes in hex.
+pub fn SubscriptionId.generate() -> SubscriptionId needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(16) catch { errno => fail Error.Random { errno } }
+    SubscriptionId { id: std.enc.hex_str(bytes) }
+}
+
+pub fn SubscriptionId.as_str(s: SubscriptionId) -> view str { s.id }
+
+impl Show for SubscriptionId { fn show(x: SubscriptionId, mut s: str) { s.push(x.id) } }
+impl std.Json for SubscriptionId {
+    fn to_json(x: SubscriptionId, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.id) }
+    fn from_json(bytes: [u8], mut at: u64) -> SubscriptionId fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> SubscriptionId fails { std.json.Bad } {
+        SubscriptionId { id: json_string(bytes, mut at)? }
+    }
+    fn absent() -> SubscriptionId fails { std.json.Bad } { fail json_missing("a subscription ID") }
+}
+
+/// Writes `,<value>`: the next element of a message array.
+priv fn put_next<T: std.Json>(mut out: [u8], mut at: u64, value: T) {
+    put_bytes(mut out, mut at, b",")
+    std.Json.to_json(value, mut out, mut at)
+}
+
+/// Reads the next element of a message array.
+priv fn next_element<T: std.Json>(bytes: [u8], mut at: u64) -> T fails { std.json.Bad } {
+    if !json_more(bytes, mut at, ']', false)? { fail json_expected(at, "one more message element") }
+    at = std.json.skip_ws(bytes, at)
+    json_value<T>(bytes, mut at)?
+}
+
+/// Reads the next element, a string.
+priv fn next_string(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    if !json_more(bytes, mut at, ']', false)? { fail json_expected(at, "one more message element") }
+    json_string(bytes, mut at)?
+}
+
+/// Opens a message array and reads its name.
+priv fn message_name(bytes: [u8], mut at: u64) -> str fails { std.json.Bad } {
+    json_open(bytes, mut at, '[')?
+    if !json_more(bytes, mut at, ']', true)? { fail json_expected(at, "a message name") }
+    json_string(bytes, mut at)?
+}
+
+/// Skips elements reserved for future extensions, to the end of the array.
+priv fn skip_rest(bytes: [u8], mut at: u64) fails { std.json.Bad } {
+    while json_more(bytes, mut at, ']', false)? { std.json.skip_value(bytes, mut at)? }
+}

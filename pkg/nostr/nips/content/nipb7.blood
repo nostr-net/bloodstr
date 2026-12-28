@@ -1,0 +1,23 @@
+/// NIP-B7: the Blossom servers a user uploads to.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/B7.md>
+namespace nostr.nipb7
+
+/// The list of a user's servers (kind 10063), the preferred one first.
+pub fn server_list(servers: [nostr.Url]) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for server in servers { tags.push_row(["server", server.as_str()]) }
+    nostr.Draft { kind: .BlossomServerList, tags }
+}
+
+/// The servers of a server list; `server` tags that are no URL are skipped.
+pub fn servers(event: nostr.Event) -> Vec<nostr.Url> fails { nostr.Error } {
+    if event.kind != .BlossomServerList { fail nostr.Error.WrongKind { expected: .BlossomServerList, found: event.kind } }
+    let out: Vec<nostr.Url> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "server" { continue }
+        if (try nostr.Url.parse(tag.value() ?? "")) is .Ok(url) { out.push(url.clone()) }
+    }
+    out
+}

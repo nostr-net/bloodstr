@@ -1,0 +1,30 @@
+/// Publishes a note and reads the author's notes back.
+namespace examples.hello
+
+fn greet(keys: nostr.Keys) -> Vec<nostr.Event>
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.Relays.Error } {
+    let note = nostr.Draft { kind: .TextNote, content: "Hello from Blood" }.sign(keys)?
+    nostr.Relays.publish(note)?
+    nostr.Relays.fetch([nostr.Filter { authors: .Some([keys.public_key()]), limit: .Some(10) }])?
+}
+
+pub fn main() fails { nostr.Error, nostr.Relays.Error, nostr.client.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.client.Defaults } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.client.run(relays: ["wss://nos.lol"]) { client =>
+            provide { nostr.client.Live(client) } {
+                for event in greet(keys)? { std.sys.Stdio.write_out("${event.id}: ${event.content}\n")? }
+            }
+        }?
+    }
+}
+
+test "greet publishes one note" {
+    provide { std.sys.Host, nostr.Relays.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        assert greet(keys)?[0].content == "Hello from Blood"
+    }
+}

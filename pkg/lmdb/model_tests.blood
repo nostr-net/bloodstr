@@ -1,0 +1,405 @@
+// Random operation sequences against a sorted-vector model, for every flag combination the
+// consumers use, with aborts, reopens and a full page walk after each commit.
+namespace lmdb;
+
+priv struct Pair {
+    priv k: Vec<u8>
+    priv v: Vec<u8>
+}
+
+/// What the model expects of one database, and how its keys and values are made.
+priv struct Shape {
+    priv name: str
+    priv multi: bool
+    priv keys_order: Order = .Lexical
+    priv values_order: Order = .Lexical
+    priv width: Width = .Varying
+    priv custom: bool = false
+    priv keys: u64
+    /// Values of a fixed-width database have this size; 0 means any size.
+    priv fixed: u64 = 0
+    priv big: bool = false
+}
+
+priv fn by_length_then_bytes(a: [u8], b: [u8]) -> std.Ordering {
+    if a.len() != b.len() { return a.len().cmp(b.len()) }
+    std.bytes.cmp(a, b)
+}
+
+priv fn handle(mut w: WriteTxn, s: Shape) -> OrderedDb fails { Error } {
+    if s.multi {
+        let db = w.create_multi_db(s.name, keys: s.keys_order, values: s.values_order, width: s.width)?
+        if !s.custom { return db.ordered() }
+        return db.ordered_by(by_length_then_bytes).values_ordered_by(by_length_then_bytes).ordered()
+    }
+    let db = w.create_db(s.name, keys: s.keys_order)?
+    if !s.custom { return db.ordered() }
+    db.ordered_by(by_length_then_bytes)
+}
+
+/// The handle of an existing database, for a read transaction.
+priv fn existing(t: ReadTxn, s: Shape) -> OrderedDb fails { Error } {
+    if s.multi {
+        let db = t.open_multi_db(s.name)?
+        if !s.custom { return db.ordered() }
+        return db.ordered_by(by_length_then_bytes).values_ordered_by(by_length_then_bytes).ordered()
+    }
+    let db = t.open_db(s.name)?
+    if !s.custom { return db.ordered() }
+    db.ordered_by(by_length_then_bytes)
+}
+
+priv fn create(mut w: WriteTxn, s: Shape) fails { Error } { let _ = handle(mut w, s)? }
+
+priv fn mix(x: u64) -> u64 { std.rand.splitmix_mix(x) }
+
+/// Key number `i`: the same bytes every time, 1 to 511 long, mostly short.
+priv fn make_key(s: Shape, i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.keys_order is .Integer {
+        let v: u64 = mix(i)
+        for b in 0u64..8 { out.push(((v >> (b * 8)) & 255).to_u8()) }
+        return out
+    }
+    let h: u64 = mix(i + 17)
+    let len: u64 = if h % 16 == 0 { 400 + h % 112 } else if h % 4 == 0 { 30 + h % 90 } else { 1 + h % 16 }
+    let state: u64 = h
+    for n in 0..len {
+        if n % 8 == 0 { state = mix(state) }
+        out.push(((state >> ((n % 8) * 8)) & 255).to_u8())
+    }
+    out
+}
+
+priv fn make_value(s: Shape, mut r: std.rand.Rng) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if s.multi {
+        // A small value space, so that pairs repeat.
+        let v: u64 = r.below(2000)
+        let len: u64 = if s.fixed != 0 { s.fixed } else { 1 + mix(v) % (if v % 50 == 0 { 511 } else { 24 }) }
+        let state: u64 = mix(v + 1)
+        for n in 0..len {
+            if n % 8 == 0 { state = mix(state) }
+            out.push(((state >> ((n % 8) * 8)) & 255).to_u8())
+        }
+        return out
+    }
+    let pick: u64 = r.below(100)
+    let len: u64 = if pick < 3 {
+        0
+    } else if pick < 80 {
+        r.below(64)
+    } else if pick < 90 {
+        r.below(2100)
+    } else if s.big && pick < 99 {
+        r.below(12000)
+    } else if s.big {
+        r.below(200001)
+    } else {
+        r.below(64)
+    }
+    let seed: u64 = r.next()
+    for n in 0..len { out.push(((seed + n * 31) & 255).to_u8()) }
+    out
+}
+
+/// The position of the first pair not below `(k, v)`, and whether it matches. Without duplicates
+/// only the key counts.
+priv fn model_find(m: Vec<Pair>, db: OrderedDb, dup: bool, k: [u8], v: [u8]) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = m.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        let order: std.Ordering = compare(db.cmp, m[mid].k, k)
+        let full: std.Ordering = if order is .Equal && dup { compare(db.dcmp, m[mid].v, v) } else { order }
+        if full is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    let same: bool = lo < m.len() && compare(db.cmp, m[lo].k, k) is .Equal &&
+        (!dup || compare(db.dcmp, m[lo].v, v) is .Equal)
+    (lo, same)
+}
+
+/// The position of the first pair with a key not below `k`.
+priv fn model_lower(m: Vec<Pair>, db: OrderedDb, k: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = m.len()
+    while lo < hi {
+        let mid: u64 = (lo + hi) / 2
+        if compare(db.cmp, m[mid].k, k) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn model_has_key(m: Vec<Pair>, db: OrderedDb, at: u64, k: [u8]) -> bool {
+    at < m.len() && compare(db.cmp, m[at].k, k) is .Equal
+}
+
+priv fn expect_entry(found: Option<Entry>, m: Vec<Pair>, at: u64) {
+    if at < m.len() {
+        assert found.is_some()
+        if found is .Some(e) {
+            assert std.bytes.cmp(e.key, m[at].k) is .Equal
+            assert std.bytes.cmp(e.value, m[at].v) is .Equal
+        }
+    } else {
+        assert found.is_none()
+    }
+}
+
+/// Compares the database with the model: both directions, counts and random probes.
+priv fn verify(t: ReadTxn, s: Shape, m: Vec<Pair>, mut r: std.rand.Rng) fails { Error } {
+    let db: OrderedDb = existing(t, s)?
+    assert t.len(db)? == m.len()
+    let c = t.cursor(db)
+    defer c.close()
+    for i in 0..m.len() { expect_entry(c.next(t)?, m, i) }
+    assert c.next(t)?.is_none()
+    let back = t.cursor(db)
+    defer back.close()
+    for i in 0..m.len() { expect_entry(back.prev(t)?, m, m.len() - 1 - i) }
+    assert back.prev(t)?.is_none()
+    for _ in 0..40 {
+        let key: Vec<u8> = make_key(s, r.below(s.keys + 20))
+        let at: u64 = model_lower(m, db, key)
+        let exact: bool = model_has_key(m, db, at, key)
+        let got: Option<[u8]> = t.get(db, key)?
+        assert got.is_some() == exact
+        if got is .Some(v) { assert std.bytes.cmp(v, m[at].v) is .Equal }
+        let seek = t.cursor(db)
+        defer seek.close()
+        expect_entry(seek.seek(t, key)?, m, at)
+        expect_entry(seek.find(t, key)?, m, if exact { at } else { m.len() })
+        if exact {
+            let n: u64 = 0
+            while model_has_key(m, db, at + n, key) { n += 1 }
+            assert seek.value_count(t)? == n
+            expect_entry(seek.last_value(t)?, m, at + n - 1)
+            expect_entry(seek.first_value(t)?, m, at)
+            if s.multi {
+                let value: Vec<u8> = make_value(s, mut r)
+                let (both, same) = model_find(m, db, true, key, value)
+                expect_entry(seek.find_value(t, key, value)?, m, if same { both } else { m.len() })
+                expect_entry(seek.seek_value(t, key, value)?, m, if model_has_key(m, db, both, key) { both } else { m.len() })
+            }
+            expect_entry(seek.find(t, key)?, m, at)
+            expect_entry(seek.next_key(t)?, m, at + n)
+        }
+    }
+}
+
+priv fn model_remove_key(mut m: Vec<Pair>, db: OrderedDb, key: [u8]) -> u64 {
+    let at: u64 = model_lower(m, db, key)
+    let n: u64 = 0
+    while model_has_key(m, db, at, key) {
+        let _ = try m.remove(at)
+        n += 1
+    }
+    n
+}
+
+/// Applies `ops` random operations to the transaction and the model alike.
+priv fn mutate(mut w: WriteTxn, s: Shape, mut m: Vec<Pair>, mut r: std.rand.Rng, ops: u64, drain: bool) fails { Error } {
+    let db: OrderedDb = handle(mut w, s)?
+    let dup: bool = s.multi
+    for _ in 0..ops {
+        let pick: u64 = r.below(100)
+        let put_below: u64 = if drain { 10 } else { 68 }
+        if pick < put_below {
+            // With few distinct keys, `dup_sort` keys collect enough values to leave their sub-page.
+            let key: Vec<u8> = make_key(s, if dup && r.below(2) == 0 { r.below(6) } else { r.below(s.keys) })
+            let value: Vec<u8> = make_value(s, mut r)
+            let (at, same) = model_find(m, db, dup, key, value)
+            let guarded: bool = r.below(10) == 0
+            let mode: PutMode = if guarded { .New } else { .Replace }
+            let has_key: bool = model_has_key(m, db, model_lower(m, db, key), key)
+            let out: Result<(), Error> = try w.put(db, key, value, mode)
+            if guarded && (if dup { same } else { has_key }) {
+                assert out is .Err(.KeyExists)
+            } else {
+                assert out.is_ok()
+                if same {
+                    m[at] = Pair { k: key, v: value }
+                } else {
+                    let _ = try m.insert(at, Pair { k: key, v: value })
+                }
+            }
+        } else if pick < put_below + 8 {
+            let key: Vec<u8> = make_key(s, r.below(s.keys))
+            let had: bool = model_remove_key(mut m, db, key) > 0
+            assert w.delete(db, key)? == had
+        } else if m.len() > 0 {
+            let at: u64 = r.below(m.len())
+            let key: Vec<u8> = m[at].k.clone()
+            let value: Vec<u8> = m[at].v.clone()
+            if r.below(3) == 0 {
+                // Delete through a cursor, which must then stand before the successor.
+                let c = w.as_read().cursor(db)
+                defer c.close()
+                assert c.find_value(w.as_read(), key, value)?.is_some()
+                c.delete(mut w)?
+                let _ = try m.remove(at)
+                expect_entry(c.current(w.as_read())?, m, at)
+                expect_entry(c.next(w.as_read())?, m, at)
+            } else if dup {
+                assert w.delete_value(OrderedMultiDb { db }, key, value)?
+                let _ = try m.remove(at)
+            } else {
+                assert w.delete(db, key)?
+                let _ = try m.remove(at)
+            }
+        }
+        if r.below(400) == 0 {
+            // A cursor keeps its place across unrelated writes.
+            let c = w.as_read().cursor(db)
+            defer c.close()
+            let first: bool = c.first(w.as_read())?.is_some()
+            if first {
+                let extra: Vec<u8> = make_key(s, s.keys + 100)
+                let value: Vec<u8> = make_value(s, mut r)
+                w.put(db, extra, value)?
+                let second: bool = m.len() > 1
+                let next: Option<Entry> = c.next(w.as_read())?
+                assert next.is_some() || !second
+                let _ = w.delete(db, extra)?
+                let _ = model_remove_key(mut m, db, extra)
+            }
+        }
+    }
+    assert w.as_read().len(db)? == m.len()
+}
+
+priv fn copy_model(m: Vec<Pair>) -> Vec<Pair> {
+    let out: Vec<Pair> = Vec.with_capacity(m.len())
+    for p in m { out.push(Pair { k: p.k.clone(), v: p.v.clone() }) }
+    out
+}
+
+/// One write transaction: mutate, verify while uncommitted, then commit or abort.
+priv fn round(mut w: WriteTxn, s: Shape, mut m: Vec<Pair>, mut r: std.rand.Rng, ops: u64, drain: bool) fails { Error } {
+    mutate(mut w, s, mut m, mut r, ops, drain)?
+    verify(w.as_read(), s, m, mut r)?
+}
+
+priv fn walked(env: Env, s: Shape, m: Vec<Pair>, mut r: std.rand.Rng) needs { std.sys.Fs } fails { Error } {
+    let t = env.begin_read()?
+    let out: Result<(), Error> = try verify_and_walk(mut t, s, m, mut r)
+    t.close()
+    out?
+}
+
+priv fn verify_and_walk(mut t: ReadTxn, s: Shape, m: Vec<Pair>, mut r: std.rand.Rng) fails { Error } {
+    verify(t, s, m, mut r)?
+    let db: OrderedDb = existing(t, s)?
+    check_snapshot(mut t, [db])?
+}
+
+priv fn run_rounds(env: Env, s: Shape, mut m: Vec<Pair>, mut r: std.rand.Rng, rounds: u64, ops: u64, drain: bool) needs { std.sys.Fs } fails { Error } {
+    for _ in 0..rounds {
+        let w = env.begin_write()?
+        let trial: Vec<Pair> = copy_model(m)
+        round(mut w, s, mut trial, mut r, ops, drain) catch {
+            e => {
+                w.abort()
+                fail e
+            },
+        }
+        if r.below(5) == 0 {
+            w.abort()
+        } else {
+            w.commit()?
+            m = copy_model(trial)
+        }
+        walked(env, s, m, mut r)?
+    }
+}
+
+priv fn empty_out(mut w: WriteTxn, s: Shape, mut m: Vec<Pair>) fails { Error } {
+    let db: OrderedDb = handle(mut w, s)?
+    while m.len() > 0 {
+        let at: u64 = (m.len() * 7) / 11
+        let key: Vec<u8> = m[at].k.clone()
+        let had: u64 = model_remove_key(mut m, db, key)
+        assert had > 0
+        assert w.delete(db, key)?
+    }
+    assert w.as_read().stat(db)?.depth == 0
+}
+
+priv fn run_model(path: str, s: Shape, seed: u64, rounds: u64, ops: u64)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error } {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let m: Vec<Pair> = []
+    let options: Options = Options { max_dbs: 4, map_size: 1073741824, durability: .Deferred }
+    with_env(path, options) { env =>
+        env.write { mut w => create(mut w, s)? }?
+        run_rounds(env, s, mut m, mut r, rounds, ops, false)?
+    }?
+    // Reopen, shrink, then delete everything.
+    with_env(path, options) { env =>
+        run_rounds(env, s, mut m, mut r, rounds, ops, true)?
+        env.write { mut w => empty_out(mut w, s, mut m)? }?
+        walked(env, s, m, mut r)?
+        run_rounds(env, s, mut m, mut r, 2, ops, false)?
+        env.write { mut w =>
+            let db: OrderedDb = handle(mut w, s)?
+            w.clear(db)?
+        }?
+        m.clear()
+        walked(env, s, m, mut r)?
+    }?
+}
+
+priv fn model_case(move s: Shape, seed: u64, rounds: u64, ops: u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Error } {
+    with_dir { path => run_model(path, s, seed, rounds, ops)? }?
+}
+
+test "model: plain keys with small and large values" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "plain", multi: false, keys: 3000, big: true }, 1, 12, 700)?
+    }
+}
+
+test "model: reverse keys" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "rev", multi: false, keys_order: .Reverse, keys: 1500 }, 2, 8, 600)?
+    }
+}
+
+test "model: integer keys" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "int", multi: false, keys_order: .Integer, keys: 6000 }, 3, 8, 1200)?
+    }
+}
+
+test "model: sorted duplicates" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "dup", multi: true, keys: 300 }, 4, 10, 900)?
+    }
+}
+
+test "model: fixed-size duplicates" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "fixed", multi: true, width: .Fixed, keys: 100, fixed: 32 }, 5, 8, 900)?
+    }
+}
+
+test "model: integer keys with fixed integer duplicates" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "intdup", multi: true, keys_order: .Integer, values_order: .Integer, width: .Fixed, keys: 100, fixed: 8 }, 6, 8, 900)?
+    }
+}
+
+test "model: reverse duplicates" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "revdup", multi: true, values_order: .Reverse, keys: 200 }, 7, 8, 700)?
+    }
+}
+
+test "model: custom comparators" {
+    provide { std.sys.Host } {
+        model_case(Shape { name: "custom", multi: true, custom: true, keys: 400 }, 8, 8, 700)?
+    }
+}

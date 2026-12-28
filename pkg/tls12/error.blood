@@ -1,0 +1,127 @@
+/// Why a connection failed, and the alert the server is told.
+namespace tls12
+
+/// A rule of the protocol the server broke.
+@derive(Eq, Copy)
+pub enum Rule {
+    BadRecord,
+    RecordOverflow,
+    BadRecordMac,
+    UnexpectedMessage,
+    Decode,
+    HandshakeTooLarge,
+    IllegalParameter,
+    ProtocolVersion,
+    UnsupportedSuite,
+    UnsupportedExtension,
+    Downgrade,
+    BadSignatureScheme,
+    BadSignature,
+    BadKeyShare,
+    BadFinished,
+    TooManyWarnings,
+}
+
+impl std.Show for Rule {
+    fn show(x: Self, mut s: str) {
+        s.push(match x {
+            .BadRecord => "malformed record",
+            .RecordOverflow => "record too long",
+            .BadRecordMac => "record failed authentication",
+            .UnexpectedMessage => "unexpected message",
+            .Decode => "undecodable message",
+            .HandshakeTooLarge => "handshake message too long",
+            .IllegalParameter => "illegal parameter",
+            .ProtocolVersion => "unsupported protocol version",
+            .UnsupportedSuite => "cipher suite that was not offered",
+            .UnsupportedExtension => "extension that was not offered",
+            .Downgrade => "the server can speak a newer version",
+            .BadSignatureScheme => "unacceptable signature scheme",
+            .BadSignature => "bad server signature",
+            .BadKeyShare => "bad key share",
+            .BadFinished => "bad Finished message",
+            .TooManyWarnings => "too many warning alerts",
+        })
+    }
+}
+
+/// Why a connection failed. Every failure is final.
+@derive(Eq)
+pub enum Error {
+    /// The server's certificate path was refused at `depth` certificates above the leaf.
+    Cert { fault: tls.CertError, depth: u8 },
+    /// The server sent a fatal alert, or `close_notify` during the handshake.
+    Alert { code: u8 },
+    /// The server broke a rule of the protocol.
+    Protocol { rule: Rule },
+    /// An ALPN name is empty or longer than 255 bytes, or all of them together pass 8 KiB.
+    InvalidAlpn { len: u64 },
+    /// The transport ended without `close_notify`.
+    Truncated,
+    Timeout,
+    /// The calling task scope was cancelled while waiting for the socket.
+    Cancelled,
+    /// The connection already failed or was closed for writing, or its record numbers ran out.
+    Closed,
+    /// The system gave no random bytes.
+    Random,
+    Io { fault: std.sys.IoError },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Cert { fault, depth } => s.push("certificate refused at depth $depth: $fault"),
+            .Alert { code } => s.push("the server sent TLS alert $code"),
+            .Protocol { rule } => s.push("TLS 1.2 protocol violation: $rule"),
+            .InvalidAlpn { len } => s.push("invalid ALPN protocol list at $len bytes"),
+            .Truncated => s.push("the connection ended without close_notify"),
+            .Timeout => s.push("timed out"),
+            .Cancelled => s.push("cancelled"),
+            .Closed => s.push("the TLS connection is closed"),
+            .Random => s.push("no random bytes from the system"),
+            .Io { fault } => s.push("I/O error: $fault"),
+        }
+    }
+}
+
+/// Whether a failed TLS 1.3 handshake means that the server only speaks an older version: it
+/// answered the ClientHello with a TLS 1.2 ServerHello, or with a `handshake_failure` or
+/// `protocol_version` alert instead of one. A caller then dials again with [[connect]].
+pub fn is_version_refusal(e: tls.Error) -> bool {
+    match e {
+        .Protocol { rule, .. } => rule == .VersionDowngrade,
+        .Alert { code, at } => at == .ServerHello && (code == 40 || code == 70),
+        _ => false,
+    }
+}
+
+/// The alert a failure is answered with, or `None` when there is nobody to tell.
+priv fn alert_for(e: Error) -> Option<u8> {
+    match e {
+        Error.Cert { fault, .. } => .Some(fault.alert().code())
+        Error.Protocol { rule } => .Some(rule_alert(rule))
+        _ => .None
+    }
+}
+
+priv fn rule_alert(rule: Rule) -> u8 {
+    match rule {
+        Rule.BadRecord => 50
+        Rule.RecordOverflow => 22
+        Rule.BadRecordMac => 20
+        Rule.UnexpectedMessage => 10
+        Rule.Decode => 50
+        Rule.HandshakeTooLarge => 50
+        Rule.IllegalParameter => 47
+        Rule.ProtocolVersion => 70
+        Rule.UnsupportedSuite => 47
+        Rule.UnsupportedExtension => 110
+        Rule.Downgrade => 47
+        Rule.BadSignatureScheme => 47
+        Rule.BadSignature => 51
+        Rule.BadKeyShare => 47
+        Rule.BadFinished => 51
+        Rule.TooManyWarnings => 10
+    }
+}

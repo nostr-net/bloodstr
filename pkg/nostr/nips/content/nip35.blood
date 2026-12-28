@@ -1,0 +1,70 @@
+/// NIP-35: torrent index entries.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/35.md>
+namespace nostr.nip35
+
+/// The prefix of an `i` tag holding a category path.
+priv const CATEGORY: str = "tcat:"
+
+/// A file inside a torrent.
+@derive(Eq, Show)
+pub struct File {
+    /// Full path inside the torrent.
+    pub name: str
+    /// In bytes.
+    pub size: u64
+}
+
+/// A torrent (kind 2003).
+@derive(Eq, Show)
+pub struct Torrent {
+    pub title: str
+    pub description: str = ""
+    /// The BitTorrent v1 info hash.
+    pub info_hash: nostr.Sha1Hash
+    pub files: Vec<File> = []
+    pub trackers: Vec<nostr.Url> = []
+    /// Comma separated category paths, such as `video,movie,4k`.
+    pub categories: Vec<str> = []
+    pub hashtags: Vec<str> = []
+}
+
+pub fn Torrent.to_draft(t: Torrent) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["title", t.title])
+    tags.push_row(["x", t.info_hash.to_hex()])
+    for file in t.files {
+        let size = "${file.size}"
+        tags.push_row(["file", file.name, size])
+    }
+    for tracker in t.trackers { tags.push_row(["tracker", tracker.as_str()]) }
+    for category in t.categories {
+        let value = "$CATEGORY$category"
+        tags.push_row(["i", value])
+    }
+    for hashtag in t.hashtags { tags.push_row(["t", hashtag]) }
+    nostr.Draft { kind: .Torrent, content: t.description.clone(), tags }
+}
+
+/// Reads a torrent; `file` and `tracker` tags that do not parse are skipped.
+pub fn Torrent.parse(event: nostr.Event) -> Torrent fails { nostr.Error } {
+    if event.kind != .Torrent { fail nostr.Error.WrongKind { expected: .Torrent, found: event.kind } }
+    let .Some(title) = event.tags.value("title") else { fail nostr.Error.MissingTag { name: "title" } }
+    let .Some(hex) = event.tags.value("x") else { fail nostr.Error.MissingTag { name: "x" } }
+    let info_hash = nostr.Sha1Hash.from_hex(hex) catch { _ => fail nostr.Error.InvalidTag { name: "x" } }
+    let torrent = Torrent { title: title.to_owned(), description: event.content.clone(), info_hash, hashtags: event.tags.hashtags() }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let .Some(value) = tag.value() else { continue }
+        match tag.name() {
+            "file" => if (try tag.number(2)) is .Ok(size) { torrent.files.push(File { name: value.to_owned(), size }) }
+            "tracker" => if (try nostr.Url.parse(value)) is .Ok(url) { torrent.trackers.push(url.clone()) }
+            "i" => if value.starts_with(CATEGORY) {
+                let category: view str = value[CATEGORY.len()..]
+                torrent.categories.push(category.to_owned())
+            }
+            _ => {}
+        }
+    }
+    torrent
+}

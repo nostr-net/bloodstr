@@ -1,0 +1,62 @@
+/// NIP-25: reactions to Nostr events.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/25.md>
+namespace nostr.nip25
+
+/// A reaction (kind 7).
+@derive(Eq, Show)
+pub struct Reaction {
+    /// `+` for a like, `-` for a dislike, or an emoji.
+    pub content: str = "+"
+    /// The event reacted to. Its author becomes the `p` tag, its kind the `k` tag, and its first
+    /// relay the hint of all of them.
+    pub target: nostr.nip19.Event
+    /// Where that event is found, when it is replaceable or addressable.
+    pub address: Option<nostr.Address> = .None
+}
+
+/// A reaction to `event`, found on `relay`.
+pub fn Reaction.from_event(event: nostr.Event, content: str = "+", relay: Option<nostr.RelayUrl> = .None) -> Reaction {
+    let target = nostr.nip19.Event.from_event(event)
+    if relay is .Some(hint) { target.relays.push(hint.clone()) }
+    Reaction { content: content.clone(), target, address: event.address() }
+}
+
+pub fn Reaction.to_draft(r: Reaction) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Reaction, content: r.content.clone() }
+    let relay = nostr.internal.first_relay(r.target.relays)
+    draft.tags.push(nostr.nip01.Tag.Event { id: r.target.id, relay: relay.clone(), author: r.target.author })
+    if r.address is .Some(address) {
+        draft.tags.push(nostr.nip01.Tag.Address { address: address.clone(), relay: relay.clone() })
+    }
+    if r.target.author is .Some(author) { draft.tags.push(nostr.nip01.Tag.PublicKey { pubkey: author, relay: relay.clone() }) }
+    if r.target.kind is .Some(kind) {
+        let number = "$kind"
+        draft.tags.push_row(["k", number])
+    }
+    draft
+}
+
+/// NIP-25 puts the target last, so the last valid `e`, `p` and `a` tags count.
+pub fn Reaction.parse(event: nostr.Event) -> Reaction fails { nostr.Error } {
+    if event.kind != .Reaction { fail nostr.Error.WrongKind { expected: .Reaction, found: event.kind } }
+    let target: Option<nostr.nip19.Event> = .None
+    let kind: Option<nostr.Kind> = .None
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() == "e" {
+            let parsed = try nostr.internal.event_pointer(tag, 3)
+            if move parsed is .Ok(found) { target = .Some(found) }
+        } else if tag.name() == "k" {
+            if (try nostr.Kind.parse(tag.value() ?? "")) is .Ok(found) { kind = .Some(found) }
+        }
+    }
+    let .Some(target) = move target else { fail nostr.Error.MissingTag { name: "e" } }
+    let authors = event.tags.public_keys()
+    if !authors.is_empty() { target.author = .Some(authors[authors.len() - 1]) }
+    target.kind = kind
+    let address: Option<nostr.Address> = .None
+    let addresses = event.tags.addresses()
+    if !addresses.is_empty() { address = .Some(addresses[addresses.len() - 1].clone()) }
+    Reaction { content: event.content.clone(), target, address }
+}

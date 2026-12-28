@@ -1,0 +1,146 @@
+namespace lmdb
+
+/// Runs `body` over a fresh directory that is removed afterwards.
+priv fn with_dir(body: str -> () from { body } fails E) needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, E } {
+    let dir = std.r#test.TempDir.with_prefix("lmdb")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    body(dir.path())?
+}
+
+priv fn with_env(path: str, options: Options, body: Env -> () from { body } fails E)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Error, E } {
+    let env = Env.open(path, options)?
+    defer env.close()
+    body(env)?
+}
+
+priv fn put_one(env: Env, name: str, key: str, value: str) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let db = w.create_db(name)?
+        w.put(db, key, value)?
+    }?
+}
+
+/// The value of `key` as text, or "-" when it is absent.
+priv fn read_one(env: Env, name: str, key: str) -> str needs { std.sys.Fs } fails { Error } {
+    env.read { t =>
+        let db = t.open_db(name)?
+        let out: str = "-"
+        if t.get(db, key)? is .Some(v) { out = std.text.from_utf8_lossy(v) }
+        out
+    }?
+}
+
+priv fn refused(r: Result<(), Error>) -> str {
+    match r {
+        .Ok(_) => "",
+        .Err(e) => "$e",
+    }
+}
+
+test "a committed value is read after reopening" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 4 }) { env =>
+                put_one(env, "a", "hello", "world")?
+                assert read_one(env, "a", "hello")? == "world"
+                assert read_one(env, "a", "nope")? == "-"
+            }?
+            with_env(path, Options { max_dbs: 4 }) { env =>
+                assert read_one(env, "a", "hello")? == "world"
+                assert env.info()?.last_txn == 1
+            }?
+        }?
+    }
+}
+
+priv fn snapshot_isolation(env: Env) needs { std.sys.Fs } fails { Error } {
+    put_one(env, "a", "k", "old")?
+    env.read { before => snapshot_reader(env, before)? }?
+    abort_writer(env)?
+}
+
+priv fn snapshot_reader(env: Env, before: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    let db = before.open_db("a")?
+    put_one(env, "a", "k", "new")?
+    put_one(env, "a", "j", "more")?
+    assert std.text.from_utf8_lossy(before.get(db, "k")? ?? "") == "old"
+    assert before.len(db)? == 1
+    assert read_one(env, "a", "k")? == "new"
+}
+
+priv fn abort_writer(env: Env) needs { std.sys.Fs } fails { Error } {
+    let db = env.read { t => t.open_db("a")? }?
+    let w = env.begin_write()?
+    let put: Result<(), Error> = try w.put(db, "k", "never")
+    assert put is .Ok(_)
+    let seen: str = read_one(env, "a", "k") catch { e => "$e" }
+    w.abort()
+    assert seen == "new"
+    assert read_one(env, "a", "k")? == "new"
+}
+
+test "readers keep their snapshot and aborted writes vanish" {
+    provide { std.sys.Host } {
+        with_dir { path => with_env(path, Options { max_dbs: 4 }) { env => snapshot_isolation(env)? }? }?
+    }
+}
+
+priv fn argument_errors(mut w: WriteTxn) fails { Error } {
+    let db = w.create_db("a")?
+    let long: Vec<u8> = Vec.filled(512, 7u8)
+    assert (try w.put(db, long, "v")) is .Err(.KeyTooLong { .. })
+    assert (try w.put(db, "", "v")) is .Err(.EmptyKey)
+    w.put(db, long[0..511], "v")?
+    w.put(db, "k", "v")?
+    assert (try w.put(db, "k", "w", .New)) is .Err(.KeyExists)
+    assert (try w.put(db, "j", "w", .Append)) is .Err(.OutOfOrder)
+    w.put(db, "z", "w", .Append)?
+    assert !w.delete(db, "missing")?
+    assert w.delete(db, "k")?
+    assert w.as_read().len(db)? == 2
+}
+
+priv fn limit_cases(env: Env) needs { std.sys.Fs } fails { Error } {
+    let w = env.begin_write()?
+    fill_until_full(mut w) catch {
+        e => {
+            w.abort()
+            fail e
+        },
+    }
+    w.abort()
+    env.read { t =>
+        let found: Result<(), Error> = try discard_db(t, "a")
+        assert found is .Err(.DatabaseNotFound)
+    }?
+}
+
+priv fn discard_db(t: ReadTxn, name: str) fails { Error } { let _ = t.open_db(name)? }
+
+priv fn discard_new(mut w: WriteTxn, name: str) fails { Error } { let _ = w.create_db(name)? }
+
+priv fn fill_until_full(mut w: WriteTxn) fails { Error } {
+    let db = w.create_db("a")?
+    assert (try discard_new(mut w, "b")) is .Err(.DatabaseLimit { .. })
+    let value: Vec<u8> = Vec.filled(100000, 1u8)
+    let failed: str = ""
+    for i in 0u64..100 {
+        failed = refused(try w.put(db, "key$i", value.view_of()))
+        if failed != "" { break }
+    }
+    assert failed == "the map size is exhausted"
+    assert (try w.put(db, "x", "y")) is .Err(.TxnFailed)
+}
+
+test "bad arguments, a full map and too many databases are refused" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            with_env(path, Options { max_dbs: 1, map_size: 1048576 }) { env =>
+                limit_cases(env)?
+                env.write { mut w => argument_errors(mut w)? }?
+            }?
+        }?
+    }
+}

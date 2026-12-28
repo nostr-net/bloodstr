@@ -1,0 +1,151 @@
+/// `wss://` against this package's own TLS server with a throwaway CA.
+namespace wsocket;
+
+priv const CA_KEY: [u8; 32] = [7; 32]
+priv const LEAF_KEY: [u8; 32] = [9; 32]
+
+priv fn test_ca() -> Vec<u8> fails { tls.CertWriteError } {
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 } }
+    tls.cert_ca_p256(tls.CertAuthority { common_name: "wsocket test CA", key: CA_KEY, serial: [1; 16], validity })?
+}
+
+/// The server's certificate chain and key, as PEM.
+priv fn test_leaf() -> (Vec<u8>, Vec<u8>) fails { tls.CertWriteError } {
+    let ca = test_ca()?
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 } }
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), CA_KEY, LEAF_KEY, [2; 16])?
+    (tls.cert_pem(leaf.view_of()), tls.p256_pkcs8_pem(LEAF_KEY)?)
+}
+
+priv fn test_server(pem: Vec<u8>, key: Vec<u8>) -> tls.TlsServer fails { tls.ServerConfigError } {
+    let identity = tls.ServerIdentity.from_pem(pem.view_of(), key.view_of(), [])?
+    tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?
+}
+
+priv fn serve_tls_echo(ports: std.sync.Channel<u16>) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.test.Asserts } {
+    match try test_leaf() {
+        .Ok((pem, key)) => match move try test_server(pem, key) {
+            .Ok(server) => match move try announce(ports) {
+                .Ok(l) => echo_tls(move l, move server),
+                .Err(e) => {
+                    server.close()
+                    "$e"
+                }
+            },
+            .Err(e) => "$e",
+        },
+        .Err(e) => "$e",
+    }
+}
+
+/// How the server's side of the upgrade of `socket` went.
+priv fn serve_one(move socket: std.os.Fd, server: tls.TlsServer) -> Result<Conn, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    try accept_tls(move socket, server)
+}
+
+/// Echoes one connection. When the upgrade fails, answers whether the client dials again.
+priv fn echo_tls(move l: Listener, move server: tls.TlsServer) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let out = match move try l.accept(soon()) {
+        .Ok(socket) => match move serve_one(move socket, server) {
+            .Ok(c) => {
+                let ended = echo_until_end(mut c)
+                c.abort()
+                ended
+            }
+            // A client that went on to dial again would be queued by now.
+            .Err(e) => match move try l.accept(.Some(std.time.millis(500))) {
+                .Ok(again) => {
+                    std.sys.Net.close_quiet(move again)
+                    "dialed twice"
+                }
+                .Err(_) => "$e",
+            },
+        },
+        .Err(e) => "$e",
+    }
+    l.close()
+    server.close()
+    out
+}
+
+priv fn trust(ca: Vec<u8>) -> Roots fails { tls.CertRejected } {
+    let store = tls.TrustStore.new()
+    store.insert_der(ca.view_of())?
+    Roots.new(move store)
+}
+
+priv fn dial_with(url: str, roots: Roots) -> Result<Conn, Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    try connect_with_roots(parsed(url), roots)
+}
+
+/// One `wss://` session against a fresh server, verified against `roots`.
+priv fn wss_session(roots: Roots) needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts } {
+    let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+    scope {
+        let server = fork { serve_tls_echo(ports) }
+        let url = url_of("wss", port_from(ports))
+        match move dial_with(url, roots) {
+            .Err(e) => std.test.fail_msg("$e"),
+            .Ok(c) => {
+                assert send_one(mut c, .Text("secret"))
+                assert read_one(mut c) == "text secret"
+                let big: Vec<u8> = Vec.filled(1_000_000, 5)
+                assert send_one(mut c, .Binary(big.clone()))
+                assert (try c.recv(soon())) is .Ok(.Binary(got)) && got == big
+                assert send_one(mut c, .Close(.None))
+                assert read_one(mut c) == "close"
+                assert read_one(mut c) == "error: connection closed"
+                c.abort()
+            }
+        }
+        assert server.join_ok() == "connection closed"
+    }
+    ports.release()
+}
+
+test "wss echo with a large message, twice on shared roots" {
+    provide { std.tasks.PoolTasks, Sim } {
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 7 })
+        let roots = trust(test_ca()?)?
+        let shared = roots.share()
+        wss_session(roots)
+        roots.release()
+        wss_session(shared)
+        shared.release()
+    }
+}
+
+test "wss refuses an unknown authority and does not dial again" {
+    provide { std.tasks.PoolTasks, Sim } {
+        let roots = Roots.new(tls.TrustStore.new())
+        defer roots.release()
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve_tls_echo(ports) }
+            match move dial_with(url_of("wss", port_from(ports)), roots) {
+                .Err(e) => assert e is .Tls { .. },
+                .Ok(c) => {
+                    c.abort()
+                    std.test.fail_msg("accepted an unknown authority")
+                }
+            }
+            let ended = server.join_ok()
+            assert ended != "connection closed" && ended != "dialed twice"
+        }
+    }
+}
+
+test "a wss URL whose host is no server name is refused before dialing" {
+    provide { Sim } {
+        let roots = Roots.new(tls.TrustStore.new())
+        defer roots.release()
+        match move dial_with("wss://under_score..test/", roots) {
+            .Ok(c) => c.abort(),
+            .Err(e) => assert e is .InvalidServerName { .. },
+        }
+        assert std.sim.NetCtrl.open_socket_count() == 0
+    }
+}

@@ -1,0 +1,47 @@
+// Shared test helpers.
+namespace bip340
+
+priv fn unhex(s: str) -> Vec<u8> fails { std.Malformed } {
+    let out: Vec<u8> = []
+    let _ = out.push_hex_decoded(s)?
+    out
+}
+
+priv fn hex32(s: str) -> [u8; 32] fails { std.Malformed } {
+    array32(unhex(s)?)
+}
+
+priv fn array32(b: [u8]) -> [u8; 32] {
+    assert b.len() == 32
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn array64(b: [u8]) -> [u8; 64] {
+    assert b.len() == 64
+    let out: [u8; 64] = [0u8; 64]
+    for i in 0..64 {
+        out[i] = b[i]
+    }
+    out
+}
+
+priv fn small32(v: u8) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    out[31] = v
+    out
+}
+
+// SHA-256(tag || big-endian u32 i), the input derivation of the reference data.
+priv fn derive(tag: str, i: u64) -> [u8; 32] {
+    let data: Vec<u8> = std.bytes.of_str(tag)
+    data.push_u32_be(i.to_u32())
+    std.crypto.sha256(data)
+}
+
+priv fn keys_of(b: [u8; 32]) -> Keypair fails { Error } {
+    Keypair.from_bytes(b)?
+}

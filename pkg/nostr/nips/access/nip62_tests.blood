@@ -1,0 +1,63 @@
+namespace nostr.nip62
+
+/// The draft as an event; parsing reads neither the ID nor the signature.
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a request names one relay" {
+    let relay = nostr.RelayUrl.parse("wss://relay.damus.io")?
+    let draft = Request { target: .Relays([relay.clone()]), reason: "bye" }.to_draft()
+    assert draft.kind == .RequestToVanish
+    assert draft.content == "bye"
+    assert draft.tags == nostr.Tags.from_rows([["relay", "wss://relay.damus.io"]])?
+    assert Request.parse(event_of(draft))? == Request { target: .Relays([relay]), reason: "bye" }
+}
+
+test "a request to all relays says ALL_RELAYS" {
+    let draft = Request { target: .AllRelays }.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([["relay", "ALL_RELAYS"]])?
+    assert Request.parse(event_of(draft))? == Request { target: .AllRelays }
+}
+
+test "a request applies to the relays it names" {
+    let a = nostr.RelayUrl.parse("wss://relay.a.com")?
+    let b = nostr.RelayUrl.parse("wss://relay.b.com")?
+    let all = Request { target: .AllRelays }.to_draft().tags
+    assert applies_to(all, .Some(a.clone()))
+    assert applies_to(all, .None)
+    let single = Request { target: .Relays([a.clone()]) }.to_draft().tags
+    assert applies_to(single, .Some(a.clone()))
+    assert !applies_to(single, .Some(b))
+    assert !applies_to(single, .None)
+    assert !applies_to(nostr.Tags.new(), .Some(a))
+}
+
+test "a request without a relay and another kind are refused" {
+    let none = nostr.Draft { kind: .RequestToVanish, tags: nostr.Tags.from_rows([["relay", "https://a.com"]])? }
+    assert (try Request.parse(event_of(none))) is .Err(.MissingTag { .. })
+    let note = nostr.Draft { kind: .TextNote, tags: nostr.Tags.from_rows([["relay", "ALL_RELAYS"]])? }
+    assert (try Request.parse(event_of(note))) is .Err(.WrongKind { .. })
+}
+
+test "any request survives the round trip" {
+    let pool = [nostr.RelayUrl.parse("wss://a.com")?, nostr.RelayUrl.parse("ws://b.onion/path")?, nostr.RelayUrl.parse("wss://c.com:4848/")?]
+    verify.property(name: "nip62_round_trip", trials: 200) { mut t =>
+        let relays: Vec<nostr.RelayUrl> = []
+        for _ in 0..t.uint_span(1, 4) { relays.push(pool[t.pick(3)].clone()) }
+        let target: Target = if t.bool() { .AllRelays } else { .Relays(relays) }
+        let request = Request { target, reason: t.utf8(20) }
+        match try Request.parse(event_of(request.to_draft())) {
+            .Ok(back) => back == request
+            .Err(_) => false
+        }
+    }
+}

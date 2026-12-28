@@ -1,0 +1,40 @@
+/// Who is at the other end of an accepted socket, which `std.sys.Net` does not say.
+namespace nostr.relay
+
+/// The C call behind [[Peers.Live]].
+pub shareable extern service PeerSys {
+    fn getpeername(fd: i32, mut addr: std.os.SockAddrIn, mut len: std.os.SockLen) -> i32 fails { std.os.Errno } = "getpeername";
+}
+
+/// Answers who is at the other end of a connected socket.
+pub shareable service Peers {
+    /// The IPv4 or IPv6 address `fd` is connected to. Fails with `ENOTCONN` once the peer is
+    /// gone.
+    fn peer(fd: std.os.BorrowedFd) -> std.sys.SocketAddr fails { std.sys.IoError };
+}
+
+/// `getpeername`, for sockets of the host.
+pub layer Peers.Live: Peers needs { nostr.relay.PeerSys } {
+    fn peer(fd: std.os.BorrowedFd) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        let addr = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+        let len = std.os.SockLen { len: 128 }
+        try {
+            let _ = nostr.relay.PeerSys.getpeername(fd.raw_fd(), mut addr, mut len)?
+            std.os.sockaddr_decode(addr, len.len)?
+        } catch {
+            e => fail std.sys.io_of(e.code, "getpeername"),
+        }
+    }
+}
+
+/// Answers `0.0.0.0:0` for every socket: for callers that have no use for addresses, and for
+/// virtual networks such as `std.sim.NetEnv`.
+pub layer Peers.Unknown: Peers {
+    fn peer(fd: std.os.BorrowedFd) -> std.sys.SocketAddr fails { std.sys.IoError } {
+        std.sys.SocketAddr.unspecified(0)
+    }
+}
+
+/// [[Peers.Live]] together with the C call it needs. Only a program's `main` or a test can
+/// provide it, with `allow_ffi: true` on its `nostr.relay` dependency.
+pub bundle HostPeers = { nostr.relay.PeerSys, nostr.relay.Peers.Live }

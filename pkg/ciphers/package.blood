@@ -1,0 +1,9 @@
+/// `ciphers`: what Nostr needs beyond `std.crypto`: AES-256-CBC with PKCS#7 padding, HChaCha20 and
+/// XChaCha20-Poly1305. Pure Blood, no capabilities. Unaudited.
+Package {
+    name: "ciphers"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

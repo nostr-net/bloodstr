@@ -1,0 +1,59 @@
+namespace nostr.nipc0
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a snippet is written with its language in lowercase" {
+    let snippet = Snippet { code: "fn main() {}", language: .Some("Rust"), name: .Some("m.rs"), repository: .Some("r"), dependencies: ["a"] }
+    let draft = snippet.to_draft()
+    assert draft.kind == .CodeSnippet
+    assert draft.content == "fn main() {}"
+    assert draft.tags == nostr.Tags.from_rows([["l", "rust"], ["name", "m.rs"], ["repo", "r"], ["dep", "a"]])?
+}
+
+test "every optional tag reads back" {
+    let tags = nostr.Tags.from_rows([
+        ["l", "rust"], ["name", "hello-world.rs"], ["extension", "rs"], ["description", "Prints Hello, Nostr!"],
+        ["runtime", "rustc 1.70.0"], ["license", "MIT"], ["license", "Apache-2.0"],
+        ["repo", "https://github.com/nostr-protocol/nostr"], ["dep", "serde"],
+    ])?
+    let snippet = Snippet.parse(event_of(nostr.Draft { kind: .CodeSnippet, content: "x", tags: tags.clone() }))?
+    assert snippet == Snippet {
+        code: "x",
+        language: .Some("rust"),
+        name: .Some("hello-world.rs"),
+        extension: .Some("rs"),
+        description: .Some("Prints Hello, Nostr!"),
+        runtime: .Some("rustc 1.70.0"),
+        licenses: ["MIT", "Apache-2.0"],
+        repository: .Some("https://github.com/nostr-protocol/nostr"),
+        dependencies: ["serde"],
+    }
+    assert snippet.to_draft().tags == tags
+}
+
+test "any snippet survives the round trip" {
+    let words = ["", "a", "rust", "two words"]
+    verify.property(name: "nipc0_round_trip", trials: 100) { mut t =>
+        let snippet = Snippet { code: words[t.pick(4)].clone() }
+        if t.pick(2) == 1 { snippet.language = .Some(words[t.pick(4)].clone()) }
+        if t.pick(2) == 1 { snippet.name = .Some(words[t.pick(4)].clone()) }
+        if t.pick(2) == 1 { snippet.runtime = .Some(words[t.pick(4)].clone()) }
+        if t.pick(2) == 1 { snippet.repository = .Some(words[t.pick(4)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { snippet.licenses.push(words[t.pick(4)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { snippet.dependencies.push(words[t.pick(4)].clone()) }
+        match try Snippet.parse(event_of(snippet.to_draft())) {
+            .Ok(back) => back == snippet
+            .Err(_) => false
+        }
+    }
+}

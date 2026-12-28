@@ -1,0 +1,59 @@
+/// NIP-48: the `proxy` tag of events bridged from another protocol.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/48.md>
+namespace nostr.nip48
+
+/// The protocol an event was bridged from.
+@derive(Eq, Ord, Hash)
+pub enum Protocol {
+    ActivityPub
+    /// The AT Protocol.
+    AtProto
+    Rss
+    Web
+    Custom(str)
+}
+
+/// The protocol with this name; an unknown name is `Custom`.
+pub fn Protocol.parse(name: view str) -> Protocol from {} {
+    match name {
+        "activitypub" => .ActivityPub
+        "atproto" => .AtProto
+        "rss" => .Rss
+        "web" => .Web
+        _ => .Custom(name.to_owned())
+    }
+}
+
+pub fn Protocol.as_str(p: Protocol) -> view str {
+    match p {
+        .ActivityPub => "activitypub"
+        .AtProto => "atproto"
+        .Rss => "rss"
+        .Web => "web"
+        .Custom(name) => name
+    }
+}
+
+impl Show for Protocol { fn show(x: Protocol, mut s: str) { s.push(x.as_str()) } }
+
+/// `["proxy", id, protocol]`: the object the event was made from.
+@derive(Eq, Hash, Show)
+pub struct Proxy {
+    /// Its universally unique ID there, mostly a URL.
+    pub id: str
+    pub protocol: Protocol
+}
+
+pub fn Proxy.parse(tag: nostr.Tag) -> Proxy fails { nostr.Error } {
+    if tag.name() != "proxy" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    Proxy { id: tag.field(1)?.to_owned(), protocol: Protocol.parse(tag.field(2)?) }
+}
+
+impl nostr.ToTag for Proxy {
+    fn write_tag(x: Proxy, mut w: nostr.Tag.Writer) {
+        w.push("proxy")
+        w.push(x.id)
+        w.push(x.protocol.as_str())
+    }
+}

@@ -1,0 +1,611 @@
+/// What the relay answers to each client message, without a socket.
+namespace nostr.relay
+
+priv fn dated(keys: nostr.Keys, secs: u64, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    nostr.Draft { kind: .TextNote, content: content.clone(), created_at: .Some(nostr.Timestamp.from_secs(secs)) }.sign(keys)?
+}
+
+test "an event is stored once and served newest first" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let older = dated(keys, 1_700_000_000, "older")?
+        let newer = dated(keys, 1_700_000_100, "newer")?
+        assert say(r, mut s, publish_frame(older))? == [ok(older, true, "")]
+        assert say(r, mut s, publish_frame(newer))? == [ok(newer, true, "")]
+        assert say(r, mut s, publish_frame(older))? == [ok(older, true, "duplicate: already have this event")]
+        let frames = say(r, mut s, "[\"REQ\",\"all\",{}]")?
+        assert event_ids(frames.view_of()) == [newer.id, older.id]
+        assert frames[2] == "[\"EOSE\",\"all\"]"
+    }
+}
+
+test "several filters serve each event once, each filter up to the result limit" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { limits: Limits { max_results: 3 } })
+        let s = connection_of(r)
+        for i in 0..8 {
+            let kind: nostr.Kind = if i % 2 == 0 { .TextNote } else { .Comment }
+            let _ = say(r, mut s, publish_frame(event_of(keys, kind, "$i")?))?
+        }
+        let frames = say(r, mut s, "[\"REQ\",\"two\",{\"kinds\":[1]},{\"kinds\":[1111]},{\"kinds\":[1]}]")?
+        assert event_ids(frames.view_of()).len() == 6
+        let zeros = "0".repeat(63)
+        assert say(r, mut s, "[\"REQ\",\"ids\",{\"ids\":[\"${zeros}0\",\"${zeros}1\",\"${zeros}2\",\"${zeros}3\"]}]")?
+            == ["[\"CLOSED\",\"ids\",\"blocked: requested too many event IDs\"]"]
+    }
+}
+
+test "a REQ for IDs alone closes once all of them are served" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let event = note(keys, "by id")?
+        let _ = say(r, mut s, publish_frame(event))?
+        let frames = say(r, mut s, "[\"REQ\",\"ids\",{\"ids\":[\"${event.id}\"]}]")?
+        assert event_ids(frames.view_of()) == [event.id]
+        assert frames[1] == "[\"EOSE\",\"ids\"]"
+        assert frames[2] == "[\"CLOSED\",\"ids\",\"\"]"
+        assert s.subscriptions.is_empty()
+    }
+}
+
+test "NIP-45 counts the matching events" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        for i in 0..3 { let _ = say(r, mut s, publish_frame(note(keys, "$i")?))? }
+        assert say(r, mut s, "[\"COUNT\",\"n\",{\"kinds\":[1]}]")? == ["[\"COUNT\",\"n\",{\"count\":3}]"]
+    }
+}
+
+test "NIP-50 search finds events by their content, ignoring case" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let found = note(keys, "Purple ostriches")?
+        let _ = say(r, mut s, publish_frame(found))?
+        let _ = say(r, mut s, publish_frame(note(keys, "green frogs")?))?
+        let frames = say(r, mut s, "[\"REQ\",\"q\",{\"search\":\"ostrich\"}]")?
+        assert event_ids(frames.view_of()) == [found.id]
+    }
+}
+
+test "NIP-09 deletes events, which then stay deleted" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let event = note(keys, "regret")?
+        let _ = say(r, mut s, publish_frame(event))?
+        let request = event_of(keys, .Deletion, "", [["e", event.id.to_hex()]])?
+        assert say(r, mut s, publish_frame(request))? == [ok(request, true, "")]
+        assert say(r, mut s, publish_frame(event))? == [ok(event, false, "blocked: this event is deleted")]
+        let frames = say(r, mut s, "[\"REQ\",\"gone\",{\"kinds\":[1]}]")?
+        assert frames == ["[\"EOSE\",\"gone\"]"]
+    }
+}
+
+test "NIP-62 removes everything of an author who asks to vanish" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let _ = say(r, mut s, publish_frame(dated(keys, 1_700_000_000, "before")?))?
+        let request = event_of(keys, .RequestToVanish, "", [["relay", "ALL_RELAYS"]])?
+        assert say(r, mut s, publish_frame(request))? == [ok(request, true, "")]
+        let frames = say(r, mut s, "[\"REQ\",\"left\",{\"kinds\":[1]}]")?
+        assert frames == ["[\"EOSE\",\"left\"]"]
+        let after = dated(keys, 1_700_000_001, "old again")?
+        assert say(r, mut s, publish_frame(after))? == [ok(after, false, "error: unknown")]
+    }
+}
+
+test "NIP-40 refuses expired events and stops serving those that expire" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        std.sys.Clock.TestControl.advance(std.time.seconds(1_000))
+        let now = nostr.Timestamp.now().secs
+        let stale = event_of(keys, .TextNote, "stale", [["expiration", "${now - 1}"]])?
+        assert say(r, mut s, publish_frame(stale))? == [ok(stale, false, "blocked: event is expired")]
+        let brief = event_of(keys, .TextNote, "brief", [["expiration", "${now + 10}"]])?
+        assert say(r, mut s, publish_frame(brief))? == [ok(brief, true, "")]
+        std.sys.Clock.TestControl.advance(std.time.seconds(11))
+        assert say(r, mut s, "[\"REQ\",\"late\",{}]")? == ["[\"EOSE\",\"late\"]"]
+    }
+}
+
+test "events the relay does not take are refused with the reason" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { blocked_kinds: [.TextNote] })
+        let s = connection_of(r)
+        let blocked = note(keys, ":)")?
+        assert say(r, mut s, publish_frame(blocked))? == [ok(blocked, false, "blocked: kind `1` is not accepted by this relay")]
+        // An authentication event means nothing on its own.
+        let auth = event_of(keys, .Authentication, "")?
+        assert say(r, mut s, publish_frame(auth))? == [ok(auth, false, "blocked: kind `22242` is not accepted by this relay")]
+        let changed = event_of(keys, .Comment, "original")?
+        changed.content = "forged"
+        assert say(r, mut s, publish_frame(changed))? == [ok(changed, false, "invalid: invalid event ID")]
+        let signed_wrong = event_of(keys, .Comment, "signature")?
+        signed_wrong.sig = event_of(keys, .Comment, "other")?.sig
+        assert say(r, mut s, publish_frame(signed_wrong))? == [ok(signed_wrong, false, "invalid: invalid event signature")]
+    }
+}
+
+test "the event size limit counts the bytes of the event" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { limits: Limits { max_event_bytes: 500 } })
+        let s = connection_of(r)
+        let base = std.json.encode(note(keys, "")?).len()
+        let fits = note(keys, ".".repeat(500 - base))?
+        assert say(r, mut s, publish_frame(fits))? == [ok(fits, true, "")]
+        let over = note(keys, ".".repeat(501 - base))?
+        assert say(r, mut s, publish_frame(over))?
+            == [ok(over, false, "blocked: event size (501 bytes) exceeds maximum allowed size (500 bytes)")]
+    }
+}
+
+test "a gift wrap names exactly one recipient" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let own = keys.public_key().to_hex()
+        let other = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        let two = event_of(keys, .GiftWrap, "Hey", [["p", own], ["p", other]])?
+        let none = event_of(keys, .GiftWrap, "Hey")?
+        for event in [two, none] {
+            assert say(r, mut s, publish_frame(event))?
+                == [ok(event, false, "blocked: GiftWrap must contain exactly one recipient public key")]
+        }
+    }
+}
+
+test "the proof of work an event commits to is checked" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { min_difficulty: .Some(8) })
+        let s = connection_of(r)
+        let lazy = event_of(keys, .TextNote, "no work", [["nonce", "1", "0"]])?
+        assert say(r, mut s, publish_frame(lazy))? == [ok(lazy, false, "pow: required a difficulty >= 8")]
+        let draft = nostr.Draft { kind: .TextNote, content: "work" }
+        let mined = nostr.nip13.mine(move draft, keys.public_key(), 8)?.sign(keys)?
+        assert say(r, mut s, publish_frame(mined))? == [ok(mined, true, "")]
+    }
+}
+
+test "NIP-70 protected events are published only by their authenticated author" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let author = nostr.Keys.generate()?
+        defer author.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let r = rules()
+        let event = event_of(author, .TextNote, "mine", [["-"]])?
+        let anonymous = connection_of(r)
+        let refused = say(r, mut anonymous, publish_frame(event))?
+        assert !challenge_of(refused[0])?.is_empty()
+        assert refused[1] == ok(event, false, "auth-required: you must auth")
+
+        let stranger = connection_of(r)
+        stranger.public_key = .Some(other.public_key())
+        assert say(r, mut stranger, publish_frame(event))?
+            == [ok(event, false, "blocked: this event may only be published by its author")]
+
+        let owner = connection_of(r)
+        owner.public_key = .Some(author.public_key())
+        assert say(r, mut owner, publish_frame(event))? == [ok(event, true, "")]
+
+        let repost = event_of(other, .Repost, std.json.encode(event), [["e", event.id.to_hex()]])?
+        assert say(r, mut anonymous, publish_frame(repost))? == [ok(repost, false, "blocked: repost of a protected event")]
+    }
+}
+
+test "an owner's relay takes only events by or about the owner" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let owner = nostr.Keys.generate()?
+        defer owner.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let r = rules(Config { owner: .Some(owner.public_key()) })
+        let s = connection_of(r)
+        let own = note(owner, "me")?
+        let about = event_of(other, .TextNote, "you", [["p", owner.public_key().to_hex()]])?
+        let unrelated = note(other, "them")?
+        assert say(r, mut s, publish_frame(own))? == [ok(own, true, "")]
+        assert say(r, mut s, publish_frame(about))? == [ok(about, true, "")]
+        assert say(r, mut s, publish_frame(unrelated))?
+            == [ok(unrelated, false, "blocked: event not related to owner of this relay")]
+    }
+}
+
+test "filters, subscriptions and their IDs are bounded" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let r = rules(Config { limits: Limits {
+            max_filters: 1, max_subscriptions: 2, max_subscription_bytes: 40, max_subscription_id_bytes: 3,
+        } })
+        let s = connection_of(r)
+        assert say(r, mut s, "[\"REQ\",\"f\",{},{}]")? == ["[\"CLOSED\",\"f\",\"blocked: too many filters\"]"]
+        assert say(r, mut s, "[\"REQ\",\"éé\",{}]")?
+            == ["[\"CLOSED\",\"éé\",\"blocked: subscription ID exceeds max length 3\"]"]
+        assert say(r, mut s, "[\"NEG-OPEN\",\"éé\",{},\"\"]")?
+            == ["[\"NEG-ERR\",\"éé\",\"blocked: subscription ID exceeds max length 3\"]"]
+        // Twelve bytes each.
+        let _ = say(r, mut s, "[\"REQ\",\"a\",{}]")?
+        let _ = say(r, mut s, "[\"REQ\",\"b\",{}]")?
+        assert say(r, mut s, "[\"REQ\",\"c\",{}]")? == ["[\"CLOSED\",\"c\",\"rate-limited: too many REQs\"]"]
+        // Replacing a subscription takes no further slot, and gives its bytes back.
+        assert say(r, mut s, "[\"REQ\",\"a\",{\"limit\":1234}]")? == ["[\"EOSE\",\"a\"]"]
+        assert say(r, mut s, "[\"REQ\",\"a\",{\"limit\":12345678}]")?
+            == ["[\"CLOSED\",\"a\",\"rate-limited: active subscriptions exceed max size 40 bytes\"]"]
+        let _ = say(r, mut s, "[\"CLOSE\",\"b\"]")?
+        assert say(r, mut s, "[\"REQ\",\"a\",{\"limit\":12345678}]")? == ["[\"EOSE\",\"a\"]"]
+        assert s.subscriptions.len() == 1
+    }
+}
+
+test "each kind of request has its own rate" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { rates: Rates {
+            events: per_minute(0), queries: per_minute(0), sync_messages: per_minute(0), auth: per_minute(0),
+        } })
+        let s = connection_of(r)
+        let event = note(keys, "slow down")?
+        assert say(r, mut s, publish_frame(event))? == [ok(event, false, "rate-limited: slow down")]
+        assert say(r, mut s, "[\"REQ\",\"a\",{}]")? == ["[\"CLOSED\",\"a\",\"rate-limited: too many queries\"]"]
+        assert say(r, mut s, "[\"COUNT\",\"b\",{}]")? == ["[\"CLOSED\",\"b\",\"rate-limited: too many queries\"]"]
+        assert say(r, mut s, "[\"NEG-OPEN\",\"c\",{},\"\"]")? == ["[\"NEG-ERR\",\"c\",\"rate-limited: too many queries\"]"]
+        assert say(r, mut s, "[\"NEG-MSG\",\"d\",\"6100\"]")? == ["[\"NEG-ERR\",\"d\",\"rate-limited: too many queries\"]"]
+        // Counted before the event is looked at.
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(event)}]")?
+            == [ok(event, false, "rate-limited: too many authentication attempts")]
+    }
+}
+
+test "NEG-MSG does not consume the allowance of new queries" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let r = rules(Config { rates: Rates { queries: per_minute(1), sync_messages: per_minute(1) } })
+        let s = connection_of(r)
+        assert say(r, mut s, "[\"NEG-MSG\",\"neg\",\"6100\"]")? == ["[\"NEG-ERR\",\"neg\",\"error: subscription not found\"]"]
+        assert say(r, mut s, "[\"NEG-MSG\",\"neg\",\"6100\"]")? == ["[\"NEG-ERR\",\"neg\",\"rate-limited: too many queries\"]"]
+        assert say(r, mut s, "[\"REQ\",\"q\",{}]")? == ["[\"EOSE\",\"q\"]"]
+        assert say(r, mut s, "[\"COUNT\",\"n\",{}]")? == ["[\"CLOSED\",\"n\",\"rate-limited: too many queries\"]"]
+    }
+}
+
+test "NIP-42 read auth is required for REQ, COUNT and negentropy" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let r = rules(Config { auth: .Read })
+        let s = connection_of(r)
+        let req = say(r, mut s, "[\"REQ\",\"a\",{}]")?
+        assert !challenge_of(req[0])?.is_empty()
+        assert req[1] == "[\"CLOSED\",\"a\",\"auth-required: you must auth\"]"
+        let count = say(r, mut s, "[\"COUNT\",\"b\",{}]")?
+        assert !challenge_of(count[0])?.is_empty()
+        assert count[1] == "[\"CLOSED\",\"b\",\"auth-required: you must auth\"]"
+        let sync = say(r, mut s, "[\"NEG-OPEN\",\"c\",{},\"\"]")?
+        assert !challenge_of(sync[0])?.is_empty()
+        assert sync[1] == "[\"NEG-ERR\",\"c\",\"auth-required: you must auth\"]"
+    }
+}
+
+test "NIP-42 write auth is required to publish, and on demand asks for nothing" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let event = note(keys, "hello")?
+        let writing = rules(Config { auth: .Write })
+        let s = connection_of(writing)
+        let refused = say(writing, mut s, publish_frame(event))?
+        assert !challenge_of(refused[0])?.is_empty()
+        assert refused[1] == ok(event, false, "auth-required: you must auth")
+        assert say(writing, mut s, "[\"REQ\",\"r\",{}]")? == ["[\"EOSE\",\"r\"]"]
+
+        let open = rules()
+        let t = connection_of(open)
+        assert say(open, mut t, publish_frame(event))? == [ok(event, true, "")]
+    }
+}
+
+test "NIP-42 authentication takes a fresh answer to this relay's challenge, once" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { auth: .Read })
+        let s = connection_of(r)
+        let challenge = challenge_of(say(r, mut s, "[\"REQ\",\"a\",{}]")?[0])?
+        let url = nostr.RelayUrl.parse(RELAY_URL)?
+
+        let note = event_of(keys, .TextNote, "unrelated", [["challenge", challenge.clone()]])?
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(note)}]")?
+            == [ok(note, false, "auth-required: invalid authentication event kind")]
+        let elsewhere = nostr.nip42.auth(nostr.RelayUrl.parse("wss://attacker.example.com")?, challenge).sign(keys)?
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(elsewhere)}]")?
+            == [ok(elsewhere, false, "auth-required: invalid authentication event")]
+        let draft = nostr.nip42.auth(url, challenge)
+        draft.created_at = .Some(nostr.Timestamp.from_secs(1_000_000))
+        let old = (move draft).sign(keys)?
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(old)}]")?
+            == [ok(old, false, "auth-required: challenge is too old (max allowed 2 min)")]
+        let guessed = nostr.nip42.auth(url, "0123456789abcdef").sign(keys)?
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(guessed)}]")?
+            == [ok(guessed, false, "auth-required: received invalid challenge")]
+        assert s.public_key == .None
+
+        let answer = nostr.nip42.auth(url, challenge).sign(keys)?
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(answer)}]")? == [ok(answer, true, "")]
+        assert s.public_key == .Some(keys.public_key())
+        assert say(r, mut s, "[\"REQ\",\"b\",{}]")? == ["[\"EOSE\",\"b\"]"]
+        s.public_key = .None
+        assert say(r, mut s, "[\"AUTH\",${std.json.encode(answer)}]")?
+            == [ok(answer, false, "auth-required: received invalid challenge")]
+    }
+}
+
+test "gift wraps are served only to their recipient when so configured" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let receiver = nostr.Keys.generate()?
+        defer receiver.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let r = rules(Config { gift_wraps: .Recipient })
+        let wrap = event_of(other, .GiftWrap, "Testing", [["p", receiver.public_key().to_hex()]])?
+        let _ = nostr.Store.save(wrap)?
+        let p = "\"#p\":[\"${receiver.public_key().to_hex()}\"]"
+
+        for filter in ["{$p,\"kinds\":[1059]}", "{$p}"] {
+            let req = "[\"REQ\",\"dm\",$filter]"
+            let anonymous = connection_of(r)
+            assert say(r, mut anonymous, req)?[1] == "[\"CLOSED\",\"dm\",\"auth-required: you must auth\"]"
+            let stranger = connection_of(r)
+            stranger.public_key = .Some(other.public_key())
+            assert say(r, mut stranger, req)? == ["[\"CLOSED\",\"dm\",\"error: you cannot request another user's gift wrap\"]"]
+            let owner = connection_of(r)
+            owner.public_key = .Some(receiver.public_key())
+            assert event_ids(say(r, mut owner, req)?.view_of()) == [wrap.id]
+        }
+        // An empty list matches nothing, but is not let through either.
+        let anonymous = connection_of(r)
+        assert say(r, mut anonymous, "[\"COUNT\",\"dm\",{\"kinds\":[]}]")?[1]
+            == "[\"CLOSED\",\"dm\",\"auth-required: you must auth\"]"
+        // Other kinds are not restricted.
+        assert say(r, mut anonymous, "[\"REQ\",\"notes\",{\"kinds\":[1]}]")? == ["[\"EOSE\",\"notes\"]"]
+    }
+}
+
+/// Narrows every filter to the hashtag `updated`.
+priv layer Tagged: Policy needs { Policy } {
+    fn read(mut filter: nostr.Filter, _context: Policy.Context) -> Policy.Read {
+        filter.insert_tag(nostr.TagLetter.T, "updated")
+        .Accept
+    }
+    ..
+}
+
+/// Widens every filter to gift wraps.
+priv layer Widened: Policy needs { Policy } {
+    fn read(mut filter: nostr.Filter, _context: Policy.Context) -> Policy.Read {
+        filter = nostr.Filter { kinds: .Some([.GiftWrap]) }
+        .Accept
+    }
+    ..
+}
+
+/// Serves and takes events only from authenticated clients at the address the tests use, and
+/// shows them only their own.
+priv layer Members: Policy needs { Policy } {
+    fn write(_event: nostr.Event, context: Policy.Context) -> Policy.Write {
+        if context.peer != std.sys.SocketAddr.localhost(1234) { return .Refuse { prefix: .Error, message: "wrong address" } }
+        if context.public_key is .None { return .Refuse { prefix: .AuthRequired, message: "authenticate first" } }
+        .Accept
+    }
+    fn read(mut filter: nostr.Filter, context: Policy.Context) -> Policy.Read {
+        match context.public_key {
+            .Some(public_key) => {
+                filter.authors = .Some([public_key])
+                .Accept
+            }
+            .None => .Refuse { prefix: .AuthRequired, message: "authenticate first" }
+        }
+    }
+}
+
+/// Refuses every query and event, except that it swallows short notes.
+priv layer Closed: Policy needs { Policy } {
+    fn write(event: nostr.Event, _context: Policy.Context) -> Policy.Write {
+        if event.content.len() < 5 { return .Ignore { prefix: .Duplicate, message: "seen" } }
+        .Refuse { prefix: .Blocked, message: "write rejected" }
+    }
+    fn read(mut _filter: nostr.Filter, _context: Policy.Context) -> Policy.Read {
+        .Refuse { prefix: .Blocked, message: "query rejected" }
+    }
+}
+
+test "a read policy narrows what a REQ is served" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, Tagged, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let tagged = event_of(keys, .TextNote, ":)", [["t", "updated"]])?
+        let _ = say(r, mut s, publish_frame(tagged))?
+        let _ = say(r, mut s, publish_frame(event_of(keys, .TextNote, ":(", [["t", "other"]])?))?
+        assert event_ids(say(r, mut s, "[\"REQ\",\"all\",{}]")?.view_of()) == [tagged.id]
+    }
+}
+
+test "gift wrap access is checked after a policy widens a filter" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, Widened, std.Log.Null } {
+        let r = rules(Config { gift_wraps: .Recipient })
+        let s = connection_of(r)
+        let frames = say(r, mut s, "[\"COUNT\",\"w\",{\"kinds\":[1]}]")?
+        assert !challenge_of(frames[0])?.is_empty()
+        assert frames[1] == "[\"CLOSED\",\"w\",\"auth-required: you must auth\"]"
+    }
+}
+
+test "a policy sees who asks and can ask for authentication" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, Members, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        let r = rules()
+        let event = note(keys, "mine")?
+        let _ = nostr.Store.save(note(other, "theirs")?)?
+
+        let anonymous = connection_of(r)
+        let refused = say(r, mut anonymous, publish_frame(event))?
+        assert !challenge_of(refused[0])?.is_empty()
+        assert refused[1] == ok(event, false, "auth-required: authenticate first")
+        let closed = say(r, mut anonymous, "[\"REQ\",\"q\",{}]")?
+        assert closed[1] == "[\"CLOSED\",\"q\",\"auth-required: authenticate first\"]"
+        assert anonymous.subscriptions.is_empty()
+
+        let member = connection_of(r)
+        member.public_key = .Some(keys.public_key())
+        assert say(r, mut member, publish_frame(event))? == [ok(event, true, "")]
+        assert event_ids(say(r, mut member, "[\"REQ\",\"q\",{}]")?.view_of()) == [event.id]
+    }
+}
+
+test "a policy refuses before the store is asked, for queries of every kind" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, Closed, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let stored = note(keys, "already stored")?
+        let _ = nostr.Store.save(stored)?
+        assert say(r, mut s, publish_frame(stored))? == [ok(stored, false, "blocked: write rejected")]
+        let short = note(keys, "hi")?
+        assert say(r, mut s, publish_frame(short))? == [ok(short, true, "duplicate: seen")]
+        assert nostr.Store.status(short.id)? == .Unknown
+        assert say(r, mut s, "[\"REQ\",\"a\",{}]")? == ["[\"CLOSED\",\"a\",\"blocked: query rejected\"]"]
+        assert say(r, mut s, "[\"COUNT\",\"b\",{}]")? == ["[\"CLOSED\",\"b\",\"blocked: query rejected\"]"]
+        assert say(r, mut s, "[\"NEG-OPEN\",\"c\",{},\"\"]")? == ["[\"NEG-ERR\",\"c\",\"blocked: query rejected\"]"]
+    }
+}
+
+/// The bytes a `NEG-MSG` frame carries.
+priv fn negentropy_payload(frame: str) -> Vec<u8> fails { std.json.Bad, std.Malformed } {
+    let message = std.json.decode<nostr.RelayMessage>(frame)?
+    match message {
+        .NegMsg { message, .. } => std.enc.hex_decode_vec(message)?
+        _ => []
+    }
+}
+
+/// The first message of a client that holds `items`, in hex.
+priv fn initiator_of(move items: Vec<negentropy.Item>) -> (negentropy.Initiator, str) fails { negentropy.Error } {
+    let initiator = negentropy.Initiator.new(negentropy.Storage.from_items(move items))?
+    let first = std.enc.hex_str(initiator.initiate().view_of())
+    (initiator, first)
+}
+
+test "NIP-77 tells a client which events it lacks" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let held = dated(keys, 1_700_000_000, "held")?
+        let lacked = dated(keys, 1_700_000_001, "lacked")?
+        let _ = nostr.Store.save(held)?
+        let _ = nostr.Store.save(lacked)?
+        let (initiator, first) = initiator_of([negentropy.Item { timestamp: held.created_at.secs, id: negentropy.Id { bytes: held.id.bytes } }])?
+        let reply = say(r, mut s, "[\"NEG-OPEN\",\"neg\",{},\"$first\"]")?
+        let difference = negentropy.Difference {}
+        assert initiator.reconcile(negentropy_payload(reply[0])?.view_of(), mut difference)? is .None
+        assert difference.have.is_empty()
+        assert difference.need == [negentropy.Id { bytes: lacked.id.bytes }]
+    }
+}
+
+test "a bad negentropy message ends only its reconciliation" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let r = rules()
+        let s = connection_of(r)
+        let (_, first) = initiator_of([])?
+        for (id, message) in [("odd", "abc"), ("nonhex", "zz")] {
+            assert say(r, mut s, "[\"NEG-OPEN\",\"$id\",{},\"$message\"]")?
+                == ["[\"NEG-ERR\",\"$id\",\"error: invalid negentropy message\"]"]
+        }
+        let opened = say(r, mut s, "[\"NEG-OPEN\",\"neg\",{},\"$first\"]")?
+        assert opened[0].starts_with("[\"NEG-MSG\",\"neg\",")
+        assert say(r, mut s, "[\"NEG-MSG\",\"neg\",\"zz\"]")? == ["[\"NEG-ERR\",\"neg\",\"error: invalid negentropy message\"]"]
+        assert say(r, mut s, "[\"NEG-MSG\",\"neg\",\"6100\"]")? == ["[\"NEG-ERR\",\"neg\",\"error: subscription not found\"]"]
+        let _ = say(r, mut s, "[\"NEG-OPEN\",\"neg\",{},\"$first\"]")?
+        let _ = say(r, mut s, "[\"NEG-CLOSE\",\"neg\"]")?
+        assert say(r, mut s, "[\"NEG-MSG\",\"neg\",\"6100\"]")? == ["[\"NEG-ERR\",\"neg\",\"error: subscription not found\"]"]
+        assert say(r, mut s, "[\"REQ\",\"valid\",{}]")? == ["[\"EOSE\",\"valid\"]"]
+    }
+}
+
+test "reconciliations and the events they cover are bounded" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        for i in 0..3 { let _ = nostr.Store.save(note(keys, "$i")?)? }
+        let (_, first) = initiator_of([])?
+
+        let none = rules(Config { limits: Limits { max_sync_subscriptions: 0 } })
+        let s = connection_of(none)
+        assert say(none, mut s, "[\"NEG-OPEN\",\"neg\",{},\"$first\"]")?
+            == ["[\"NEG-ERR\",\"neg\",\"rate-limited: too many negentropy subscriptions\"]"]
+
+        let few = rules(Config { limits: Limits { max_sync_items: 4 } })
+        let t = connection_of(few)
+        assert say(few, mut t, "[\"NEG-OPEN\",\"a\",{},\"$first\"]")?[0].starts_with("[\"NEG-MSG\",")
+        // Three are held, so only one more fits.
+        assert say(few, mut t, "[\"NEG-OPEN\",\"b\",{},\"$first\"]")?
+            == ["[\"NEG-ERR\",\"b\",\"rate-limited: too many negentropy items\"]"]
+        assert say(few, mut t, "[\"NEG-OPEN\",\"a\",{},\"$first\"]")?[0].starts_with("[\"NEG-MSG\",")
+    }
+}
+
+test "a value a filter repeats counts once" {
+    provide { std.sys.Host, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules(Config { limits: Limits { max_results: 1 }, gift_wraps: .Recipient })
+        let s = connection_of(r)
+        s.public_key = .Some(keys.public_key())
+        let event = note(keys, "once")?
+        let wrap = event_of(keys, .GiftWrap, "Testing", [["p", keys.public_key().to_hex()]])?
+        let _ = nostr.Store.save(event)?
+        let _ = nostr.Store.save(wrap)?
+        let frames = say(r, mut s, "[\"REQ\",\"ids\",{\"ids\":[\"${event.id}\",\"${event.id}\"],\"kinds\":[1]}]")?
+        assert event_ids(frames.view_of()) == [event.id]
+        assert frames[2] == "[\"CLOSED\",\"ids\",\"\"]"
+        let own = keys.public_key().to_hex()
+        let filter = "{\"#p\":[\"$own\",\"$own\"],\"kinds\":[1059]}"
+        assert event_ids(say(r, mut s, "[\"REQ\",\"dm\",$filter]")?.view_of()) == [wrap.id]
+        assert say(r, mut s, "[\"COUNT\",\"n\",$filter]")? == ["[\"COUNT\",\"n\",{\"count\":1}]"]
+        assert say(r, mut s, "[\"NEG-OPEN\",\"neg\",$filter,\"6100000200\"]")?[0].starts_with("[\"NEG-MSG\",\"neg\",")
+    }
+}

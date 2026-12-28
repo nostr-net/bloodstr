@@ -1,0 +1,469 @@
+/// `nostr.relay`: a nostr relay served from this process.
+///
+///     provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, nostr.relay.HostPeers, nostr.Store.Memory, nostr.relay.Policy.Open } {
+///         nostr.relay.run(address: std.sys.SocketAddr.localhost(7777)) { relay => .. }?
+///     }
+namespace nostr.relay
+
+/// The workers that handle client messages: how many connections can wait for the store or the
+/// policy at once.
+priv const WORKERS: u64 = 16
+
+/// A running relay, borrowed by the body of [[run]].
+///
+/// A connection that falls more than `max_backlog` live events behind gets `CLOSED` for its
+/// subscriptions; subscribing again recovers what is stored.
+pub struct Relay {
+    priv hub: std.sync.Shared<Hub>
+    priv url: nostr.RelayUrl
+    priv address: std.sys.SocketAddr
+}
+
+/// The URL of `Config.url`, else the listening address as `ws://` or `wss://`.
+pub fn Relay.url(r: Relay) -> nostr.RelayUrl { r.url.clone() }
+
+/// The address listened on.
+pub fn Relay.address(r: Relay) -> std.sys.SocketAddr { r.address }
+
+/// Open WebSocket connections.
+pub fn Relay.clients(r: Relay) -> u64 { r.hub.with { hub => hub.clients.load(.SeqCst) } }
+
+/// Whether the relay still listens: `false` after [[Relay.shutdown]].
+pub fn Relay.is_running(r: Relay) -> bool { r.hub.with { hub => hub.running.load(.SeqCst) } }
+
+/// Saves `event` in the relay's store and sends what was stored to the subscriptions. Ephemeral
+/// events are sent and answer `.Rejected(.Ephemeral)`. The policy is not asked.
+pub fn Relay.publish(r: Relay, move event: nostr.Event) -> nostr.Store.Outcome fails { Error } {
+    check(event)?
+    let replies = std.sync.Channel.new<Result<nostr.Store.Outcome, Error>>(1)
+    let reply = replies.sink()
+    let publishes = r.hub.with { hub => share_jobs(hub.publishes) }
+    submit(publishes, .Publish { hub: r.hub.share(), event, reply: reply.share() })
+    release_jobs(move publishes)
+    // With the last sink gone, a dropped job ends the wait.
+    reply.release()
+    let answered = try replies.recv()
+    replies.release()
+    match move answered {
+        .Ok(outcome) => match move outcome {
+            .Ok(outcome) => outcome,
+            .Err(e) => fail e,
+        }
+        .Err(_) => fail .Closed,
+    }
+}
+
+/// Sends `event` to the matching subscriptions without saving it, for events that reach a shared
+/// store another way.
+pub fn Relay.broadcast(r: Relay, move event: nostr.Event) needs { std.sys.Net } fails { Error } {
+    check(event)?
+    let number = r.hub.with { hub => publication_number(hub) }
+    let published = publication(number, move event)
+    r.hub.with { hub => fan_in(hub, published) }
+    published.release()
+}
+
+priv fn check(event: nostr.Event) fails { Error } {
+    if (try event.verify()) is .Err(cause) { fail .InvalidEvent { cause } }
+}
+
+/// Closes the listener and every connection.
+pub fn Relay.shutdown(r: Relay) needs { std.sys.Net } {
+    r.hub.with { hub =>
+        hub.running.store(false, .SeqCst)
+        for i in 0..hub.links.len() { post(hub, i, .Shutdown) }
+    }
+}
+
+/// Serves a socket whose upgrade to WebSocket was done elsewhere, and returns when it ends.
+/// `buffered` holds bytes already read past the request.
+pub fn Relay.serve(r: Relay, move fd: std.os.Fd, peer: std.sys.SocketAddr, buffered: [u8] = "") needs { std.sys.Net } fails { Error } {
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(cause) {
+        std.sys.Net.close_quiet(move fd)
+        fail .Events { cause }
+    }
+    let ends = std.sync.Channel.new<Option<Error>>(1)
+    let done = ends.sink()
+    let bytes: Vec<u8> = [byte for byte in buffered]
+    let link = r.hub.with { hub => share_link(hub.links[next_task(hub)]) }
+    post_through(link, .Upgraded { fd, buffered: bytes, peer, done: done.share() })
+    release_link(move link)
+    done.release()
+    let answered = try ends.recv()
+    ends.release()
+    match move answered {
+        .Ok(end) => match move end {
+            .Some(e) => fail e,
+            .None => (),
+        }
+        // The task ended with the relay.
+        .Err(_) => (),
+    }
+}
+
+/// What a new connection task tells its parent.
+priv struct Started {
+    link: Link
+    /// Where it waits for the shared state.
+    start: std.sync.Sink<Start>
+}
+
+priv struct Start {
+    hub: std.sync.Shared<Hub>
+    index: u64
+}
+
+priv fn start_task(move started: std.sync.Sink<Result<Started, Error>>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Peers, std.Log } {
+    let poller: std.sys.Poller = match move try std.sys.Poll.open() {
+        .Ok(poller) => poller,
+        .Err(cause) => return report(move started, .Err(.Events { cause })),
+    }
+    let poller = poller
+    let waker: std.sys.Waker = match move try poller.waker(std.sys.WAKE_TOKEN) {
+        .Ok(waker) => waker,
+        .Err(cause) => {
+            close_poller(move poller)
+            return report(move started, .Err(.Events { cause }))
+        }
+    }
+    let commands = std.sync.Channel.new<Command>(0)
+    let starts = std.sync.Channel.new<Start>(1)
+    report(move started, .Ok(Started { link: Link { commands: commands.sink(), waker }, start: starts.sink() }))
+    let got = try starts.recv()
+    starts.close_drain { move s => release_start(move s) }
+    match move got {
+        .Ok(s) => {
+            let Start { hub, index } = move s
+            let task = new_task(move poller, index, hub.share())
+            hub.with { h => serve_task(h, mut task, commands) }
+            close_task(move task)
+            hub_release(move hub)
+        }
+        // The relay was given up before it started.
+        .Err(_) => close_poller(move poller),
+    }
+    // Work posted from now on is refused.
+    close_commands(move commands)
+}
+
+/// Closes a command channel and drops what is still in it.
+priv fn close_commands(move commands: std.sync.Channel<Command>) needs { std.sys.Net } {
+    commands.close()
+    loop {
+        match move commands.try_recv() {
+            .Ok(command) => discard(move command),
+            .Err(_) => break,
+        }
+    }
+    commands.close_drain { move command => discard(move command) }
+}
+
+priv fn report(move started: std.sync.Sink<Result<Started, Error>>, move result: Result<Started, Error>) {
+    match move started.try_send(result) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => release_report(move item),
+            .Closed { item } => release_report(move item),
+        }
+    }
+    started.release()
+}
+
+priv fn release_report(move result: Result<Started, Error>) {
+    match move result {
+        .Ok(s) => {
+            let Started { link, start } = move s
+            release_link(move link)
+            start.release()
+        }
+        .Err(_) => (),
+    }
+}
+
+priv fn release_start(move start: Start) {
+    let Start { hub, index: _ } = move start
+    hub_release(move hub)
+}
+
+priv fn send_start(channel: std.sync.Sink<Start>, move start: Start) {
+    match move channel.try_send(start) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => release_start(move item),
+            .Closed { item } => release_start(move item),
+        }
+    }
+}
+
+/// A listener and what the relay that will use it needs.
+priv linear struct Bound {
+    listener: std.os.Fd
+    tls: Option<tls.TlsServer>
+    address: std.sys.SocketAddr
+    url: nostr.RelayUrl
+}
+
+priv fn abort_bound(move bound: Bound) needs { std.sys.Net } {
+    let Bound { listener, tls, address: _, url: _ } = move bound
+    std.sys.Net.close_quiet(move listener)
+    close_tls(move tls)
+}
+
+priv fn bind(config: Config, move tls: Option<tls.TlsServer>) -> Bound needs { std.sys.Net } fails { Error } {
+    let listener = listen(config.address) catch {
+        cause => {
+            close_tls(move tls)
+            fail .Listen { address: config.address, cause }
+        }
+    }
+    let port: u16 = match move try std.sys.Net.local_port(listener) {
+        .Ok(port) => port,
+        .Err(cause) => {
+            std.sys.Net.close_quiet(move listener)
+            close_tls(move tls)
+            fail .Listen { address: config.address, cause }
+        }
+    }
+    let address = config.address.with_port(port)
+    let url: nostr.RelayUrl = match config.url {
+        .Some(url) => url.clone()
+        .None => {
+            let scheme = if tls is .Some(_) { "wss" } else { "ws" }
+            match move try nostr.RelayUrl.parse("$scheme://${address.text()}") {
+                .Ok(url) => url,
+                .Err(cause) => {
+                    std.sys.Net.close_quiet(move listener)
+                    close_tls(move tls)
+                    fail .InvalidUrl { cause }
+                }
+            }
+        }
+    }
+    Bound { listener, tls, address, url }
+}
+
+priv fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 1024 })?
+    if (try std.sys.Net.set_nonblocking(fd, true)) is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    fd
+}
+
+priv fn new_hub(config: Config, url: nostr.RelayUrl, move tls: Option<tls.TlsServer>, move links: Vec<Link>, jobs: Jobs,
+    publishes: Jobs) -> Hub {
+    Hub {
+        rules: rules_of(config), url: url.clone(), info: document_response(config), tls: std.sync.Mutex.new(move tls),
+        links, jobs: share_jobs(jobs), publishes: share_jobs(publishes), order: std.sync.Mutex.new(()),
+        running: std.sync.Atomic.new(true), clients: std.sync.Atomic.new(0), connections: std.sync.Atomic.new(0),
+        handshakes: std.sync.Atomic.new(0), next: std.sync.Atomic.new(0), published: std.sync.Atomic.new(0),
+    }
+}
+
+/// Waits for the connection tasks, gives each the shared state and the first one the listener.
+/// On failure the tasks end by themselves.
+priv fn assemble(config: Config, move bound: Bound, launch: Launch) -> Relay needs { std.sys.Net } fails { Error } {
+    let links: Vec<Link> = Vec.new_linear()
+    let starts = Vec.new_linear<std.sync.Sink<Start>>()
+    let failure: Option<Error> = .None
+    for _ in 0..launch.connection_tasks {
+        match move try launch.reports.recv() {
+            .Ok(result) => match move result {
+                .Ok(s) => {
+                    let Started { link, start } = move s
+                    links.push_linear(move link)
+                    starts.push_linear(move start)
+                }
+                .Err(e) => failure = .Some(e),
+            }
+            .Err(_) => failure = .Some(.Closed),
+        }
+    }
+    if failure is .Some(_) {
+        abort_bound(move bound)
+        // Releasing the last sink of a start channel ends its task.
+        starts.drain_with { move start => start.release() }
+        links.drain_with { move link => release_link(move link) }
+        close_jobs(launch.jobs)
+        close_jobs(launch.publishes)
+        match move failure {
+            .Some(e) => fail e,
+            .None => fail .Closed,
+        }
+    }
+    let Bound { listener, tls, address, url } = move bound
+    let hub = std.sync.Shared.new(new_hub(config, url, move tls, move links, launch.jobs, launch.publishes))
+    for i in 0..launch.connection_tasks { send_start(starts[i], Start { hub: hub.share(), index: i }) }
+    starts.drain_with { move start => start.release() }
+    let link = hub.with { h => share_link(h.links[0]) }
+    post_through(link, .Listen(listener))
+    release_link(move link)
+    Relay { hub, url, address }
+}
+
+priv fn join_tasks(move tasks: Vec<std.tasks.Task<(), std.tasks.NoError>>) needs { std.tasks.Tasks } {
+    tasks.drain_with { move t => t.join_ok() }
+}
+
+/// Ends the connection tasks and the workers.
+priv fn quit(move relay: Relay) needs { std.sys.Net } {
+    let Relay { hub, url: _, address: _ } = move relay
+    hub.with { h =>
+        h.running.store(false, .SeqCst)
+        for i in 0..h.links.len() { post(h, i, .Quit) }
+        close_jobs(h.jobs)
+        close_jobs(h.publishes)
+    }
+    hub_release(move hub)
+}
+
+/// One worker: handles what may take long, so that the connection tasks never wait for the store
+/// or the policy. It ends once its queue is closed and empty.
+priv fn work_task(move jobs: std.sync.Shared<std.sync.Channel<Job>>)
+    needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    loop {
+        let next: Result<Job, std.sync.ChannelClosed> = jobs.with { ch => try ch.recv() }
+        match move next {
+            .Ok(job) => run_job(move job),
+            .Err(_) => break,
+        }
+    }
+    drop_queue(move jobs)
+}
+
+/// What a worker takes with it into the hub.
+priv struct Work {
+    session: Session
+    message: nostr.ClientMessage
+}
+
+/// Handles the message of a job and gives the session back to its connection task.
+priv fn handle_job(hub: Hub, task: u64, connection: u64, serial: u64, mut work: Option<Work>, size: u64)
+    needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(taken) = std.mem.replace(mut work, .None) else { return }
+    let Work { session, message } = move taken
+    let session = session
+    // Read before the store is: what was numbered by now is stored, so a subscription made here
+    // has it from the store and must not get it again when its delivery is still under way.
+    session.horizon = hub.published.load(.SeqCst)
+    let out: Vec<Output> = []
+    let failure: Option<Error> = match try handle_message(hub.rules, hub.url, mut session, move message, size, mut out) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+    post(hub, task, .Handled { connection, serial, session, out, failure })
+}
+
+/// [[Relay.publish]] on its worker.
+priv fn store_and_send(hub: Hub, move event: nostr.Event) -> Result<nostr.Store.Outcome, Error>
+    needs { nostr.Store, std.sys.Net } {
+    if event.kind.is_ephemeral() {
+        broadcast(hub, move event)
+        return .Ok(.Rejected(.Ephemeral))
+    }
+    match try nostr.Store.save(event) {
+        .Ok(outcome) => {
+            if outcome.is_stored() { broadcast(hub, move event) }
+            .Ok(outcome)
+        }
+        .Err(cause) => .Err(.Store { cause })
+    }
+}
+
+priv fn run_job(move job: Job) needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    match move job {
+        .Message { hub, task, connection, serial, session, message, size } => {
+            let work: Option<Work> = .Some(Work { session, message })
+            hub.with { h => handle_job(h, task, connection, serial, mut work, size) }
+            hub_release(move hub)
+        }
+        .Publish { hub, event, reply } => {
+            let taken: Option<nostr.Event> = .Some(event)
+            let outcome: Result<nostr.Store.Outcome, Error> = hub.with { h =>
+                match move std.mem.replace(mut taken, .None) {
+                    .Some(event) => store_and_send(h, move event),
+                    .None => .Err(.Closed),
+                }
+            }
+            answer(move reply, outcome)
+            hub_release(move hub)
+        }
+    }
+}
+
+/// What the tasks of one run are started with.
+priv struct Launch {
+    /// Every connection task reports once, so the receiving end needs no sign that the senders
+    /// are gone.
+    reports: std.sync.Channel<Result<Started, Error>>
+    started: std.sync.Sink<Result<Started, Error>>
+    connection_tasks: u64
+    jobs: Jobs
+    publishes: Jobs
+}
+
+priv fn new_launch() -> Launch needs { std.tasks.Tasks } {
+    let reports = std.sync.Channel.new<Result<Started, Error>>(0)
+    let started = reports.sink()
+    // Two at least, so that one busy connection task does not hold up every connection.
+    let connection_tasks = std.num.clamp(std.tasks.Tasks.width(), 2, 4)
+    Launch { reports, started, connection_tasks, jobs: new_jobs(), publishes: new_jobs() }
+}
+
+priv fn release_launch(move launch: Launch) {
+    let Launch { reports, started, connection_tasks: _, jobs, publishes } = move launch
+    started.release()
+    reports.close_drain { move r => release_report(move r) }
+    release_jobs(move jobs)
+    release_jobs(move publishes)
+}
+
+/// Serves a relay while `body` runs, then drops every connection. It stores in the ambient
+/// `nostr.Store` and asks the ambient [[Policy]] what to take and answer; tests provide
+/// [[Defaults]].
+///
+/// [[run_tls]] spells out the same task scope: a body that may fail or use what cannot cross
+/// tasks is only passed on one level.
+@inline
+pub fn run<R: ?Discard>(config: Config = Config {}, body: Relay -> R fails E) -> R
+    needs { nostr.Store, Policy, Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
+    fails { Error, E } {
+    let bound = bind(config, .None)?
+    let launch = new_launch()
+    defer release_launch(move launch)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..launch.connection_tasks { tasks.push_linear(fork { start_task(launch.started.share()) }) }
+        for _ in 0..WORKERS { tasks.push_linear(fork { work_task(launch.jobs.queue.share()) }) }
+        tasks.push_linear(fork { work_task(launch.publishes.queue.share()) })
+        defer join_tasks(move tasks)
+        let relay = assemble(config, move bound, launch)?
+        // Runs first on the way out, also when `body` fails.
+        defer quit(move relay)
+        let value = body(relay)?
+        value
+    }
+}
+
+/// [[run]] for `wss://`, with the certificate and key of `server`, which is closed on the way out.
+@inline
+pub fn run_tls<R: ?Discard>(move server: tls.TlsServer, config: Config = Config {}, body: Relay -> R fails E) -> R
+    needs { nostr.Store, Policy, Peers, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
+    fails { Error, E } {
+    let bound = bind(config, .Some(server))?
+    let launch = new_launch()
+    defer release_launch(move launch)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..launch.connection_tasks { tasks.push_linear(fork { start_task(launch.started.share()) }) }
+        for _ in 0..WORKERS { tasks.push_linear(fork { work_task(launch.jobs.queue.share()) }) }
+        tasks.push_linear(fork { work_task(launch.publishes.queue.share()) })
+        defer join_tasks(move tasks)
+        let relay = assemble(config, move bound, launch)?
+        defer quit(move relay)
+        let value = body(relay)?
+        value
+    }
+}

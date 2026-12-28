@@ -1,0 +1,135 @@
+namespace nostr
+
+/// An application's code, written against the services alone.
+priv fn greet(keys: Keys) -> EventId
+    needs { Relays, std.sys.Clock, std.sys.Random } fails { Error, Relays.Error }
+{
+    let note = Draft { kind: .TextNote, content: "Hello from Blood" }
+    Relays.publish(note.sign(keys)?)?.id
+}
+
+test "what an application publishes can be fetched" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let id = greet(keys)?
+        let found = Relays.fetch([Filter { authors: .Some([keys.public_key()]) }])?
+        assert found.len() == 1 && found[0].id == id
+        assert Relays.count(Filter {})? == 1
+    }
+}
+
+test "fetching several filters returns each event once, newest first" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let old = signed_note(keys, "old", 1000)?
+        let new = signed_note(keys, "new", 2000)?
+        assert Relays.publish(old)?.is_accepted()
+        assert Relays.publish(new)?.is_accepted()
+        let found = Relays.fetch([Filter { authors: .Some([keys.public_key()]) }, Filter { ids: .Some([old.id]) }])?
+        assert found.len() == 2
+        assert found[0].id == new.id && found[1].id == old.id
+    }
+}
+
+test "the receipt names the relays asked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let note = signed_note(keys, "invite", 1000)?
+        let home = Relays.publish(note)?
+        assert home.accepted.len() == 1 && home.accepted[0] == RelayUrl.parse(Relays.MEMORY_URL)?
+        let named: Vec<RelayUrl> = [RelayUrl.parse("wss://a.example.com")?, RelayUrl.parse("wss://b.example.com")?]
+        let receipt = Relays.publish(note, .Some(named.view_of()))?
+        assert receipt.accepted == named
+        assert receipt.refused.is_empty()
+        let nowhere: Vec<RelayUrl> = []
+        let refused: Result<Relays.Receipt, Relays.Error> = try Relays.publish(note, .Some(nowhere.view_of()))
+        assert refused is .Err(.NoRelays)
+    }
+}
+
+test "a tampered event is not published" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let note = signed_note(keys, "signed", 1000)?
+        note.content = "changed"
+        let sent: Result<Relays.Receipt, Relays.Error> = try Relays.publish(note)
+        assert sent is .Err(.InvalidEvent { .. })
+        assert Relays.count(Filter {})? == 0
+    }
+}
+
+test "a relay refuses what was deleted" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let note = signed_note(keys, "regret", 1000)?
+        assert Relays.publish(note)?.is_accepted()
+        let tags = Tags.new()
+        tags.push(note.id)
+        assert Relays.publish(Draft { kind: .Deletion, tags: move tags }.sign(keys)?)?.is_accepted()
+        let receipt = Relays.publish(note)?
+        assert !receipt.is_accepted()
+        assert receipt.refused.len() == 1
+        assert receipt.refused[0].refusal is .Rejected { prefix: .Some(.Blocked), .. }
+    }
+}
+
+test "a subscription delivers what is stored, then what is published" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let stored = signed_note(keys, "stored", 1000)?
+        assert Relays.publish(stored)?.is_accepted()
+        let feed = Relays.subscribe([Filter { authors: .Some([keys.public_key()]) }])?
+        defer feed.close()
+        assert feed.next()? is .Some(.Event { event, .. }) && event.id == stored.id
+        assert feed.next()? is .Some(.CaughtUp)
+        assert feed.next(.Some(std.sys.Clock.now()))? is .None
+
+        let later = signed_note(keys, "later", 2000)?
+        let passing = Draft { kind: .Custom(20001), content: "typing" }.sign(keys)?
+        assert Relays.publish(later)?.is_accepted()
+        assert Relays.publish(later)?.is_accepted()
+        assert Relays.publish(passing)?.is_accepted()
+        assert feed.next()? is .Some(.Event { event, .. }) && event.id == later.id
+        assert feed.next()? is .Some(.Event { event, .. }) && event.id == passing.id
+        assert feed.next(.Some(std.sys.Clock.now()))? is .None
+        assert Relays.count(Filter { ids: .Some([passing.id]) })? == 0
+    }
+}
+
+test "a closed subscription is gone" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Relays.Memory } {
+        let feed = Relays.subscribe([Filter {}])?
+        let id = feed.id()
+        feed.close()
+        let after: Result<Option<Relays.Update>, Relays.Error> = try Relays.receive(id, .None)
+        assert after is .Err(.Closed)
+    }
+}
+
+test "waiting with a deadline delivers what another task publishes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Relays.Memory } {
+            let keys = Keys.generate()?
+            defer keys.wipe()
+            let note = signed_note(keys, "late", 1000)?
+            let feed = Relays.subscribe([Filter { authors: .Some([keys.public_key()]) }])?
+            defer feed.close()
+            assert feed.next()? is .Some(.CaughtUp)
+            let delivered = scope {
+                let publisher = fork { try Relays.publish(note) }
+                let update: Result<Option<Relays.Update>, Relays.Error> =
+                    try feed.next(.Some(std.sys.Clock.now() + 30_000_000_000))
+                let _ = publisher.join_ok()
+                update?
+            }
+            assert delivered is .Some(.Event { event, .. }) && event.id == note.id
+            assert feed.next(.Some(std.sys.Clock.now() + 2_000_000))? is .None
+        }
+    }
+}

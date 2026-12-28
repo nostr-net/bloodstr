@@ -1,0 +1,210 @@
+/// The SQLite database both stores keep: opening, upgrading the schema and running statements.
+namespace nostr.sqlite
+
+/// What went wrong below a layer, before it becomes that layer's error.
+priv enum Failure {
+    /// The engine or the file system refused.
+    Backend(str)
+    /// The file holds something that cannot be read back.
+    Corrupt(str)
+    /// A newer version wrote the file.
+    Newer { found: i64, known: u64 }
+    /// The schema cannot hold what was asked.
+    Unsupported(str)
+}
+
+priv fn engine(e: bsqlite.Error) -> Failure {
+    if e is .Corrupt | .InvalidHeader | .Truncated { .Corrupt("$e") } else { .Backend("$e") }
+}
+
+priv fn describe(f: Failure) -> str {
+    match f {
+        .Backend(what) | .Corrupt(what) | .Unsupported(what) => what.clone()
+        .Newer { found, known } => "schema version $found, newest known is $known"
+    }
+}
+
+/// One connection, used by one task at a time.
+priv struct Connection {
+    db: std.sync.Mutex<bsqlite.Database>
+}
+
+/// Opens the file at `path`, or a database in memory, and applies the `scripts` its schema lacks:
+/// script `i` takes `user_version` from `i` to `i + 1`.
+priv fn open_database(path: Option<str>, scripts: [str], foreign_keys: bool) -> Connection
+    needs { std.sys.Fs, std.sys.Random } fails { Failure }
+{
+    // Keys of the engine's hash tables come from remote data.
+    let key = std.crypto.SipKey.random() catch { e => fail Failure.Backend("$e") }
+    let db = match path {
+        .Some(file) => bsqlite.Database.open_rw_with_key(file, key) catch { e => fail engine(e) }
+        .None => bsqlite.Database.open_memory_rw_with_key(key) catch { e => fail engine(e) }
+    }
+    if (try prepare_schema(mut db, scripts, foreign_keys)) is .Err(e) {
+        bsqlite.Database.close(move db)
+        fail e.clone()
+    }
+    Connection { db: std.sync.Mutex.new(move db) }
+}
+
+priv fn close(move connection: Connection) needs { std.sys.Fs } {
+    let Connection { db } = move connection
+    bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
+}
+
+priv fn prepare_schema(mut db: bsqlite.Database, scripts: [str], foreign_keys: bool) needs { std.sys.Fs } fails { Failure } {
+    db.set_busy_timeout(std.time.millis(5000))
+    if (try db.exec("PRAGMA journal_mode = WAL")) is .Err(_) { run(mut db, "PRAGMA journal_mode = DELETE")? }
+    if foreign_keys { run(mut db, "PRAGMA foreign_keys = ON")? }
+    transaction(mut db) { mut tx =>
+        upgrade(mut tx, scripts)?
+        true
+    }?
+}
+
+priv fn upgrade(mut db: bsqlite.Database, scripts: [str]) needs { std.sys.Fs } fails { Failure } {
+    let version = first_int(mut db, "PRAGMA user_version", [])? ?? 0
+    if version < 0 { fail Failure.Corrupt("negative schema version") }
+    if version.to_u64() > scripts.len() { fail Failure.Newer { found: version, known: scripts.len() } }
+    for i in version.to_u64()..scripts.len() { run(mut db, scripts[i])? }
+}
+
+/// Runs `body` in a write transaction, committed only if it returns `true`.
+priv fn transaction(mut db: bsqlite.Database, body: (mut bsqlite.Database) -> bool from { body } fails E)
+    needs { std.sys.Fs } fails { Failure, E }
+{
+    run(mut db, "BEGIN IMMEDIATE")?
+    let committed = false
+    defer {
+        if !committed && db.is_in_transaction() {
+            // The failure that led here is what the caller hears of.
+            match (try db.exec("ROLLBACK")) { .Ok(_) | .Err(_) => {} }
+        }
+    }
+    if body(mut db)? {
+        run(mut db, "COMMIT")?
+        committed = true
+    }
+}
+
+/// Runs a script whose rows are not wanted.
+priv fn run(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Failure } {
+    let _ = db.exec(sql) catch { e => fail engine(e) }
+}
+
+/// Runs one statement and returns how many rows it changed.
+priv fn change(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Failure } {
+    db.exec_params(sql, params) catch { e => fail engine(e) }
+}
+
+/// Calls `row` with the statement on each result row until it returns `false`.
+priv fn each(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], row: bsqlite.Statement -> Result<bool, Failure>)
+    needs { std.sys.Fs } fails { Failure }
+{
+    let st = db.prepare(sql) catch { e => fail engine(e) }
+    let walked = try walk_rows(mut db, mut st, params, row)
+    match move st.finish(mut db) {
+        .Closed => walked?
+        // A statement that failed reports it again when it ends.
+        .Failed(e) => {
+            walked?
+            fail engine(e)
+        }
+        .WrongOwner(other) => release(move other)
+    }
+}
+
+priv fn walk_rows(mut db: bsqlite.Database, mut st: bsqlite.Statement, params: [bsqlite.OwnedVal], row: bsqlite.Statement -> Result<bool, Failure>)
+    needs { std.sys.Fs } fails { Failure }
+{
+    for i in 0..params.len() { st.bind((i + 1).to_u32(), params[i]) catch { e => fail engine(e) } }
+    loop {
+        let stepped = st.step(mut db) catch { e => fail engine(e) }
+        if !(stepped is .Row) { break }
+        match move row(st) {
+            .Ok(true) => {}
+            .Ok(false) => break
+            .Err(f) => fail f.clone()
+        }
+    }
+}
+
+/// Unreachable: every statement ends on the database that prepared it.
+priv fn release(move st: bsqlite.Statement) {
+    let _: () = loop (current: bsqlite.Statement = move st) {
+        match move current.release_closed() {
+            .None => break
+            .Some(still) => continue(move still)
+        }
+    }
+}
+
+/// Whether a query returns any row.
+priv fn exists(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } fails { Failure } {
+    let found = false
+    each(mut db, sql, params) { _ =>
+        found = true
+        .Ok(false)
+    }?
+    found
+}
+
+/// The integer in the first column of the first row; `.None` without a row or for NULL.
+priv fn first_int(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<i64>
+    needs { std.sys.Fs } fails { Failure }
+{
+    let found: Option<i64> = .None
+    each(mut db, sql, params) { st =>
+        try {
+            found = optional_int(st, 0)?
+            false
+        }
+    }?
+    found
+}
+
+priv fn cell(st: bsqlite.Statement, column: u32) -> view bsqlite.OwnedVal from { st } fails { Failure } {
+    st.column(column) catch { e => fail engine(e) }
+}
+
+priv fn optional_int(st: bsqlite.Statement, column: u32) -> Option<i64> fails { Failure } {
+    match cell(st, column)? {
+        .Int(value) => .Some(value)
+        .Null => .None
+        _ => fail Failure.Corrupt("expected an integer column")
+    }
+}
+
+priv fn int_column(st: bsqlite.Statement, column: u32) -> i64 fails { Failure } {
+    optional_int(st, column)? ?? fail Failure.Corrupt("expected an integer column")
+}
+
+priv fn blob_column(st: bsqlite.Statement, column: u32) -> [u8] from { st } fails { Failure } {
+    match cell(st, column)? {
+        .Blob(bytes) => bytes.view_of()
+        _ => fail Failure.Corrupt("expected a blob column")
+    }
+}
+
+priv fn text_column(st: bsqlite.Statement, column: u32) -> str fails { Failure } {
+    match cell(st, column)? {
+        .Text(bytes) => std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail Failure.Corrupt("invalid UTF-8 in a text column") }
+        _ => fail Failure.Corrupt("expected a text column")
+    }
+}
+
+priv fn id_column(st: bsqlite.Statement, column: u32) -> [u8; 32] fails { Failure } {
+    let bytes = blob_column(st, column)?
+    if bytes.len() != 32 { fail Failure.Corrupt("expected 32 bytes") }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    out
+}
+
+/// A blob literal, `x'..'`. The engine only seeks on values written into the statement.
+priv fn blob(bytes: [u8]) -> str {
+    let out = "x'"
+    std.enc.push_hex(mut out, bytes, bytes.len())
+    out.push("'")
+    out
+}

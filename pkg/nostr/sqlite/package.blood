@@ -1,0 +1,13 @@
+/// `nostr.sqlite`: an event store and an outbox store (which relays each key uses), each kept in a
+/// SQLite file.
+Package {
+    name: "nostr.sqlite"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Random, .Stdio]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+    test_deps: [Dep { name: "nostr.testing", caps: [.Clock, .Random, .Scheduler] }]
+}

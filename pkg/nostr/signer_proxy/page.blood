@@ -1,0 +1,78 @@
+/// The page a browser tab opens, and the script that carries the requests to its `window.nostr`.
+namespace nostr.signer_proxy
+
+/// Served at `/` when [[Config]] names no page of its own.
+priv const PAGE: str = r#"<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <title>NIP-07 Proxy</title>
+    <style>
+        body { font-family: sans-serif; max-width: 600px; margin: 20px auto; padding: 0 20px; }
+    </style>
+</head>
+<body>
+    <h1>NIP-07 Proxy</h1>
+    <p>This page lets a program on this computer use your NIP-07 browser extension.
+    Keep the tab open while the program runs.</p>
+    <p><strong>Status:</strong> <span id="nip07-proxy-status">Checking...</span></p>
+    <script src="proxy.js"></script>
+</body>
+</html>
+"#
+
+/// Served at `/proxy.js` with the session token in place of `__NIP07_PROXY_TOKEN__`. The function
+/// around it keeps the token out of reach of other scripts of the page.
+priv const SCRIPT: str = r#"(() => {
+    const headers = { "X-Proxy-Token": "__NIP07_PROXY_TOKEN__" };
+
+    const status = (text, ok) => {
+        const element = document.getElementById("nip07-proxy-status");
+        if (!element) return;
+        element.textContent = text;
+        element.style.color = ok ? "green" : "red";
+    };
+
+    const calls = {
+        get_public_key: () => window.nostr.getPublicKey(),
+        sign_event: (event) => window.nostr.signEvent(event),
+        nip04_encrypt: (p) => window.nostr.nip04.encrypt(p.public_key, p.content),
+        nip04_decrypt: (p) => window.nostr.nip04.decrypt(p.public_key, p.content),
+        nip44_encrypt: (p) => window.nostr.nip44.encrypt(p.public_key, p.content),
+        nip44_decrypt: (p) => window.nostr.nip44.decrypt(p.public_key, p.content),
+    };
+
+    async function answer({ id, method, params }) {
+        let reply;
+        try {
+            if (!window.nostr) throw new Error("NIP-07 extension not available");
+            reply = { id, result: await calls[method](params) };
+            status("Request processed", true);
+        } catch (error) {
+            reply = { id, error: String(error?.message ?? error) };
+            status(`Error: ${reply.error}`, false);
+        }
+        await fetch("/api/response", {
+            method: "POST",
+            headers: { ...headers, "Content-Type": "application/json" },
+            body: JSON.stringify(reply),
+        });
+    }
+
+    async function poll() {
+        try {
+            const response = await fetch("/api/pending", { headers });
+            for (const request of (await response.json()).requests) await answer(request);
+        } catch (error) {
+            status(`Error: ${error.message}`, false);
+        }
+        setTimeout(poll, 500);
+    }
+
+    addEventListener("load", () => {
+        const found = Boolean(window.nostr);
+        status(found ? "Connected to the NIP-07 extension" : "NIP-07 extension not found", found);
+        poll();
+    });
+})();
+"#

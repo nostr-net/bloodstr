@@ -1,0 +1,34 @@
+/// The code of README.md.
+namespace tls12.readme
+
+priv fn greet(move fd: std.os.Fd, roots: tls.TrustStore)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { tls12.Error, tls.BadServerName } {
+    let name = tls.ServerName.parse("example.com") catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    let stream = tls12.connect(move fd, name, roots, alpn: ["http/1.1"])?
+    let sent = try stream.write_all("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n", .Some(std.time.seconds(10)))
+    stream.close()
+    sent?
+}
+
+priv fn hello(seed: [u8; 32], now: std.time.Timestamp) fails { tls12.Error, tls.BadServerName } {
+    let tx = std.bytes.Bytes.new()
+    let client = tls12.Client.new(tls.ServerName.parse("example.com")?, ["http/1.1"], now, seed, mut tx)?
+    // Send `tx` to the server and pass what it answers to `client.handshake` until that returns true.
+    client.wipe()
+}
+
+test "the README examples" {
+    hello([7; 32], std.time.Timestamp { ns: 1_700_000_000_000_000_000 })?
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let (fd, server) = std.sim.SimNet.pair()?
+        // A server that hangs up.
+        std.sys.Net.close_quiet(move server)
+        let greeted: Option<()> = try { greet(move fd, tls.TrustStore.new())? }
+        assert greeted is .None
+    }
+}

@@ -1,0 +1,56 @@
+/// What the `wss://` connections of one program share.
+namespace wsocket;
+
+/// Servers remembered as TLS 1.2 only; the oldest is forgotten first.
+priv const REMEMBER_MAX: u64 = 1024
+
+/// The trust anchors a `wss://` client verifies servers against, and which servers it found to
+/// speak only TLS 1.2. Shared by reference count, so one load serves any number of connections
+/// and tasks. It must be consumed by [[Roots.release]].
+pub linear struct Roots {
+    priv store: std.sync.Shared<tls.TrustStore>,
+    /// The `host:port` servers that completed a TLS 1.2 handshake after refusing TLS 1.3.
+    priv legacy: std.sync.Shared<std.sync.Mutex<Vec<str>>>,
+}
+
+/// Loads the operating system's trust anchors.
+pub fn Roots.system() -> Roots needs { std.sys.TlsRoots } fails { Error } {
+    let store = try { tls.TrustStore.system()? } catch {
+        e => fail .SystemRoots { fault: e },
+    }
+    Roots.new(move store)
+}
+
+/// Trusts exactly the anchors in `store`.
+pub fn Roots.new(move store: tls.TrustStore) -> Roots {
+    let none: Vec<str> = []
+    Roots { store: std.sync.Shared.new<tls.TrustStore>(move store), legacy: std.sync.Shared.new_mutex(move none) }
+}
+
+/// Another handle on the same anchors and TLS version memory, without copying them.
+pub fn Roots.share(r: Roots) -> Roots {
+    Roots { store: std.sync.Shared.share<tls.TrustStore>(r.store), legacy: std.sync.Shared.share(r.legacy) }
+}
+
+/// Drops this handle; the anchors are freed with the last one.
+pub fn Roots.release(move r: Roots) {
+    let Roots { store, legacy } = move r
+    std.sync.Shared.release<tls.TrustStore>(move store)
+    std.sync.Shared.release_mutex(move legacy)
+}
+
+priv fn speaks_tls12(r: Roots, server: str) -> bool {
+    std.sync.Shared.with_mutex(r.legacy) { mut known => known.contains(server) }
+}
+
+/// Records, or with `tls12` false forgets, that `server` needs TLS 1.2.
+priv fn remember_version(r: Roots, server: str, tls12: bool) {
+    std.sync.Shared.with_mutex(r.legacy) { mut known =>
+        if !tls12 {
+            known.retain { k => k != server }
+        } else if !known.contains(server) {
+            if known.len() >= REMEMBER_MAX { let _ = known.try_remove(0) }
+            known.push(server.clone())
+        }
+    }
+}

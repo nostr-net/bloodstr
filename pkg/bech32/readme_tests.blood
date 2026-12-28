@@ -1,0 +1,14 @@
+/// The code of README.md.
+namespace bech32.readme
+
+priv fn example() fails { bech32.Error } {
+    let text = bech32.encode("npub", [1, 2, 3])?
+    let decoded = bech32.decode(text)?
+    assert decoded.hrp == "npub"
+    assert decoded.data.len() == 3
+    assert decoded.checksum == .Bech32
+}
+
+test "the README example" {
+    example()?
+}

@@ -1,0 +1,213 @@
+/// What every [[nostr.Outbox]] layer does. Call each check in a test of its own, with a new, empty
+/// outbox in scope.
+namespace nostr.testing
+
+priv const NIP65_LIST: str = r#"{"id":"0a49bed4a1eb0973a68a0d43b7ca62781ffd4e052b91bbadef09e5cf756f6e68","pubkey":"68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272","created_at":1759351841,"kind":10002,"tags":[["alt","Relay list to discover the user's content"],["r","wss://relay.damus.io/"],["r","wss://nostr.wine/"],["r","wss://nostr.oxtr.dev/"],["r","wss://relay.nostr.wirednet.jp/"]],"content":"","sig":"f5bc6c18b0013214588d018c9086358fb76a529aa10867d4d02a75feb239412ae1c94ac7c7917f6e6e2303d72f00dc4e9b03b168ef98f3c3c0dec9a457ce0304"}"#
+
+priv const NIP17_LIST: str = r#"{"id":"8d9b40907f80bd7d5014bdc6a2541227b92f4ae20cbff59792b4746a713da81e","pubkey":"68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272","created_at":1756718818,"kind":10050,"tags":[["relay","wss://auth.nostr1.com/"],["relay","wss://nostr.oxtr.dev/"],["relay","wss://nip17.com"]],"content":"","sig":"05611df32f5c4e55bb8d74ab2840378b7707ad162f785a78f8bdaecee5b872667e4e43bcbbf3c6c638335c637f001155b48b7a7040ce2695660467be62f142d5"}"#
+
+priv const TEXT_NOTE: str = r#"{"id":"b7b1fb52ad8461a03e949820ae29a9ea07e35bcd79c95c4b59b0254944f62805","pubkey":"aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4","created_at":1704644581,"kind":1,"tags":[],"content":"Text note","sig":"ed73a8a4e7c26cd797a7b875c634d9ecb6958c57733305fed23b978109d0411d21b3e182cb67c8ad750884e30ca383b509382ae6187b36e76ee76e6a142c4284"}"#
+
+priv const CLEARNET: str = "wss://relay.damus.io"
+priv const LAN: str = "ws://192.168.1.11:7777"
+priv const ONION: str = "ws://oxtrdevav64z64yb7x6rjg4ntzqjhedm5b5zjqulugknhzr46ny2qbad.onion"
+
+priv fn relay(text: str) -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse(text)? }
+
+priv fn learn(event: nostr.Event, from: Option<nostr.RelayUrl>) needs { nostr.Outbox } fails { nostr.Outbox.Error } {
+    nostr.Outbox.learn(event, from)?
+}
+
+priv fn best(public_key: nostr.PublicKey, selection: nostr.Outbox.Selection) -> Vec<nostr.RelayUrl>
+    needs { nostr.Outbox } fails { nostr.Outbox.Error }
+{
+    nostr.Outbox.relays(public_key, selection)?
+}
+
+priv fn freshness(public_key: nostr.PublicKey, list: nostr.Outbox.List) -> nostr.Outbox.Freshness
+    needs { nostr.Outbox } fails { nostr.Outbox.Error }
+{
+    nostr.Outbox.freshness(public_key, list)?
+}
+
+priv fn some_key() -> nostr.PublicKey needs { std.sys.Random } fails { nostr.Error } {
+    let keys = nostr.Keys.generate()?
+    let public_key = keys.public_key()
+    keys.wipe()
+    public_key
+}
+
+/// Whether the two hold the same relays, in any order.
+priv fn same(relays: [nostr.RelayUrl], expected: [str]) -> bool fails { nostr.Error } {
+    if relays.len() != expected.len() { return false }
+    for text in expected {
+        let wanted = relay(text)?
+        let found = false
+        for url in relays { if url == wanted { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// A relay list of kind 10002 or 10050.
+priv fn listing(keys: nostr.Keys, kind: nostr.Kind, move tags: nostr.Tags, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let draft = nostr.Draft { kind, tags, created_at: .Some(nostr.Timestamp.from_secs(at)) }
+    draft.sign(keys)?
+}
+
+/// Relay lists, hints, deliveries, selections and freshness.
+pub fn check_outbox() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error, std.json.Bad }
+{
+    std.test.assert_msg(nostr.Outbox.is_enabled(), "an outbox that keeps relays is enabled")
+    let text_note = std.json.decode<nostr.Event>(TEXT_NOTE)?
+    learn(text_note, .None)?
+    learn(text_note, .None)?
+
+    let list = std.json.decode<nostr.Event>(NIP65_LIST)?
+    std.test.assert_msg(best(list.pubkey, nostr.Outbox.Selection { read: 10, write: 10 })?.is_empty(), "an unknown key has no relays")
+    std.test.assert_msg(freshness(list.pubkey, .ReadWrite)? == .Unchecked, "an unknown key was never checked")
+    learn(list, .None)?
+    std.test.assert_eq("a NIP-65 list gives read relays up to the limit", best(list.pubkey, nostr.Outbox.Selection { read: 2 })?.len(), 2)
+    std.test.assert_eq("a NIP-65 list gives write relays up to the limit", best(list.pubkey, nostr.Outbox.Selection { write: 2 })?.len(), 2)
+    std.test.assert_msg(freshness(list.pubkey, .ReadWrite)? == .Unchecked, "learning a list is not looking for it")
+    nostr.Outbox.mark_checked(list.pubkey, .ReadWrite)?
+    std.test.assert_msg(freshness(list.pubkey, .ReadWrite)? == .Fresh, "a list just looked for is fresh")
+    std.test.assert_msg(freshness(list.pubkey, .PrivateMessages)? == .Unchecked, "each list is checked on its own")
+    std.test.assert_msg(nostr.Outbox.stale(.ReadWrite, 10)?.is_empty(), "a fresh list is not stale")
+
+    learn(std.json.decode<nostr.Event>(NIP17_LIST)?, .None)?
+    std.test.assert_eq("a NIP-17 list gives private message relays",
+        best(list.pubkey, nostr.Outbox.Selection { private_messages: 4 })?.len(), 3)
+
+    check_hints_and_deliveries()?
+    check_selection()?
+    check_replaced_lists()?
+}
+
+priv fn check_hints_and_deliveries() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    let hinted = some_key()?
+    let tags = nostr.Tags.from_rows([["p", hinted.to_hex(), "wss://hint.relay.io"]])?
+    learn(nostr.Draft { kind: .TextNote, content: "test", tags }.sign(author)?, .None)?
+    std.test.assert_msg(same(best(hinted, nostr.Outbox.Selection { hints: 5 })?.view_of(), ["wss://hint.relay.io"])?,
+        "a `p` tag with a relay is a hint")
+
+    for i in 0..5 {
+        learn(nostr.Draft { kind: .TextNote, content: "Test $i" }.sign(author)?, .Some(relay("wss://test.relay.io")?))?
+    }
+    std.test.assert_msg(
+        same(best(author.public_key(), nostr.Outbox.Selection { delivered: 10 })?.view_of(), ["wss://test.relay.io"])?,
+        "the relay that delivered events is remembered once",
+    )
+}
+
+priv fn check_selection() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    let marked = nostr.Tags.from_rows([["r", "wss://read.relay.io", "read"], ["r", "wss://write.relay.io", "write"]])?
+    learn(listing(author, .RelayList, move marked, 1000)?, .None)?
+    let other = nostr.Keys.generate()?
+    defer other.wipe()
+    let hint = nostr.Tags.from_rows([["p", author.public_key().to_hex(), "wss://hint.relay.io"]])?
+    learn(nostr.Draft { kind: .TextNote, content: "Hint", tags: move hint }.sign(other)?, .None)?
+    learn(nostr.Draft { kind: .TextNote, content: "Received" }.sign(author)?, .Some(relay("wss://received.relay.io")?))?
+    let all = best(author.public_key(), nostr.Outbox.Selection { read: 5, write: 5, hints: 5, delivered: 5 })?
+    std.test.assert_msg(
+        same(all.view_of(), ["wss://read.relay.io", "wss://write.relay.io", "wss://hint.relay.io", "wss://received.relay.io"])?,
+        "a selection joins its sources without duplicates",
+    )
+    std.test.assert_msg(same(best(author.public_key(), nostr.Outbox.Selection { read: 5 })?.view_of(), ["wss://read.relay.io"])?,
+        "a relay marked `write` is not read from")
+    std.test.assert_msg(same(best(author.public_key(), nostr.Outbox.Selection { write: 5 })?.view_of(), ["wss://write.relay.io"])?,
+        "a relay marked `read` is not written to")
+
+    let local = nostr.Keys.generate()?
+    defer local.wipe()
+    let mixed = nostr.Tags.from_rows([["r", CLEARNET], ["r", LAN], ["r", ONION]])?
+    learn(listing(local, .RelayList, move mixed, 1000)?, .None)?
+    let key = local.public_key()
+    std.test.assert_msg(same(read_from(key, nostr.Outbox.Allowed { local: true, plaintext: true })?.view_of(), [CLEARNET, LAN, ONION])?,
+        "everything allowed gives every relay")
+    std.test.assert_msg(same(read_from(key, nostr.Outbox.Allowed { plaintext: true })?.view_of(), [CLEARNET, ONION])?,
+        "local addresses are left out unless allowed")
+    std.test.assert_msg(same(read_from(key, nostr.Outbox.Allowed { onion: false, local: true, plaintext: true })?.view_of(), [CLEARNET, LAN])?,
+        "onion services are left out unless allowed")
+    std.test.assert_msg(same(read_from(key, nostr.Outbox.Allowed { local: true })?.view_of(), [CLEARNET])?,
+        "relays without TLS are left out unless allowed")
+}
+
+priv fn read_from(public_key: nostr.PublicKey, allowed: nostr.Outbox.Allowed) -> Vec<nostr.RelayUrl>
+    needs { nostr.Outbox } fails { nostr.Outbox.Error }
+{
+    best(public_key, nostr.Outbox.Selection { read: 255, allowed })?
+}
+
+/// NIP-65 and NIP-17 lists are replaceable events.
+priv fn check_replaced_lists() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    let key = author.public_key()
+    let everything = nostr.Outbox.Selection { read: 10, write: 10 }
+    let private = nostr.Outbox.Selection { private_messages: 10 }
+    let first = nostr.Tags.from_rows([["r", "wss://one.example.com"], ["r", "wss://two.example.com"]])?
+    let second = nostr.Tags.from_rows([["r", "wss://two.example.com", "read"]])?
+    learn(listing(author, .RelayList, first.clone(), 1000)?, .None)?
+    learn(listing(author, .InboxRelays, nostr.Tags.from_rows([["relay", "wss://dm.example.com"]])?, 1000)?, .None)?
+    learn(listing(author, .RelayList, move second, 2000)?, .None)?
+    std.test.assert_msg(same(best(key, everything)?.view_of(), ["wss://two.example.com"])?, "a newer list replaces the older one")
+    std.test.assert_msg(best(key, nostr.Outbox.Selection { write: 10 })?.is_empty(), "a newer list replaces the markers")
+    std.test.assert_msg(same(best(key, private)?.view_of(), ["wss://dm.example.com"])?, "a NIP-65 list leaves the NIP-17 list")
+    learn(listing(author, .RelayList, move first, 1500)?, .None)?
+    std.test.assert_msg(same(best(key, everything)?.view_of(), ["wss://two.example.com"])?, "an older list replaces nothing")
+    learn(listing(author, .InboxRelays, nostr.Tags.from_rows([["relay", "wss://inbox.example.com"]])?, 2000)?, .None)?
+    std.test.assert_msg(same(best(key, private)?.view_of(), ["wss://inbox.example.com"])?, "a newer NIP-17 list replaces the older one")
+}
+
+/// A check counts for one day, the default of every backend. Give the outbox `std.sys.Clock.Test`.
+pub fn check_staleness() needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let early = some_key()?
+    let late = some_key()?
+    nostr.Outbox.mark_checked(early, .ReadWrite)?
+    std.time.sleep(std.time.seconds(60))
+    nostr.Outbox.mark_checked(late, .ReadWrite)?
+    std.time.sleep(std.time.seconds(86401))
+    std.test.assert_msg(freshness(early, .ReadWrite)? == .Stale, "a check expires after a day")
+    let both = nostr.Outbox.stale(.ReadWrite, 10)?
+    std.test.assert_msg(both.len() == 2 && both[0] == early && both[1] == late, "stale keys come longest unchecked first")
+    let one = nostr.Outbox.stale(.ReadWrite, 1)?
+    std.test.assert_msg(one.len() == 1 && one[0] == early, "`stale` keeps to its limit")
+    std.test.assert_msg(nostr.Outbox.stale(.PrivateMessages, 10)?.is_empty(), "a list never checked is not stale")
+}
+
+/// Many tasks learn about one key at once: every relay is counted.
+pub fn check_concurrent_outbox()
+    needs { nostr.Outbox, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { nostr.Error, nostr.Outbox.Error }
+{
+    let author = nostr.Keys.generate()?
+    defer author.wipe()
+    let events: Vec<nostr.Event> = []
+    for i in 0..32 { events.push(nostr.Draft { kind: .TextNote, content: "note $i" }.sign(author)?) }
+    let relays = [relay("wss://one.relay.io")?, relay("wss://two.relay.io")?]
+    let numbers: Vec<u64> = [i for i in 0u64..32]
+    let seen = std.tasks.par_map(numbers.view_of()) { i =>
+        let learned = try nostr.Outbox.learn(events[i], .Some(relays[i % 2].clone()))
+        let checked = try nostr.Outbox.mark_checked(author.public_key(), .ReadWrite)
+        learned.is_ok() && checked.is_ok()
+    }
+    for ok in seen { std.test.assert_msg(ok, "concurrent writes succeed") }
+    std.test.assert_eq("every delivering relay is counted", best(author.public_key(), nostr.Outbox.Selection { delivered: 10 })?.len(), 2)
+    std.test.assert_msg(freshness(author.public_key(), .ReadWrite)? == .Fresh, "a concurrent check is recorded")
+}

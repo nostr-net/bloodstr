@@ -1,0 +1,60 @@
+/// Events and frames for the relay's tests.
+namespace nostr.relay
+
+priv const RELAY_URL: str = "ws://127.0.0.1:7777"
+
+priv fn event_of(keys: nostr.Keys, kind: nostr.Kind, content: str, tags: [Vec<str>] = []) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    nostr.Draft { kind, content: content.clone(), tags: nostr.Tags.from_rows(tags)? }.sign(keys)?
+}
+
+priv fn note(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    event_of(keys, .TextNote, content)?
+}
+
+priv fn publish_frame(event: nostr.Event) -> str { "[\"EVENT\",${std.json.encode(event)}]" }
+
+priv fn auth_frame(keys: nostr.Keys, url: str, challenge: str) -> str
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    "[\"AUTH\",${std.json.encode(nostr.nip42.auth(nostr.RelayUrl.parse(url)?, challenge).sign(keys)?)}]"
+}
+
+priv fn ok(event: nostr.Event, accepted: bool, message: str) -> str { "[\"OK\",\"${event.id}\",$accepted,\"$message\"]" }
+
+/// The challenge of an `AUTH` frame.
+priv fn challenge_of(frame: str) -> str fails { std.json.Bad } {
+    let message = std.json.decode<nostr.RelayMessage>(frame)?
+    match message {
+        .Auth { challenge } => challenge.clone()
+        _ => ""
+    }
+}
+
+/// The IDs of the events among `frames`, in order.
+priv fn event_ids(frames: [str]) -> Vec<nostr.EventId> {
+    let ids: Vec<nostr.EventId> = []
+    for frame in frames {
+        if (try std.json.decode<nostr.RelayMessage>(frame)) is .Ok(.Event { event, .. }) { ids.push(event.id) }
+    }
+    ids
+}
+
+/// A configuration as the tasks and workers see it.
+priv fn rules(config: Config = Config {}) -> Rules { rules_of(config) }
+
+priv fn per_minute(n: u64) -> ratelimit.Config { ratelimit.Config { rate: ratelimit.Rate.per_minute(n), burst: n } }
+
+priv fn connection_of(rules: Rules) -> Session { new_session(rules.rates, std.sys.SocketAddr.localhost(1234)) }
+
+/// Hands the relay one client frame and collects the frames it answers with.
+priv fn say(rules: Rules, mut session: Session, frame: str) -> Vec<str>
+    needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Error, std.json.Bad } {
+    let message = std.json.decode<nostr.ClientMessage>(frame)?
+    let out: Vec<Output> = []
+    handle_message(rules, nostr.RelayUrl.parse(RELAY_URL)?, mut session, move message, frame.len(), mut out)?
+    let frames: Vec<str> = []
+    for output in out {
+        if output is .Send(sent) { frames.push(sent.clone()) }
+    }
+    frames
+}

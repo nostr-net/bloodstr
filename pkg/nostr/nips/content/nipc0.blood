@@ -1,0 +1,66 @@
+/// NIP-C0: code snippets.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/C0.md>
+namespace nostr.nipc0
+
+/// A piece of code (kind 1337).
+@derive(Eq, Show)
+pub struct Snippet {
+    pub code: str
+    /// Written in lowercase, such as `python`.
+    pub language: Option<str> = .None
+    /// Commonly a file name.
+    pub name: Option<str> = .None
+    /// The file extension without its dot.
+    pub extension: Option<str> = .None
+    pub description: Option<str> = .None
+    /// The runtime or environment, such as `python 3.11`.
+    pub runtime: Option<str> = .None
+    /// SPDX identifiers; a reader may pick any of them.
+    pub licenses: Vec<str> = []
+    /// A URL, or the address of a NIP-34 repository announcement.
+    pub repository: Option<str> = .None
+    pub dependencies: Vec<str> = []
+}
+
+pub fn Snippet.to_draft(s: Snippet) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    if s.language is .Some(language) { tags.push_row(["l", unicode.lowercase(language)]) }
+    push_text(mut tags, "name", s.name)
+    push_text(mut tags, "extension", s.extension)
+    push_text(mut tags, "description", s.description)
+    push_text(mut tags, "runtime", s.runtime)
+    for license in s.licenses { tags.push_row(["license", license]) }
+    push_text(mut tags, "repo", s.repository)
+    for dependency in s.dependencies { tags.push_row(["dep", dependency]) }
+    nostr.Draft { kind: .CodeSnippet, content: s.code.clone(), tags }
+}
+
+priv fn push_text(mut tags: nostr.Tags, name: str, value: Option<str>) {
+    if value is .Some(text) { tags.push_row([name, text]) }
+}
+
+pub fn Snippet.parse(event: nostr.Event) -> Snippet fails { nostr.Error } {
+    if event.kind != .CodeSnippet { fail nostr.Error.WrongKind { expected: .CodeSnippet, found: event.kind } }
+    let snippet = Snippet {
+        code: event.content.clone(),
+        language: text(event.tags, "l"),
+        name: text(event.tags, "name"),
+        extension: text(event.tags, "extension"),
+        description: text(event.tags, "description"),
+        runtime: text(event.tags, "runtime"),
+        repository: text(event.tags, "repo"),
+    }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let .Some(value) = tag.value() else { continue }
+        match tag.name() {
+            "license" => snippet.licenses.push(value.to_owned())
+            "dep" => snippet.dependencies.push(value.to_owned())
+            _ => {}
+        }
+    }
+    snippet
+}
+
+priv fn text(tags: nostr.Tags, name: str) -> Option<str> { tags.value(name).map { move value => value.to_owned() } }

@@ -1,0 +1,107 @@
+namespace nostr.nip47
+
+priv const SCHEME: str = "nostr+walletconnect"
+
+/// What a client needs to reach a wallet: `nostr+walletconnect://<wallet>?secret=..&relay=..`.
+/// `Show` redacts the secret; [[Uri.to_text]] writes the URI to hand to the client.
+pub linear struct Uri {
+    /// Public key of the wallet service.
+    pub wallet: nostr.PublicKey
+    /// Where the wallet listens.
+    pub relays: Vec<nostr.RelayUrl>
+    /// The client's key of this connection: it signs requests and encrypts.
+    pub secret: nostr.Keys
+    /// Lightning address the client may set on the user's profile.
+    pub lud16: Option<str> = .None
+}
+
+/// The connection a wallet service hands to a client; `secret` is a fresh key for it.
+pub fn Uri.new(wallet: nostr.PublicKey, move relays: Vec<nostr.RelayUrl>, move secret: nostr.Keys, lud16: Option<str> = .None) -> Uri {
+    Uri { wallet, relays: move relays, secret: move secret, lud16: lud16.clone() }
+}
+
+/// Needs a wallet key, a secret and at least one relay; unknown parameters and unusable relays are skipped.
+pub fn Uri.parse(text: str) -> Uri fails { Error } {
+    let colon = text.find("://") catch { _ => fail Error.WrongScheme }
+    if !std.text.eq_ignore_ascii_case(text[..colon], SCHEME) { fail .WrongScheme }
+    // A `#` starts the fragment, which is no part of the connection.
+    let rest: view str = text[colon + 3..text.find("#") ?? text.len()]
+    let end = rest.find("?") ?? rest.len()
+    let host: view str = rest[..end]
+    if host.ends_with("/") { host = host[..host.len() - 1] }
+    let wallet = nostr.PublicKey.from_hex(host) catch { _ => fail Error.InvalidWalletKey }
+    let query: view str = if end < rest.len() { rest[end + 1..] } else { "" }
+    let relays: Vec<nostr.RelayUrl> = []
+    let secret: Option<str> = .None
+    let lud16: Option<str> = .None
+    let at: u64 = 0
+    loop {
+        let param = std.url.next_param(query, mut at) catch {
+            std.NotFound => break
+            std.Malformed { .. } => fail Error.MalformedQuery
+        }
+        match param.key {
+            "relay" => {
+                let relay = try nostr.RelayUrl.parse(param.value)
+                if move relay is .Ok(url) { relays.push(move url) }
+            }
+            "secret" => secret = .Some(param.value.clone())
+            "lud16" => lud16 = .Some(param.value.clone())
+            _ => {}
+        }
+    }
+    if relays.is_empty() { fail .NoRelay }
+    let .Some(hex) = secret else { fail .InvalidSecret }
+    let keys = nostr.Keys.parse(hex) catch { _ => fail Error.InvalidSecret }
+    Uri { wallet, relays: move relays, secret: move keys, lud16: move lud16 }
+}
+
+/// Everything before the secret, and everything after it.
+priv fn around_secret(u: Uri) -> (str, str) {
+    let tail = ""
+    for relay in u.relays {
+        tail.push("&relay=")
+        // Some wallets and clients break on a trailing slash.
+        std.url.encode_form(mut tail, relay.as_str_without_trailing_slash())
+    }
+    if u.lud16 is .Some(lud16) {
+        tail.push("&lud16=")
+        std.url.encode_form(mut tail, lud16)
+    }
+    ("$SCHEME://${u.wallet}?secret=", move tail)
+}
+
+/// The whole URI, secret included.
+pub fn Uri.to_text(u: Uri) -> std.crypto.Secret<Vec<u8>> {
+    let (head, tail) = around_secret(u)
+    let key = u.secret.expose_secret()
+    // Sized up front: a buffer that grows would leave copies of the secret behind.
+    let out = std.bytes.Bytes.with_capacity(head.len() + key.len() * 2 + tail.len())
+    out.push_bytes(head)
+    for byte in key {
+        out.push_byte(std.enc.hex_digit_lower((byte >> 4).to_u64()))
+        out.push_byte(std.enc.hex_digit_lower((byte & 15).to_u64()))
+    }
+    out.push_bytes(tail)
+    std.crypto.Secret.new(out.into_vec())
+}
+
+/// A second copy of the connection, also to be wiped.
+pub fn Uri.duplicate(u: Uri) -> Uri {
+    Uri { wallet: u.wallet, relays: u.relays.clone(), secret: u.secret.duplicate(), lud16: u.lud16.clone() }
+}
+
+/// Overwrites the secret.
+pub fn Uri.wipe(move u: Uri) {
+    let Uri { wallet: _, relays: _, secret, lud16: _ } = move u
+    secret.wipe()
+}
+
+impl Show for Uri {
+    fn show(x: Uri, mut s: str) {
+        let (head, tail) = around_secret(x)
+        s.push(head)
+        s.push("<REDACTED>")
+        s.push(tail)
+    }
+}

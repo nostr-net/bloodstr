@@ -1,0 +1,11 @@
+/// Lends the `window.nostr` of a browser extension (NIP-07) to native programs, through a local page
+/// that the browser keeps open.
+Package {
+    name: "nostr.signer_proxy"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

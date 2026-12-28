@@ -1,0 +1,52 @@
+namespace nostr.nip32
+
+test "an l tag reads and writes its label and mark" {
+    let tags = nostr.internal.row(["l", "other", "test"])
+    let label = Label { value: "other", mark: "test" }
+    assert Label.parse(tags.at(0))? == label
+    assert nostr.internal.writes(label, ["l", "other", "test"])
+}
+
+test "a label without a mark is user generated" {
+    assert Label.parse(nostr.internal.row(["l", "spam"]).at(0))? == Label { value: "spam" }
+}
+
+test "a label event names the namespace before the label" {
+    let labeling = Labeling { labels: [Label { value: "value", mark: "namespace" }] }
+    let draft = labeling.to_draft()
+    assert draft.kind == nostr.Kind.Label
+    assert draft.content.is_empty()
+    assert draft.tags == nostr.Tags.from_rows([["L", "namespace"], ["l", "value", "namespace"]])?
+}
+
+test "a label event names each namespace once and keeps its targets" {
+    let targets = nostr.Tags.new()
+    targets.push(nostr.PublicKey.from_hex(nostr.internal.BOB)?)
+    targets.push_row(["r", nostr.internal.RELAY])
+    let labeling = Labeling {
+        labels: [Label { value: "en", mark: "ISO-639-1" }, Label { value: "fr", mark: "ISO-639-1" }],
+        targets,
+    }
+    let draft = labeling.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([
+        ["L", "ISO-639-1"], ["l", "en", "ISO-639-1"], ["l", "fr", "ISO-639-1"],
+        ["p", nostr.internal.BOB.clone()], ["r", nostr.internal.RELAY.clone()],
+    ])?
+    assert Labeling.parse(nostr.internal.event_of(draft))? == labeling
+}
+
+priv fn draw_label(mut t: std.Tape) -> Label {
+    Label { value: nostr.internal.draw_text(mut t), mark: nostr.internal.draw_text(mut t) }
+}
+
+test "every label event reads back" {
+    verify.property(name: "nip32_round_trip") { mut t =>
+        let labels = t.vec(3, draw_label)
+        labels.push(draw_label(mut t))
+        let targets = nostr.Tags.new()
+        for _ in 0..t.pick(3) { targets.push(nostr.internal.draw_id(mut t)) }
+        let labeling = Labeling { labels, targets, content: t.utf8(16) }
+        let back = try Labeling.parse(nostr.internal.event_of(labeling.to_draft()))
+        back is .Ok(read) && read == labeling
+    }
+}

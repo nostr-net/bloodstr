@@ -1,0 +1,22 @@
+/// Serves a relay on port 7777 that takes notes from everybody but one kind: `blood run examples.relay.main`.
+namespace examples.relay
+
+/// Refuses direct messages of the deprecated NIP-04 and accepts everything else.
+layer NoOldMessages: nostr.relay.Policy needs { nostr.relay.Policy } {
+    fn write(event: nostr.Event, context: nostr.relay.Policy.Context) -> nostr.relay.Policy.Write {
+        if event.kind == .EncryptedDirectMessage { return .Refuse { prefix: .Blocked, message: "use NIP-17" } }
+        nostr.relay.Policy.write(event, context)
+    }
+    ..
+}
+
+pub fn main() fails { nostr.relay.Error, std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Log.Null, nostr.relay.HostPeers, nostr.Store.Memory, nostr.relay.Policy.Open } {
+        provide { NoOldMessages } {
+            nostr.relay.run(address: std.sys.SocketAddr.localhost(7777)) { relay =>
+                std.sys.Stdio.write_out("listening on ${relay.url()}\n")?
+                while relay.is_running() { std.time.sleep(std.time.seconds(1)) }
+            }?
+        }
+    }
+}

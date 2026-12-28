@@ -1,0 +1,35 @@
+Workspace {
+    toolchain: "0.0.25"
+    members: [
+        "examples",
+        "pkg/bech32",
+        "pkg/bip340",
+        "pkg/ciphers",
+        "pkg/http_tls",
+        "pkg/lmdb",
+        "pkg/negentropy",
+        "pkg/nostr",
+        "pkg/nostr/bench",
+        "pkg/nostr/blossom",
+        "pkg/nostr/browser",
+        "pkg/nostr/client",
+        "pkg/nostr/lmdb",
+        "pkg/nostr/pow",
+        "pkg/nostr/relay",
+        "pkg/nostr/signer_proxy",
+        "pkg/nostr/sqlite",
+        "pkg/nostr/testing",
+        "pkg/tls12",
+        "pkg/unicode",
+        "pkg/wsocket",
+        "tools/check_external",
+        "tools/unicode_tables",
+        "tools/wasm",
+        "tools/wasm/relay",
+        "tools/wasm/sdk",
+        "tools/wasm/signer",
+        "tools/wasm/sqlite",
+    ]
+    grants: [
+    ]
+}

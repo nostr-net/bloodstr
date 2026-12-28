@@ -1,0 +1,25 @@
+namespace nostr.nip7d
+
+test "a thread has its title in a title tag" {
+    let thread = Thread { content: "content", title: .Some("Lorem Ipsum") }
+    let draft = thread.to_draft()
+    assert draft.kind == nostr.Kind.Thread
+    assert draft.content == "content"
+    assert draft.tags == nostr.Tags.from_rows([["title", "Lorem Ipsum"]])?
+    assert Thread.parse(nostr.internal.event_of(draft))? == thread
+}
+
+test "a reply to a thread is a comment that names it as root" {
+    let thread = nostr.internal.event_of(Thread { content: "content" }.to_draft())
+    let draft = reply(thread, "reply")
+    assert draft.kind == nostr.Kind.Comment
+    assert draft.tags == nostr.Tags.from_rows([["E", thread.id.to_hex(), "", nostr.internal.ALICE.clone()], ["K", "11"]])?
+}
+
+test "every thread reads back" {
+    verify.property(name: "nip7d_round_trip") { mut t =>
+        let thread = Thread { content: t.utf8(16), title: nostr.internal.draw_optional_text(mut t) }
+        let back = try Thread.parse(nostr.internal.event_of(thread.to_draft()))
+        back is .Ok(read) && read == thread
+    }
+}

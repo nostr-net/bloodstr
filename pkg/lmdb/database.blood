@@ -1,0 +1,348 @@
+// Database handles: the main database and named ones, one value per key or a sorted set of values.
+namespace lmdb
+
+/// The longest key, and the longest value of a multi-database, in bytes.
+pub const MAX_KEY_LEN: u64 = 511
+
+/// A built-in order of keys or values, recorded in the file when a database is created.
+@derive(Copy, Eq, Show)
+pub enum Order {
+    Lexical
+    /// Bytes compared from the end towards the start.
+    Reverse
+    /// Unsigned little-endian integers, all 4 or all 8 bytes long.
+    Integer
+}
+
+/// How a new database is laid out.
+@derive(Copy)
+pub struct DbOptions {
+    pub keys: Order = .Lexical
+}
+
+/// How a new multi-database is laid out.
+@derive(Copy)
+pub struct MultiDbOptions {
+    pub keys: Order = .Lexical
+    pub values: Order = .Lexical
+    pub width: Width = .Varying
+}
+
+/// Whether the values of one multi-database may differ in length. `Fixed` packs them tighter.
+@derive(Copy, Eq, Show)
+pub enum Width {
+    Varying
+    Fixed
+}
+
+/// A database with one value per key.
+@derive(Copy)
+pub struct Db {
+    priv slot: u64
+    priv keys: Order
+    /// `.Lexical` except for a main database that C created with sorted duplicates.
+    priv values: Order
+}
+
+/// A database with a sorted set of values under each key.
+@derive(Copy)
+pub struct MultiDb {
+    priv slot: u64
+    priv keys: Order
+    priv values: Order
+}
+
+/// A `Db` ordered by the caller's comparator. Function values cannot be shared between tasks, so
+/// make it from the `Db` where it is used.
+@derive(Copy)
+pub struct OrderedDb {
+    priv slot: u64
+    priv cmp: Compare
+    priv dcmp: Compare
+}
+
+/// A `MultiDb` ordered by the caller's comparators.
+@derive(Copy)
+pub struct OrderedMultiDb {
+    priv db: OrderedDb
+}
+
+/// The same database with keys ordered by `keys`. Order it the same way every time.
+pub fn Db.ordered_by(db: Db, keys: fn([u8], [u8]) -> std.Ordering) -> OrderedDb {
+    OrderedDb { slot: db.slot, cmp: .Custom(keys), dcmp: .Builtin(db.values) }
+}
+
+/// The same database with keys ordered by `keys`; values keep the order it was created with.
+pub fn MultiDb.ordered_by(db: MultiDb, keys: fn([u8], [u8]) -> std.Ordering) -> OrderedMultiDb {
+    OrderedMultiDb { db: OrderedDb { slot: db.slot, cmp: .Custom(keys), dcmp: .Builtin(db.values) } }
+}
+
+/// The same database with each key's values ordered by `values`.
+pub fn OrderedMultiDb.values_ordered_by(db: OrderedMultiDb, values: fn([u8], [u8]) -> std.Ordering) -> OrderedMultiDb {
+    OrderedMultiDb { db: OrderedDb { slot: db.db.slot, cmp: db.db.cmp, dcmp: .Custom(values) } }
+}
+
+/// Every handle: each operation on a database takes one.
+pub trait DbHandle {
+    fn ordered(db: Self) -> OrderedDb;
+}
+
+/// The handles of multi-databases.
+pub trait MultiHandle {
+    fn ordered_multi(db: Self) -> OrderedMultiDb;
+}
+
+impl DbHandle for Db {
+    fn ordered(db: Self) -> OrderedDb { OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+}
+
+impl DbHandle for MultiDb {
+    fn ordered(db: Self) -> OrderedDb { OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+}
+
+impl DbHandle for OrderedDb {
+    fn ordered(db: Self) -> OrderedDb { db }
+}
+
+impl DbHandle for OrderedMultiDb {
+    fn ordered(db: Self) -> OrderedDb { db.db }
+}
+
+impl MultiHandle for MultiDb {
+    fn ordered_multi(db: Self) -> OrderedMultiDb {
+        OrderedMultiDb { db: OrderedDb { slot: db.slot, cmp: .Builtin(db.keys), dcmp: .Builtin(db.values) } }
+    }
+}
+
+impl MultiHandle for OrderedMultiDb {
+    fn ordered_multi(db: Self) -> OrderedMultiDb { db }
+}
+
+/// How one comparison is made.
+@derive(Copy)
+priv enum Compare {
+    Builtin(Order)
+    Custom(fn([u8], [u8]) -> std.Ordering)
+}
+
+@inline
+priv fn compare(c: Compare, a: [u8], b: [u8]) -> std.Ordering {
+    match c {
+        .Builtin(o) => match o {
+            .Lexical => std.bytes.cmp(a, b),
+            .Reverse => reverse_order(a, b),
+            .Integer => integer_order(a, b),
+        },
+        .Custom(f) => f(a, b),
+    }
+}
+
+priv fn reverse_order(a: [u8], b: [u8]) -> std.Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let n: u64 = std.num.min(na, nb)
+    for i in 0..n {
+        let x: u8 = a[na - 1 - i]
+        let y: u8 = b[nb - 1 - i]
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    na.cmp(nb)
+}
+
+priv fn integer_order(a: [u8], b: [u8]) -> std.Ordering {
+    let n: u64 = a.len()
+    if n != b.len() { return n.cmp(b.len()) }
+    for i in 0..n {
+        let x: u8 = a[n - 1 - i]
+        let y: u8 = b[n - 1 - i]
+        if x != y { return if x < y { .Less } else { .Greater } }
+    }
+    .Equal
+}
+
+priv fn order_bits(o: Order, reverse: u16, integer: u16) -> u16 {
+    match o {
+        .Lexical => 0,
+        .Reverse => reverse,
+        .Integer => integer,
+    }
+}
+
+priv fn key_order(flags: u16) -> Order {
+    if (flags & MD_REVERSEKEY) != 0 { .Reverse } else if (flags & MD_INTEGERKEY) != 0 { .Integer } else { .Lexical }
+}
+
+priv fn value_order(flags: u16) -> Order {
+    if (flags & MD_INTEGERDUP) != 0 { .Integer } else if (flags & MD_REVERSEDUP) != 0 { .Reverse } else { .Lexical }
+}
+
+/// The registry index of `name`, adding it when there is room.
+priv fn register_name(t: ReadTxn, name: str) -> u64 fails { Error } {
+    let (slot, max) = std.sync.Shared.with(t.env) { inner =>
+        (std.sync.Mutex.with(inner.names) { mut names => register(mut names, name, inner.options.max_dbs.to_u64()) }, inner.options.max_dbs.to_u64())
+    }
+    if slot == std.u64.MAX { fail .DatabaseLimit { max } }
+    slot
+}
+
+priv fn register(mut names: Vec<str>, name: str, max_dbs: u64) -> u64 {
+    for i in 1..names.len() {
+        if names[i] == name { return i }
+    }
+    if names.len() > max_dbs { return std.u64.MAX }
+    names.push(name.clone())
+    names.len() - 1
+}
+
+priv fn db_name(t: ReadTxn, slot: u64) -> str {
+    std.sync.Shared.with(t.env) { inner =>
+        std.sync.Mutex.with(inner.names) { mut names => names[slot].clone() }
+    }
+}
+
+/// Makes room for the state of handle `slot`.
+priv fn grow_dbs(mut t: ReadTxn, slot: u64) {
+    if slot < t.st.dbs.len() { return }
+    t.st.dbs.reserve(slot + 1 - t.st.dbs.len())
+    while t.st.dbs.len() <= slot { t.st.dbs.push(DbState { loaded: false, dirty: false, tree: Tree {} }) }
+}
+
+/// The record of the named database `name` in the main database.
+priv fn find_record(t: ReadTxn, name: str) -> Option<Tree> fails { Error } {
+    let path: Path = empty_path()
+    if !descend(t, t.st.main, .Builtin(.Lexical), name, mut path)? { return .None }
+    let p: [u8] = page(t, path.pg[path.n - 1])?
+    let n = node(p, path.ix[path.n - 1])?
+    if (n.flags & (F_SUBDATA | F_DUPDATA)) != F_SUBDATA { fail .NotDatabase }
+    let data: [u8] = node_data(p, n)?
+    if data.len() != DB_RECORD { fail .Corrupted }
+    .Some(tree_read(data, 0))
+}
+
+/// Looks up every database opened so far, so that reads need not search for its record each time.
+priv fn load_known(mut t: ReadTxn) {
+    let names: Vec<str> = std.sync.Shared.with(t.env) { inner =>
+        std.sync.Mutex.with(inner.names) { mut names => names.clone() }
+    }
+    for slot in 0..names.len() {
+        // A database that is gone or unreadable stays unloaded and fails where it is used.
+        let found: Option<Tree> = if slot == 0 { .None } else { find_record(t, names[slot]) ?? .None }
+        t.st.dbs.push(match found {
+            .Some(tree) => DbState { loaded: true, dirty: false, tree },
+            .None => DbState { loaded: false, dirty: false, tree: Tree {} },
+        })
+    }
+}
+
+/// The tree of `db` as the transaction sees it.
+priv fn tree_of(t: ReadTxn, db: OrderedDb) -> Tree fails { Error } {
+    if db.slot == 0 { return t.st.main }
+    if db.slot < t.st.dbs.len() && t.st.dbs[db.slot].loaded { return t.st.dbs[db.slot].tree }
+    let name: str = db_name(t, db.slot)
+    let .Some(tree) = find_record(t, name)? else { fail .StaleDatabase }
+    tree
+}
+
+/// The writer's copy of the tree of `db`, to change and hand back to `store_tree`.
+priv fn load_tree(mut t: ReadTxn, db: OrderedDb) -> Tree fails { Error } {
+    if db.slot == 0 { return t.st.main }
+    grow_dbs(mut t, db.slot)
+    if !t.st.dbs[db.slot].loaded {
+        let tree: Tree = tree_of(t, db)?
+        t.st.dbs[db.slot] = DbState { loaded: true, dirty: false, tree }
+    }
+    t.st.dbs[db.slot].tree
+}
+
+priv fn store_tree(mut t: ReadTxn, db: OrderedDb, tree: Tree) {
+    if db.slot == 0 {
+        t.st.main = tree
+    } else {
+        t.st.dbs[db.slot].tree = tree
+        t.st.dbs[db.slot].dirty = true
+    }
+}
+
+/// The handle slot and flags of the existing database `name`.
+priv fn find_db(t: ReadTxn, name: str) -> Option<(u64, Tree)> fails { Error } {
+    if name.len() == 0 { fail .EmptyKey }
+    if name.len() > MAX_KEY_LEN { fail .KeyTooLong { len: name.len() } }
+    let found: Option<Tree> = find_record(t, name)?
+    let .Some(tree) = found else { return .None }
+    // A name takes one of the `max_dbs` places only once its database is known to exist.
+    let slot: u64 = register_name(t, name)?
+    let here: Tree = if slot < t.st.dbs.len() && t.st.dbs[slot].loaded { t.st.dbs[slot].tree } else { tree }
+    .Some((slot, here))
+}
+
+/// Opens `name`, creating it with `bits` as its flags when it is missing.
+priv fn open_or_create(mut t: ReadTxn, name: str, bits: u16) -> (u64, Tree) fails { Error } {
+    if find_db(t, name)? is .Some(found) {
+        grow_dbs(mut t, found.0)
+        if !t.st.dbs[found.0].loaded { t.st.dbs[found.0] = DbState { loaded: true, dirty: false, tree: found.1 } }
+        return found
+    }
+    check_live(t)?
+    let slot: u64 = register_name(t, name)?
+    grow_dbs(mut t, slot)
+    // A database removed earlier in this transaction keeps its slot.
+    let tree: Tree = Tree { flags: bits }
+    let record = std.bytes.Bytes.new()
+    tree_write(tree, mut record)
+    let main: Tree = t.st.main
+    mark_changed(mut t)
+    tree_put(mut t, mut main, .Builtin(.Lexical), name, record.view_of(), F_SUBDATA) catch {
+        e => {
+            t.st.failed = true
+            fail e
+        },
+    }
+    t.st.main = main
+    t.st.dbs[slot] = DbState { loaded: true, dirty: false, tree }
+    (slot, tree)
+}
+
+priv fn single(slot: u64, tree: Tree) -> Db fails { Error } {
+    if (tree.flags & MD_DUPSORT) != 0 { fail .WrongDatabaseKind }
+    Db { slot, keys: key_order(tree.flags), values: .Lexical }
+}
+
+priv fn multi(slot: u64, tree: Tree) -> MultiDb fails { Error } {
+    if (tree.flags & MD_DUPSORT) == 0 { fail .WrongDatabaseKind }
+    MultiDb { slot, keys: key_order(tree.flags), values: value_order(tree.flags) }
+}
+
+/// The main database, whose keys also name the named databases.
+pub fn ReadTxn.main_db(txn: ReadTxn) -> Db {
+    Db { slot: 0, keys: key_order(txn.st.main.flags), values: value_order(txn.st.main.flags) }
+}
+
+/// The existing database `name` with one value per key.
+pub fn ReadTxn.open_db(txn: ReadTxn, name: str) -> Db fails { Error } {
+    let .Some((slot, tree)) = find_db(txn, name)? else { fail .DatabaseNotFound }
+    single(slot, tree)?
+}
+
+/// The existing multi-database `name`.
+pub fn ReadTxn.open_multi_db(txn: ReadTxn, name: str) -> MultiDb fails { Error } {
+    let .Some((slot, tree)) = find_db(txn, name)? else { fail .DatabaseNotFound }
+    multi(slot, tree)?
+}
+
+/// Opens the database `name`, creating it when it is missing. An existing database keeps the key
+/// order it was created with.
+pub fn WriteTxn.create_db(mut txn: WriteTxn, name: str, options: DbOptions = .{}) -> Db fails { Error } {
+    let (slot, tree) = open_or_create(mut txn.read, name, order_bits(options.keys, MD_REVERSEKEY, MD_INTEGERKEY))?
+    single(slot, tree)?
+}
+
+/// Opens the multi-database `name`, creating it when it is missing. An existing database keeps
+/// the orders and width it was created with.
+pub fn WriteTxn.create_multi_db(mut txn: WriteTxn, name: str, options: MultiDbOptions = .{}) -> MultiDb fails { Error } {
+    let bits: u16 = MD_DUPSORT
+        | order_bits(options.keys, MD_REVERSEKEY, MD_INTEGERKEY)
+        | order_bits(options.values, MD_REVERSEDUP, MD_INTEGERDUP)
+        | (if options.width is .Fixed { MD_DUPFIXED } else { 0 })
+    let (slot, tree) = open_or_create(mut txn.read, name, bits)?
+    multi(slot, tree)?
+}

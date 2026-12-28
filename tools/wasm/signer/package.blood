@@ -1,0 +1,13 @@
+/// A browser program that signs with `window.nostr`; `../signer.mjs` builds and drives it.
+Package {
+    name: "wasm_check.signer"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    ffi: Ffi {
+        symbols: ["app_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "nostr.browser", caps: [.Clock, .Fs, .Net, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

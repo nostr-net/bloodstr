@@ -1,0 +1,277 @@
+namespace nostr.nip46
+
+const B: str = "79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3"
+const C: str = "b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4"
+
+priv fn key(hex: str) -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_hex(hex)? }
+priv fn relay(url: str) -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse(url)? }
+
+/// The text of a URI, and the URI is wiped.
+priv fn shown(move secret: std.crypto.Secret<Vec<u8>>) -> str {
+    let text = std.bytes.to_str(secret.expose_bytes()) ?? ""
+    secret.wipe()
+    text
+}
+
+/// What parsing `uri` and writing it again gives.
+priv fn rewritten(uri: str) -> str fails { Error } {
+    if uri.starts_with("bunker") {
+        let parsed = BunkerUri.parse(uri)?
+        defer parsed.wipe()
+        return shown(parsed.to_uri())
+    }
+    let parsed = ConnectUri.parse(uri)?
+    defer parsed.wipe()
+    shown(parsed.to_uri())
+}
+
+priv fn refusal(uri: str) -> Option<Error> {
+    match try rewritten(uri) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "a bunker URI names the signer, its relays and a secret" {
+    let uri = BunkerUri.parse("bunker://$B?relay=wss://relay.nsec.app&secret=abcd")?
+    defer uri.wipe()
+    assert uri.signer == key(B)?
+    assert uri.relays == [relay("wss://relay.nsec.app")?]
+    let .Some(secret) = uri.secret else { assert false }
+    assert holds(secret, "abcd")
+    assert shown(uri.to_uri()) == "bunker://$B?relay=wss://relay.nsec.app&secret=abcd"
+}
+
+test "a bunker URI needs no secret" {
+    let uri = BunkerUri.parse("bunker://$B?relay=wss://relay.nsec.app")?
+    defer uri.wipe()
+    assert uri.secret.is_none()
+    assert shown(uri.to_uri()) == "bunker://$B?relay=wss://relay.nsec.app"
+}
+
+test "a secret with reserved characters survives the bunker URI" {
+    let uri = BunkerUri.new(key(B)?, [relay("wss://relay.nsec.app")?], .Some(Secret.new("a+b&c=d")))
+    defer uri.wipe()
+    let parsed = BunkerUri.parse(shown(uri.to_uri()))?
+    defer parsed.wipe()
+    let .Some(secret) = parsed.secret else { assert false }
+    assert holds(secret, "a+b&c=d")
+}
+
+test "a nostrconnect URI carries the client's relays, name and secret" {
+    let uri = ConnectUri.new(key(C)?, [relay("wss://relay.damus.io")?], Secret.new("abcd1234"), [], Metadata { name: .Some("Example") })
+    defer uri.wipe()
+    assert shown(uri.to_uri()) == "nostrconnect://$C?relay=wss%3A%2F%2Frelay.damus.io&name=Example&secret=abcd1234"
+}
+
+test "relays, URL, image and permissions are written and read" {
+    for text in [
+        "nostrconnect://$C?relay=wss%3A%2F%2Frelay.damus.io&relay=wss%3A%2F%2Fnos.lol&name=Example&secret=abcd1234",
+        "nostrconnect://$C?relay=wss%3A%2F%2Frelay.damus.io&name=Example&url=https%3A%2F%2Fexample.com%2F&secret=abcd1234",
+        "nostrconnect://$C?relay=wss%3A%2F%2Frelay.damus.io&name=My+Client&image=https%3A%2F%2Fexample.com%2Ficon.png&perms=nip44_encrypt%2Csign_event%3A13&secret=abcd1234",
+    ] {
+        assert rewritten(text)? == text
+    }
+}
+
+test "the query parameters of a nostrconnect URI" {
+    let uri = ConnectUri.parse("nostrconnect://$C?relay=wss%3A%2F%2Frelay1.example.com&name=My+Client&url=https%3A%2F%2Fexample.com&image=https%3A%2F%2Fexample.com%2Ficon.png&perms=nip44_decrypt%2Cfly%2Csign_event%3A14%2Csign_event%3Ax&secret=0s8j2djs")?
+    defer uri.wipe()
+    assert uri.client == key(C)?
+    assert uri.relays == [relay("wss://relay1.example.com")?]
+    assert holds(uri.secret, "0s8j2djs")
+    assert uri.metadata == Metadata {
+        name: .Some("My Client"),
+        url: .Some(nostr.Url.parse("https://example.com")?),
+        image: .Some(nostr.Url.parse("https://example.com/icon.png")?),
+    }
+    assert uri.permissions == [Permission { method: .Nip44Decrypt }, Permission { method: .SignEvent, kind: .Some(.PrivateDirectMessage) }]
+}
+
+test "the metadata JSON of older clients is read and wins" {
+    let uri = ConnectUri.parse(r#"nostrconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?metadata={"name":"Example"}&relay=wss://relay.damus.io&name=Flat&secret=mysecret"#)?
+    defer uri.wipe()
+    assert uri.metadata == Metadata { name: .Some("Example") }
+    assert uri.relays == [relay("wss://relay.damus.io")?]
+    assert holds(uri.secret, "mysecret")
+}
+
+test "incomplete and foreign URIs are refused" {
+    assert refusal("nostrconnect://$C?relay=wss%3A%2F%2Frelay.damus.io&name=x") == .Some(.MissingSecret)
+    assert refusal("nostrconnect://$C?name=x&secret=s") == .Some(.MissingRelay)
+    assert refusal("bunker://$B?secret=s") == .Some(.MissingRelay)
+    assert refusal("bunker://nothex?relay=wss://a.example") == .Some(.InvalidUri)
+    assert refusal("bunkers://$B?relay=wss://a.example") == .Some(.InvalidUri)
+    assert refusal("bunker://$B?relay=https://a.example") is .Some(.Invalid { .. })
+}
+
+test "the scheme of a URI is read in any case" {
+    let bunker = BunkerUri.parse("BUNKER://$B?relay=wss://a.example")?
+    defer bunker.wipe()
+    assert shown(bunker.to_uri()) == "bunker://$B?relay=wss://a.example"
+    assert rewritten("NostrConnect://$C?relay=wss%3A%2F%2Fa.example&secret=s")? == "nostrconnect://$C?relay=wss%3A%2F%2Fa.example&secret=s"
+}
+
+test "no secret or private text is shown" {
+    let request = Request.Encrypt { cipher: .Nip44, peer: key(B)?, plaintext: "private message" }
+    let response = Response.Decrypted("decrypted message")
+    let bunker = BunkerUri { signer: key(B)?, relays: [relay("wss://a.example")?], secret: .Some(Secret.new("bunker-secret")) }
+    defer bunker.wipe()
+    let connect = ConnectUri.new(key(C)?, [relay("wss://a.example")?], Secret.new("uri-secret"))
+    defer connect.wipe()
+    let text = "$request $response $bunker $connect ${connect.secret}"
+    assert text.contains("<REDACTED>")
+    assert !text.contains("private message")
+    assert !text.contains("decrypted message")
+    assert !text.contains("bunker-secret")
+    assert !text.contains("uri-secret")
+}
+
+test "a request is written with positional parameters" {
+    let connect = Request.Connect { signer: key(B)?, permissions: [], metadata: .None }
+    assert connect.to_call("1").params == [B]
+    let secret = Secret.new("s")
+    defer secret.wipe()
+    let carrying = connect.to_call("1")
+    secret.add_to(mut carrying)
+    assert carrying.params == [B, "s"]
+    let described = Request.Connect {
+        signer: key(B)?,
+        permissions: [],
+        metadata: .Some(Metadata { name: .Some("Satori"), url: .Some(nostr.Url.parse("https://satori.example")?) }),
+    }
+    assert described.to_call("1").params == [B, "", "", r#"{"name":"Satori","url":"https://satori.example/"}"#]
+    let limited = Request.Connect { signer: key(B)?, permissions: [Permission { method: .SignEvent, kind: .Some(.TextNote) }, Permission { method: .Ping }], metadata: .None }
+    assert limited.to_call("1").params == [B, "", "sign_event:1,ping"]
+}
+
+test "the JSON of a sign_event request" {
+    let draft = nostr.Draft { kind: .TextNote, content: "Testing NIP46 signer [bunker]", created_at: .Some(nostr.Timestamp.from_secs(1710854115)) }
+    let call = Request.SignEvent { draft: draft.clone(), author: .None }.to_call("3047714669")
+    assert std.json.encode(call) == r#"{"id":"3047714669","method":"sign_event","params":["{\"kind\":1,\"content\":\"Testing NIP46 signer [bunker]\",\"tags\":[],\"created_at\":1710854115}"]}"#
+    assert call.request()? == Request.SignEvent { draft: draft.clone(), author: .None }
+    let user = nostr.PublicKey.from_hex("79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3")?
+    let named = Request.SignEvent { draft: draft.clone(), author: .Some(user) }.to_call("3047714669")
+    assert std.json.encode(named) == r#"{"id":"3047714669","method":"sign_event","params":["{\"kind\":1,\"content\":\"Testing NIP46 signer [bunker]\",\"tags\":[],\"created_at\":1710854115,\"pubkey\":\"79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3\"}"]}"#
+    assert named.request()? == Request.SignEvent { draft: draft.clone(), author: .Some(user) }
+    // Clients that send the ID and author along are understood.
+    let older = Call { id: "1", method: "sign_event", params: [r#"{"id":"236ad3390704e1bf435f40143fb3de163723aeaa8f25c3bf12a0ac4d9a4b56a7","pubkey":"79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3","created_at":1710854115,"kind":1,"tags":[],"content":"Testing NIP46 signer [bunker]"}"#] }
+    assert older.request()? == Request.SignEvent { draft, author: .Some(user) }
+}
+
+test "requests are read from their JSON" {
+    let call = std.json.decode<Call>(r#"{"id":"2845841889","method":"connect","params":["79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3"]}"#)?
+    assert call.id == "2845841889"
+    assert call.request()? == Request.Connect { signer: key(B)?, permissions: [], metadata: .None }
+    let described = std.json.decode<Call>(r#"{"id":"2845841890","method":"connect","params":["79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3","","","{\"name\":\"Satori\",\"url\":\"https://satori.example\"}"]}"#)?
+    assert described.request()? == Request.Connect {
+        signer: key(B)?,
+        permissions: [],
+        metadata: .Some(Metadata { name: .Some("Satori"), url: .Some(nostr.Url.parse("https://satori.example")?) }),
+    }
+}
+
+test "a request no signer can serve is refused" {
+    assert (try Call { id: "1", method: "nope", params: [] }.request()) is .Err(.UnknownMethod { .. })
+    assert (try Call { id: "1", method: "nip04_encrypt", params: [B] }.request()) is .Err(.InvalidParams { .. })
+    assert (try Call { id: "1", method: "connect", params: [] }.request()) is .Err(.InvalidParams { .. })
+    assert (try Call { id: "1", method: "sign_event", params: ["{}"] }.request()) is .Err(.Json { .. })
+    assert (try Call { id: "1", method: "nip44_decrypt", params: ["x", "y"] }.request()) is .Err(.Invalid { .. })
+    for bad in [r#"{"id":1}"#, r#"{}"#, r#"["a","ping",[]]"#, r#"{"id":"a","method":"ping"}"#, r#"{"id":"a","id":"b","method":"ping","params":[]}"#, "null", "{"] {
+        assert (try std.json.decode<Call>(bad)).is_err()
+    }
+}
+
+/// The response in `json` to a request for `method`.
+priv fn response(json: str, method: Method) -> Response fails { Error } {
+    let reply = std.json.decode<Reply>(json) catch { bad => fail Error.Json { cause: bad } }
+    reply.response(method)?
+}
+
+test "responses are read with the method of their request" {
+    assert response(r#"{"id":"2581081643","result":"ack","error":null}"#, .Connect)? == .Ack
+    assert response(r#"{"id":"1","result":"mysecret"}"#, .Connect)? == .Ack
+    assert response(r#"{"id":"1","result":"pong"}"#, .Ping)? == .Pong
+    assert response(r#"{"id":"1","result":"b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4"}"#, .GetPublicKey)? == .PublicKey(key(C)?)
+    assert response(r#"{"id":"3047714669","result":"Hello world!","error":null}"#, .Nip44Decrypt)? == .Decrypted("Hello world!")
+    assert response(r#"{"id":"3047714669","result":"ArY1I2xC2yDwIbuNHN/1ynXdGgzHLqdCrXUPMwELJPc7","error":""}"#, .Nip44Encrypt)? == .Encrypted("ArY1I2xC2yDwIbuNHN/1ynXdGgzHLqdCrXUPMwELJPc7")
+    let signed = r#"{"id":"3047714669","result":"{\"id\":\"236ad3390704e1bf435f40143fb3de163723aeaa8f25c3bf12a0ac4d9a4b56a7\",\"pubkey\":\"79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3\",\"created_at\":1710854115,\"kind\":1,\"tags\":[],\"content\":\"Testing rust-nostr NIP46 signer [bunker]\",\"sig\":\"509b8fe51c1e4c4cc55a0b2032b70bfb683f1da6c62e4e5b0da7175eab99b18c67862deaaea80cf31acedb9ad3022ebf54fd0cb6c9d1297a96541848d2035d92\"}","error":null}"#
+    let .Signed(event) = response(signed, .SignEvent)? else { assert false }
+    event.verify()?
+    assert response(r#"{"id":"1","result":"[\"wss://a.example\"]"}"#, .SwitchRelays)? == .Relays(.Some([relay("wss://a.example")?]))
+    assert response(r#"{"id":"1","result":"null"}"#, .SwitchRelays)? == .Relays(.None)
+}
+
+test "an error, a challenge and a wrong result" {
+    assert response(r#"{"id":"2581081643","result":"error","error":"Empty response"}"#, .Connect)? == .Failed("Empty response")
+    assert response(r#"{"id":"1","result":"auth_url","error":"https://auth.example/x"}"#, .SignEvent)? == .AuthUrl(nostr.Url.parse("https://auth.example/x")?)
+    assert response(r#"{"id":"1","result":"auth_url"}"#, .Nip44Decrypt)? == .Decrypted("auth_url")
+    assert (try response(r#"{"id":"1","result":"ack"}"#, .Ping)) is .Err(_)
+    assert (try response(r#"{"id":"1"}"#, .GetPublicKey)) is .Err(_)
+    assert (try std.json.decode<Reply>(r#"{"id":"a","result":1}"#)).is_err()
+}
+
+test "a response is written with both fields" {
+    assert std.json.encode(Response.Failed("Empty response").to_reply("2581081643")) == r#"{"id":"2581081643","result":null,"error":"Empty response"}"#
+    assert std.json.encode(Response.Pong.to_reply("1")) == r#"{"id":"1","result":"pong","error":null}"#
+}
+
+test "every response survives the round trip" {
+    verify.property(name: "nip46_round_trip", trials: 100) { mut t =>
+        let text = "t${t.utf8(20)}"
+        let held: Option<bool> = try {
+            let cases: [(Response, Method); 6] = [
+                (.Ack, .Logout),
+                (.Encrypted(text.clone()), .Nip04Encrypt),
+                (.Decrypted(text.clone()), .Nip04Decrypt),
+                (.Failed(text.clone()), .SignEvent),
+                (.Pong, .Ping),
+                (.Relays(.None), .SwitchRelays),
+            ]
+            let case = cases[t.pick(6)].clone()
+            std.json.decode<Reply>(std.json.encode(case.0.to_reply(text)))?.response(case.1)? == case.0
+        }
+        held == .Some(true)
+    }
+}
+
+test "client and signer connect over encrypted events" {
+    provide { std.sys.Host } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let signer = nostr.Keys.generate()?
+        defer signer.wipe()
+        let secret = Secret.generate()?
+        defer secret.wipe()
+        let request = Request.Connect { signer: signer.public_key(), permissions: [], metadata: .None }
+        let asked = request.to_call(request_id()?)
+        secret.add_to(mut asked)
+        let sent = asked.to_event(client, signer.public_key())?
+        assert sent.kind == .NostrConnect && sent.tags.public_keys() == [signer.public_key()]
+        let call = Call.from_event(sent, signer)?
+        assert call.id.len() == 32
+        assert secret.opens(call)
+        assert call.request()? == request
+        let answer = secret.echo(call.id).to_event(signer, sent.pubkey)?
+        let reply = Reply.from_event(answer, client)?
+        assert reply.id == call.id && secret.confirms(reply)
+        let other = Secret.generate()?
+        assert !other.opens(call) && !other.confirms(reply)
+        other.wipe()
+    }
+}
+
+test "an event that is not a signed message to us is refused" {
+    provide { std.sys.Host } {
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let signer = nostr.Keys.generate()?
+        defer signer.wipe()
+        let sent = Request.Ping.to_call("1").to_event(client, signer.public_key())?
+        assert (try Call.from_event(sent, client)) is .Err(.Crypto { .. })
+        sent.created_at = sent.created_at.add_secs(1)
+        assert (try Call.from_event(sent, signer)) is .Err(.Invalid { cause: .IdMismatch })
+        sent.kind = .TextNote
+        assert (try Call.from_event(sent, signer)) is .Err(.Invalid { cause: .WrongKind { .. } })
+    }
+}

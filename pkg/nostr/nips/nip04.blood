@@ -1,0 +1,89 @@
+/// NIP-04: encrypted direct messages. Unauthenticated, and deprecated in favor of NIP-17.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/04.md>
+namespace nostr.nip04
+
+priv const SEPARATOR: str = "?iv="
+/// The base64 length of the 16 byte IV.
+priv const ENCODED_IV_SIZE: u64 = 24
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The payload is not `<ciphertext>?iv=<iv>`.
+    MissingIv
+    InvalidIv
+    InvalidBase64
+    /// The key is wrong, or the payload is not AES-256-CBC.
+    DecryptionFailed
+    NotUtf8
+    InvalidPublicKey
+    /// The operating system gave no random bytes.
+    Random { errno: std.os.Errno }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .MissingIv => s.push("the payload has no `?iv=` part")
+            .InvalidIv => s.push("the IV is not 16 bytes")
+            .InvalidBase64 => s.push("invalid base64")
+            .DecryptionFailed => s.push("decryption failed")
+            .NotUtf8 => s.push("the plaintext is not UTF-8")
+            .InvalidPublicKey => s.push("not a public key")
+            .Random { errno } => s.push("no random bytes: $errno")
+        }
+    }
+}
+
+/// Encrypts for `recipient` under a random IV: `<base64 ciphertext>?iv=<base64 IV>`.
+pub fn encrypt(keys: nostr.Keys, recipient: nostr.PublicKey, plaintext: str) -> str needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(16) catch { errno => fail Error.Random { errno } }
+    let iv: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut iv, random)
+    let sealed = std.bytes.Bytes.new()
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    shared_key(keys, recipient, mut key)?
+    ciphers.aes256_cbc_encrypt(key, iv, plaintext, mut sealed)
+    let out = std.enc.base64_str(sealed.view_of(), .Standard)
+    out.push(SEPARATOR)
+    out.push(std.enc.base64_str(iv, .Standard))
+    out
+}
+
+/// Decrypts what `sender` encrypted for the owner of `keys`, or the other way round.
+pub fn decrypt(keys: nostr.Keys, sender: nostr.PublicKey, payload: str) -> str fails { Error } {
+    let at = payload.find(SEPARATOR) catch { _ => fail Error.MissingIv }
+    let ciphertext: view str = payload[..at]
+    let encoded_iv: view str = payload[at + SEPARATOR.len()..]
+    // Refuses further separators and oversized IVs before decoding.
+    if encoded_iv.len() != ENCODED_IV_SIZE || encoded_iv.contains(SEPARATOR) { fail .InvalidIv }
+    let sealed = decode_base64(ciphertext)?
+    let decoded_iv = decode_base64(encoded_iv)?
+    if decoded_iv.len() != 16 { fail .InvalidIv }
+    let iv: [u8; 16] = [0; 16]
+    let _ = std.slice.copy_bytes(mut iv, decoded_iv)
+    let plain = std.bytes.Bytes.new()
+    let key: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut key)
+    shared_key(keys, sender, mut key)?
+    let opened = try ciphers.aes256_cbc_decrypt(key, iv, sealed, mut plain)
+    if opened is .Err(_) { fail .DecryptionFailed }
+    let text = try std.text.from_utf8_slice(plain.view_of())
+    std.crypto.Wipe.wipe_in_place(mut plain)
+    match move text {
+        .Ok(out) => out
+        .Err(_) => fail .NotUtf8
+    }
+}
+
+/// Fills `out`, which the caller zeroes, with the ECDH secret shared with `other`.
+priv fn shared_key(keys: nostr.Keys, other: nostr.PublicKey, mut out: [u8; 32]) fails { Error } {
+    let shared = keys.shared_secret(other) catch { _ => fail Error.InvalidPublicKey }
+    let _ = std.slice.copy_bytes(mut out, shared.expose_bytes())
+    shared.wipe()
+}
+
+priv fn decode_base64(text: str) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.InvalidBase64 }
+}

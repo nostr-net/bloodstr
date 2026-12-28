@@ -1,0 +1,57 @@
+// The example of README.md.
+namespace nostr.relay.readme
+
+/// Takes events of `member` only; everything else is left to the policy it wraps.
+priv layer MembersOnly(member: nostr.PublicKey): nostr.relay.Policy needs { nostr.relay.Policy } {
+    fn write(event: nostr.Event, context: nostr.relay.Policy.Context) -> nostr.relay.Policy.Write {
+        if event.pubkey != member { return .Refuse { prefix: .Restricted, message: "members only" } }
+        nostr.relay.Policy.write(event, context)
+    }
+    ..
+}
+
+/// Sends one frame and answers the relay's next one.
+priv fn ask(mut conn: wsocket.Conn, message: nostr.ClientMessage) -> nostr.RelayMessage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { wsocket.Error, std.json.Bad } {
+    conn.send(.Text(std.json.encode(message)))?
+    answer(mut conn)?
+}
+
+priv fn answer(mut conn: wsocket.Conn) -> nostr.RelayMessage
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { wsocket.Error, std.json.Bad } {
+    loop {
+        match conn.recv(.Some(std.time.seconds(10)))? {
+            .Text(text) => return std.json.decode<nostr.RelayMessage>(text)?,
+            _ => (),
+        }
+    }
+}
+
+@tag("live")
+test "a relay for one member" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.relay.Defaults } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        provide { MembersOnly(keys.public_key()) } {
+            let limits = nostr.relay.Limits { max_connections: .Some(100) }
+            // Port 0, the default, picks a free one.
+            nostr.relay.run(address: std.sys.SocketAddr.localhost(0), limits: limits) { relay =>
+                let conn = wsocket.connect(std.url.parse(relay.url().as_str())?)?
+                defer conn.abort()
+                let note = nostr.Draft { kind: .TextNote, content: "Hello from Blood" }.sign(keys)?
+                assert ask(mut conn, .Event(note.clone()))? == .Ok { event_id: note.id, accepted: true, message: "" }
+
+                let subscription = nostr.SubscriptionId.new("notes")
+                let filter = nostr.Filter { kinds: .Some([.TextNote]) }
+                assert ask(mut conn, .Req { subscription_id: subscription.clone(), filters: [filter] })?
+                    == .Event { subscription_id: subscription.clone(), event: note.clone() }
+                assert answer(mut conn)? is .Eose { .. }
+
+                // The program publishes too, and the subscription receives it.
+                let news = nostr.Draft { kind: .TextNote, content: "News" }.sign(keys)?
+                assert relay.publish(news.clone())? == .Stored
+                assert answer(mut conn)? == .Event { subscription_id: subscription, event: news }
+            }?
+        }
+    }
+}

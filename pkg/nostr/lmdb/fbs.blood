@@ -1,0 +1,439 @@
+// The stored form of an event: the flatbuffer `EventFbs.Event` of `event.fbs`, written byte for byte
+// in the layout existing databases have, and read back after verification.
+namespace nostr.lmdb
+
+/// Largest number of tables, and of bytes reached through offsets, a buffer may have.
+priv const MAX_TABLES: u64 = 1000000
+priv const MAX_APPARENT_SIZE: u64 = 1 << 31
+
+/// The buffer being filled from its end towards its start.
+@derive(Copy)
+priv struct Builder {
+    head: u64
+    cap: u64
+    min_align: u64
+}
+
+/// Bytes written so far, the position of the newest item counted from the end.
+priv fn used(b: Builder) -> u64 { b.cap - b.head }
+
+/// Pads so that `len` more bytes end on a multiple of `align`.
+priv fn pad(mut b: Builder, len: u64, align: u64) {
+    b.min_align = std.num.max(b.min_align, align)
+    b.head -= (align - (used(b) + len) % align) % align
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, mut b: Builder, bytes: [u8]) {
+    b.head -= bytes.len()
+    out.copy_from_slice(b.head, bytes, 0, bytes.len())
+}
+
+priv fn put_u32(mut out: std.bytes.Bytes, mut b: Builder, v: u64) {
+    pad(mut b, 4, 4)
+    b.head -= 4
+    out.put_u32_le(b.head, v.to_u32())
+}
+
+priv fn put_u64(mut out: std.bytes.Bytes, mut b: Builder, v: u64) {
+    pad(mut b, 8, 8)
+    b.head -= 8
+    out.put_u64_le(b.head, v)
+}
+
+/// The forward offset to the item at `target`.
+priv fn put_offset(mut out: std.bytes.Bytes, mut b: Builder, target: u64) {
+    pad(mut b, 4, 4)
+    put_u32(mut out, mut b, used(b) + 4 - target)
+}
+
+priv fn put_string(mut out: std.bytes.Bytes, mut b: Builder, s: str) -> u64 {
+    pad(mut b, s.len() + 1, 4)
+    b.head -= s.len() + 1
+    out.copy_from_str(b.head, s, 0, s.len())
+    put_u32(mut out, mut b, s.len())
+    used(b)
+}
+
+priv fn put_offsets(mut out: std.bytes.Bytes, mut b: Builder, targets: [u64]) -> u64 {
+    pad(mut b, 4 * targets.len(), 4)
+    b.head -= 4 * targets.len()
+    let end: u64 = used(b)
+    for i in 0..targets.len() {
+        out.put_u32_le(b.head + 4 * i, (end - 4 * i - targets[i]).to_u32())
+    }
+    put_u32(mut out, mut b, targets.len())
+    used(b)
+}
+
+/// Points the table at `table` to its vtable at `vtable`.
+priv fn link(mut out: std.bytes.Bytes, b: Builder, table: u64, vtable: u64) {
+    out.put_u32_le(b.cap - table, vtable.wrapping_sub(table).to_u32())
+}
+
+/// Upper bound of the encoded size of `event`.
+priv fn capacity_for(event: nostr.Event) -> u64 {
+    let size: u64 = 256 + event.content.len()
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        size += 32
+        for j in 0..tag.len() { size += 16 + (tag.get(j) ?? "").len() }
+    }
+    size
+}
+
+/// Writes `event` at the end of `out` and answers where it starts.
+priv fn encode_event(event: nostr.Event, mut out: std.bytes.Bytes) -> u64 {
+    let cap: u64 = capacity_for(event)
+    out.clear()
+    out.resize(cap, 0)
+    let b = Builder { head: cap, cap, min_align: 1 }
+    let tags: Vec<u64> = Vec.with_capacity(event.tags.len())
+    let fields: Vec<u64> = []
+    // Every `StringVector` table has the same vtable, written once.
+    let shared_vtable: u64 = 0
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        fields.clear()
+        for j in 0..tag.len() { fields.push(put_string(mut out, mut b, tag.get(j) ?? "")) }
+        let data: u64 = put_offsets(mut out, mut b, fields)
+        let start: u64 = used(b)
+        put_offset(mut out, mut b, data)
+        let field: u64 = used(b)
+        put_u32(mut out, mut b, 0)
+        let table: u64 = used(b)
+        if shared_vtable == 0 {
+            b.head -= 6
+            out.put_u16_le(b.head, 6)
+            out.put_u16_le(b.head + 2, (table - start).to_u16())
+            out.put_u16_le(b.head + 4, (table - field).to_u16())
+            shared_vtable = used(b)
+        }
+        link(mut out, b, table, shared_vtable)
+        tags.push(table)
+    }
+    let tag_vector: u64 = put_offsets(mut out, mut b, tags)
+    let content: u64 = put_string(mut out, mut b, event.content)
+
+    // Fields in the order the generated code adds them; zero scalars are left out.
+    let start: u64 = used(b)
+    let kind: u64 = event.kind.to_u16().to_u64()
+    let kind_at: u64 = 0
+    if kind != 0 {
+        put_u64(mut out, mut b, kind)
+        kind_at = used(b)
+    }
+    let created_at_at: u64 = 0
+    if event.created_at.secs != 0 {
+        put_u64(mut out, mut b, event.created_at.secs)
+        created_at_at = used(b)
+    }
+    put_bytes(mut out, mut b, event.sig.bytes)
+    let sig_at: u64 = used(b)
+    put_offset(mut out, mut b, content)
+    let content_at: u64 = used(b)
+    put_offset(mut out, mut b, tag_vector)
+    let tags_at: u64 = used(b)
+    put_bytes(mut out, mut b, event.pubkey.bytes)
+    let pubkey_at: u64 = used(b)
+    put_bytes(mut out, mut b, event.id.bytes)
+    let id_at: u64 = used(b)
+    put_u32(mut out, mut b, 0)
+    let table: u64 = used(b)
+
+    b.head -= 18
+    out.put_u16_le(b.head, 18)
+    out.put_u16_le(b.head + 2, (table - start).to_u16())
+    let slots: [u64; 7] = [id_at, pubkey_at, created_at_at, kind_at, tags_at, content_at, sig_at]
+    for i in 0..slots.len() {
+        out.put_u16_le(b.head + 4 + 2 * i, if slots[i] == 0 { 0 } else { (table - slots[i]).to_u16() })
+    }
+    link(mut out, b, table, used(b))
+
+    pad(mut b, 4, b.min_align)
+    put_offset(mut out, mut b, table)
+    b.head
+}
+
+/// A verified stored event, borrowed from its buffer.
+@derive(Copy)
+priv struct EventView {
+    buf: [u8]
+    created_at: u64
+    /// Positions in `buf`; values are far below 4 GiB.
+    id_at: u32
+    pubkey_at: u32
+    sig_at: u32
+    /// The tag vector: its length, then one offset per tag.
+    tags_at: u32
+    content_at: u32
+    kind: u16
+}
+
+/// The fields of one stored tag; never empty.
+@derive(Copy)
+priv struct FieldsView {
+    buf: [u8]
+    /// The first of the offsets.
+    at: u64
+    len: u64
+}
+
+@inline
+priv fn read_u16(buf: [u8], at: u64) -> u64 {
+    buf[at].to_u64() | (buf[at + 1].to_u64() << 8)
+}
+
+@inline
+priv fn read_u32(buf: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(buf, at).to_u64()
+}
+
+/// The position an already verified offset points at.
+@inline
+priv fn follow(buf: [u8], at: u64) -> u64 { at + read_u32(buf, at) }
+
+/// What verification has visited.
+@derive(Copy)
+priv struct Verifier {
+    tables: u64
+    bytes: u64
+}
+
+priv fn in_range(buf: [u8], mut v: Verifier, at: u64, size: u64) fails { lmdb.Error } {
+    if at > buf.len() || size > buf.len() - at { fail lmdb.Error.Corrupted }
+    v.bytes += size
+    if v.bytes > MAX_APPARENT_SIZE { fail lmdb.Error.Corrupted }
+}
+
+priv fn checked_u16(buf: [u8], mut v: Verifier, at: u64) -> u64 fails { lmdb.Error } {
+    if at % 2 != 0 { fail lmdb.Error.Corrupted }
+    in_range(buf, mut v, at, 2)?
+    read_u16(buf, at)
+}
+
+priv fn checked_u32(buf: [u8], mut v: Verifier, at: u64) -> u64 fails { lmdb.Error } {
+    if at % 4 != 0 { fail lmdb.Error.Corrupted }
+    in_range(buf, mut v, at, 4)?
+    read_u32(buf, at)
+}
+
+@derive(Copy)
+priv struct Table {
+    at: u64
+    vtable: u64
+    vtable_len: u64
+}
+
+priv fn visit_table(buf: [u8], mut v: Verifier, at: u64) -> Table fails { lmdb.Error } {
+    let soffset: u64 = checked_u32(buf, mut v, at)?
+    // The offset is signed and points backwards from the table to its vtable.
+    let vtable: u64 = 0
+    if soffset < 0x80000000 {
+        if soffset > at { fail lmdb.Error.Corrupted }
+        vtable = at - soffset
+    } else {
+        vtable = at + (0x100000000 - soffset)
+    }
+    let vtable_len: u64 = checked_u16(buf, mut v, vtable)?
+    if (vtable + vtable_len) % 2 != 0 { fail lmdb.Error.Corrupted }
+    in_range(buf, mut v, vtable, vtable_len)?
+    v.tables += 1
+    if v.tables > MAX_TABLES { fail lmdb.Error.Corrupted }
+    Table { at, vtable, vtable_len }
+}
+
+/// Where the field in vtable slot `slot` lies, or 0 when the table has none.
+priv fn table_field(buf: [u8], mut v: Verifier, t: Table, slot: u64) -> u64 fails { lmdb.Error } {
+    if slot >= t.vtable_len { return 0 }
+    let off: u64 = checked_u16(buf, mut v, t.vtable + slot)?
+    if off == 0 { 0 } else { t.at + off }
+}
+
+/// The length of the vector an offset at `at` leads to, and where its items start.
+priv fn visit_vector(buf: [u8], mut v: Verifier, at: u64, width: u64) -> (u64, u64) fails { lmdb.Error } {
+    let start: u64 = at + checked_u32(buf, mut v, at)?
+    let len: u64 = checked_u32(buf, mut v, start)?
+    let items: u64 = start + 4
+    if items % width != 0 { fail lmdb.Error.Corrupted }
+    in_range(buf, mut v, items, len * width)?
+    (items, len)
+}
+
+/// Checks the string an offset at `at` leads to; answers where its length is.
+priv fn visit_string(buf: [u8], mut v: Verifier, at: u64) -> u64 fails { lmdb.Error } {
+    let (items, len) = visit_vector(buf, mut v, at, 1)?
+    std.bytes.validate_utf8(buf[items..items + len]) catch { _ => fail lmdb.Error.Corrupted }
+    if items + len >= buf.len() || buf[items + len] != 0 { fail lmdb.Error.Corrupted }
+    items - 4
+}
+
+priv fn visit_tags(buf: [u8], mut v: Verifier, at: u64) -> u64 fails { lmdb.Error } {
+    let (items, len) = visit_vector(buf, mut v, at, 4)?
+    for i in 0..len {
+        let element: u64 = items + 4 * i
+        let offset: u64 = checked_u32(buf, mut v, element)?
+        let table: Table = visit_table(buf, mut v, element + offset)?
+        let data: u64 = table_field(buf, mut v, table, 4)?
+        if data == 0 { continue }
+        let (fields, count) = visit_vector(buf, mut v, data, 4)?
+        for j in 0..count {
+            let _ = visit_string(buf, mut v, fields + 4 * j)?
+        }
+    }
+    items - 4
+}
+
+/// Verifies `buf` and finds the fields of the event; all but `created_at` and `kind` are required.
+priv fn decode_event(buf: [u8]) -> EventView from { buf } fails { lmdb.Error } {
+    if buf.len() > std.u32.MAX.to_u64() { fail lmdb.Error.Corrupted }
+    let v = Verifier { tables: 0, bytes: 0 }
+    let root_at: u64 = checked_u32(buf, mut v, 0)?
+    let root: Table = visit_table(buf, mut v, root_at)?
+    let id_at: u64 = table_field(buf, mut v, root, 4)?
+    if id_at != 0 { in_range(buf, mut v, id_at, 32)? }
+    let pubkey_at: u64 = table_field(buf, mut v, root, 6)?
+    if pubkey_at != 0 { in_range(buf, mut v, pubkey_at, 32)? }
+    let numbers: [u64; 2] = [0, 0]
+    for i in 0..2u64 {
+        let at: u64 = table_field(buf, mut v, root, 8 + 2 * i)?
+        if at == 0 { continue }
+        if at % 8 != 0 { fail lmdb.Error.Corrupted }
+        in_range(buf, mut v, at, 8)?
+        numbers[i] = std.bytes.load_u64_le(buf, at)
+    }
+    let tags_field: u64 = table_field(buf, mut v, root, 12)?
+    let tags_at: u64 = if tags_field == 0 { 0 } else { visit_tags(buf, mut v, tags_field)? }
+    let content_field: u64 = table_field(buf, mut v, root, 14)?
+    let content_at: u64 = if content_field == 0 { 0 } else { visit_string(buf, mut v, content_field)? }
+    let sig_at: u64 = table_field(buf, mut v, root, 16)?
+    if sig_at != 0 { in_range(buf, mut v, sig_at, 64)? }
+
+    if tags_field == 0 { fail lmdb.Error.Corrupted }
+    if id_at == 0 { fail lmdb.Error.Corrupted }
+    if pubkey_at == 0 { fail lmdb.Error.Corrupted }
+    if numbers[1] > 0xffff { fail lmdb.Error.Corrupted }
+    if content_field == 0 { fail lmdb.Error.Corrupted }
+    if sig_at == 0 { fail lmdb.Error.Corrupted }
+    EventView {
+        buf,
+        created_at: numbers[0],
+        id_at: id_at.to_u32(),
+        pubkey_at: pubkey_at.to_u32(),
+        sig_at: sig_at.to_u32(),
+        tags_at: tags_at.to_u32(),
+        content_at: content_at.to_u32(),
+        kind: numbers[1].to_u16(),
+    }
+}
+
+@inline
+priv fn part(buf: [u8], at: u32, len: u64) -> [u8] from { buf } { buf[at.to_u64()..at.to_u64() + len] }
+
+@inline
+priv fn id_of(e: EventView) -> [u8] from { e } { part(e.buf, e.id_at, 32) }
+
+@inline
+priv fn pubkey_of(e: EventView) -> [u8] from { e } { part(e.buf, e.pubkey_at, 32) }
+
+@inline
+priv fn content_of(e: EventView) -> [u8] from { e } {
+    let at: u64 = e.content_at.to_u64()
+    e.buf[at + 4..at + 4 + read_u32(e.buf, at)]
+}
+
+/// How many entries the tag vector has, empty ones included.
+@inline
+priv fn tag_count(e: EventView) -> u64 { read_u32(e.buf, e.tags_at.to_u64()) }
+
+/// The fields of entry `i`; `.None` when it holds none.
+priv fn tag_at(e: EventView, i: u64) -> Option<FieldsView> from { e } {
+    let table: u64 = follow(e.buf, e.tags_at.to_u64() + 4 + 4 * i)
+    let soffset: u64 = read_u32(e.buf, table)
+    let vtable: u64 = if soffset < 0x80000000 { table - soffset } else { table + (0x100000000 - soffset) }
+    if read_u16(e.buf, vtable) <= 4 { return .None }
+    let off: u64 = read_u16(e.buf, vtable + 4)
+    if off == 0 { return .None }
+    let vector: u64 = follow(e.buf, table + off)
+    let len: u64 = read_u32(e.buf, vector)
+    if len == 0 { return .None }
+    .Some(FieldsView { buf: e.buf, at: vector + 4, len })
+}
+
+/// Field `i`, which must be below `len`.
+@inline
+priv fn field_at(f: FieldsView, i: u64) -> [u8] from { f } { field_of(f.buf, f.at, i) }
+
+@inline
+priv fn field_of(buf: [u8], offsets: u64, i: u64) -> [u8] from { buf } {
+    let at: u64 = follow(buf, offsets + 4 * i)
+    buf[at + 4..at + 4 + read_u32(buf, at)]
+}
+
+/// The second field of the first tag named `name`.
+priv fn first_value_of(e: EventView, name: [u8]) -> Option<[u8]> from { e } {
+    for i in 0..tag_count(e) {
+        let .Some(f) = tag_at(e, i) else { continue }
+        if !std.bytes.eq(field_at(f, 0), name) { continue }
+        if f.len < 2 { return .None }
+        return .Some(field_of(e.buf, f.at, 1))
+    }
+    .None
+}
+
+/// Whether the first `expiration` tag holds a time before `now` (NIP-40).
+priv fn expired_at(e: EventView, now: u64) -> bool {
+    let .Some(value) = first_value_of(e, b"expiration") else { return false }
+    let .Ok(text) = try std.text.from_utf8_slice(value) else { return false }
+    let .Ok(at) = try nostr.Timestamp.parse(text) else { return false }
+    at.secs < now
+}
+
+priv fn text_of(bytes: [u8]) -> str fails { lmdb.Error } {
+    std.text.from_utf8_slice(bytes) catch { _ => fail lmdb.Error.Corrupted }
+}
+
+impl nostr.ToTag for FieldsView {
+    fn write_tag(x: FieldsView, mut w: nostr.Tag.Writer) {
+        // Verified UTF-8, so no field is dropped.
+        for i in 0..x.len {
+            if (try std.text.from_utf8_slice(field_at(x, i))) is .Ok(field) { w.push(field) }
+        }
+    }
+}
+
+priv fn array_32(bytes: [u8]) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out[..], bytes)
+    out
+}
+
+/// The owned event. A stored empty tag is refused.
+priv fn to_event(e: EventView) -> nostr.Event fails { lmdb.Error } {
+    let tags = nostr.Tags.new()
+    for i in 0..tag_count(e) {
+        if tag_at(e, i) is .Some(fields) {
+            tags.push(fields)
+        } else if has_data(e, i) {
+            fail lmdb.Error.Corrupted
+        }
+    }
+    let sig: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut sig[..], part(e.buf, e.sig_at, 64))
+    nostr.Event {
+        id: nostr.EventId { bytes: array_32(id_of(e)) },
+        pubkey: nostr.PublicKey { bytes: array_32(pubkey_of(e)) },
+        created_at: nostr.Timestamp.from_secs(e.created_at),
+        kind: nostr.Kind.from_u16(e.kind),
+        tags: move tags,
+        content: text_of(content_of(e))?,
+        sig: nostr.Signature { bytes: sig },
+    }
+}
+
+/// Whether entry `i` of the tag vector has a data vector at all.
+priv fn has_data(e: EventView, i: u64) -> bool {
+    let table: u64 = follow(e.buf, e.tags_at.to_u64() + 4 + 4 * i)
+    let soffset: u64 = read_u32(e.buf, table)
+    let vtable: u64 = if soffset < 0x80000000 { table - soffset } else { table + (0x100000000 - soffset) }
+    read_u16(e.buf, vtable) > 4 && read_u16(e.buf, vtable + 4) != 0
+}

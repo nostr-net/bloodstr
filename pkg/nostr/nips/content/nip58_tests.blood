@@ -1,0 +1,114 @@
+namespace nostr.nip58
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a definition is written and read back" {
+    let definition = Definition {
+        identifier: "bravery",
+        name: .Some("Medal of Bravery"),
+        description: .Some("Awarded to users demonstrating bravery"),
+        image: .Some(Picture { url: nostr.Url.parse("https://nostr.academy/awards/bravery.png")?, dimensions: .Some(nostr.image.Dimensions { width: 1024, height: 1024 }) }),
+        thumbnails: [Picture { url: nostr.Url.parse("https://nostr.academy/awards/bravery_256x256.png")?, dimensions: .Some(nostr.image.Dimensions { width: 256, height: 256 }) }],
+    }
+    let draft = definition.to_draft()
+    assert draft.kind == .BadgeDefinition
+    assert draft.tags == nostr.Tags.from_rows([
+        ["d", "bravery"],
+        ["name", "Medal of Bravery"],
+        ["description", "Awarded to users demonstrating bravery"],
+        ["image", "https://nostr.academy/awards/bravery.png", "1024x1024"],
+        ["thumb", "https://nostr.academy/awards/bravery_256x256.png", "256x256"],
+    ])?
+    assert Definition.parse(event_of(draft))? == definition
+}
+
+test "picture dimensions that are not dimensions are left out" {
+    let tags = nostr.Tags.from_rows([["d", "x"], ["image", "https://e.com/i.png", "12"], ["thumb", "https://e.com/t.png", ""], ["thumb", "no url"]])?
+    let definition = Definition.parse(event_of(nostr.Draft { kind: .BadgeDefinition, tags }))?
+    assert definition.image == .Some(Picture { url: nostr.Url.parse("https://e.com/i.png")? })
+    assert definition.thumbnails.len() == 1
+}
+
+test "an award names the definition and the awarded users" {
+    provide { std.sys.Host } {
+        let issuer = nostr.Keys.generate()?
+        defer issuer.wipe()
+        let user = nostr.Keys.generate()?
+        defer user.wipe()
+        let defined = Definition { identifier: "bravery" }.to_draft().sign(issuer)?
+        let address: nostr.Address = defined.address() ?? fail nostr.Error.InvalidAddress
+        let award = Award { definition: address.clone(), recipients: [user.public_key()] }
+        let draft = award.to_draft()
+        assert draft.kind == .BadgeAward
+        assert draft.tags == nostr.Tags.from_rows([["a", "30009:${issuer.public_key()}:bravery"], ["p", "${user.public_key()}"]])?
+        let awarded = draft.sign(issuer)?
+        assert Award.parse(awarded)? == award
+
+        let badge: Badge = Badge.from_award(awarded, user.public_key()) ?? fail nostr.Error.InvalidAddress
+        assert badge == Badge { definition: address.clone(), award: awarded.id }
+        assert Badge.from_award(awarded, issuer.public_key()).is_none()
+        assert Badge.from_award(defined, user.public_key()).is_none()
+    }
+}
+
+test "a profile shows pairs of definition and award" {
+    let issuer = nostr.PublicKey.from_hex("79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3")?
+    let first = Badge {
+        definition: nostr.Address { kind: .BadgeDefinition, pubkey: issuer, identifier: "bravery" },
+        award: nostr.EventId { bytes: [2; 32] },
+        award_relay: .Some(nostr.RelayUrl.parse("wss://nostr.academy")?),
+    }
+    let second = Badge {
+        definition: nostr.Address { kind: .BadgeDefinition, pubkey: issuer, identifier: "honor" },
+        definition_relay: .Some(nostr.RelayUrl.parse("wss://relay.example.com")?),
+        award: nostr.EventId { bytes: [3; 32] },
+    }
+    let profile = Profile { badges: [first, second] }
+    let draft = profile.to_draft()
+    assert draft.kind == .ProfileBadges
+    assert draft.tags == nostr.Tags.from_rows([
+        ["a", "30009:${issuer}:bravery"],
+        ["e", "0202020202020202020202020202020202020202020202020202020202020202", "wss://nostr.academy"],
+        ["a", "30009:${issuer}:honor", "wss://relay.example.com"],
+        ["e", "0303030303030303030303030303030303030303030303030303030303030303"],
+    ])?
+    assert Profile.parse(event_of(draft))? == profile
+}
+
+test "an a or e tag without its pair is ignored, and the deprecated form is read" {
+    let definition = "30009:79dff8f82963424e0bb02708a22e44b4980893e3a4be0fa3cb60a43b946764e3:bravery"
+    let award = "0202020202020202020202020202020202020202020202020202020202020202"
+    let tags = nostr.Tags.from_rows([["d", "profile_badges"], ["e", award.clone()], ["a", definition.clone()], ["t", "x"], ["e", award.clone()], ["a", definition.clone()], ["e", award.clone()], ["a", definition.clone()]])?
+    assert Profile.parse(event_of(nostr.Draft { kind: .BadgeSet, tags }))?.badges.len() == 1
+    let other = nostr.Tags.from_rows([["d", "favorites"], ["a", definition], ["e", award]])?
+    assert (try Profile.parse(event_of(nostr.Draft { kind: .BadgeSet, tags: other }))) is .Err(.WrongKind { .. })
+}
+
+test "any definition survives the round trip" {
+    let words = ["", "a", "Medal of Bravery"]
+    let url = nostr.Url.parse("https://nostr.academy/awards/bravery.png")?
+    verify.property(name: "nip58_round_trip", trials: 100) { mut t =>
+        let definition = Definition { identifier: words[t.pick(3)].clone() }
+        if t.pick(2) == 1 { definition.name = .Some(words[t.pick(3)].clone()) }
+        if t.pick(2) == 1 { definition.description = .Some(words[t.pick(3)].clone()) }
+        if t.pick(2) == 1 { definition.image = .Some(Picture { url: url.clone() }) }
+        for _ in 0..t.uint_span(0, 3) {
+            let size = nostr.image.Dimensions { width: t.uint_span(0, 4096), height: t.uint_span(0, 4096) }
+            definition.thumbnails.push(Picture { url: url.clone(), dimensions: .Some(size) })
+        }
+        match try Definition.parse(event_of(definition.to_draft())) {
+            .Ok(back) => back == definition
+            .Err(_) => false
+        }
+    }
+}

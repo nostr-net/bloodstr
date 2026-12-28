@@ -1,0 +1,243 @@
+/// What the handle, the connection tasks and the workers of one relay share.
+namespace nostr.relay
+
+/// A new event on its way to the subscriptions.
+priv struct Published {
+    /// Its place among the relay's publications, taken after the event was stored.
+    number: u64
+    event: nostr.Event
+    json: str
+}
+
+/// Who to tell how a served connection ended.
+priv linear enum Done {
+    Nobody
+    Caller(std.sync.Sink<Option<Error>>)
+}
+
+/// Work for one connection task.
+priv linear enum Command {
+    /// Accept connections from this listener.
+    Listen(std.os.Fd)
+    /// A TCP connection that has not sent its request yet.
+    Accept { fd: std.os.Fd, peer: std.sys.SocketAddr }
+    /// A WebSocket stream of [[Relay.serve]].
+    Upgraded {
+        fd: std.os.Fd,
+        buffered: Vec<u8>,
+        peer: std.sys.SocketAddr,
+        done: std.sync.Sink<Option<Error>>,
+    }
+    Publish(std.sync.Shared<Published>)
+    /// A worker gives back the session of a connection with what its message led to.
+    Handled { connection: u64, serial: u64, session: Session, out: Vec<Output>, failure: Option<Error> }
+    /// Drop every connection and the listener.
+    Shutdown
+    /// End the task.
+    Quit
+}
+
+/// Work for the workers.
+priv linear enum Job {
+    /// A message of a connection of task `task`, which waits for the session.
+    Message {
+        hub: std.sync.Shared<Hub>,
+        task: u64,
+        connection: u64,
+        serial: u64,
+        session: Session,
+        message: nostr.ClientMessage,
+        size: u64,
+    }
+    /// [[Relay.publish]].
+    Publish {
+        hub: std.sync.Shared<Hub>,
+        event: nostr.Event,
+        reply: std.sync.Sink<Result<nostr.Store.Outcome, Error>>,
+    }
+}
+
+/// Drops `job` without doing it.
+priv fn discard_job(move job: Job) {
+    match move job {
+        .Message { hub, task: _, connection: _, serial: _, session: _, message: _, size: _ } => hub_release(move hub),
+        .Publish { hub, event: _, reply } => {
+            answer(move reply, .Err(.Closed))
+            hub_release(move hub)
+        }
+    }
+}
+
+/// Where jobs wait for workers: they receive from `queue`, the hub sends through `sink`.
+priv struct Jobs {
+    queue: std.sync.Shared<std.sync.Channel<Job>>
+    sink: std.sync.Sink<Job>
+}
+
+priv fn new_jobs() -> Jobs {
+    let queue: std.sync.Shared<std.sync.Channel<Job>> = std.sync.Shared.new(std.sync.Channel.new<Job>(0))
+    let sink = queue.with { ch => ch.sink() }
+    Jobs { queue, sink }
+}
+
+priv fn share_jobs(jobs: Jobs) -> Jobs { Jobs { queue: jobs.queue.share(), sink: jobs.sink.share() } }
+
+/// Queues `job`; a closed queue drops it.
+priv fn submit(jobs: Jobs, move job: Job) {
+    match move jobs.sink.try_send(job) {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => discard_job(move item),
+            .Closed { item } => discard_job(move item),
+        }
+    }
+}
+
+/// The workers finish what is queued, then end.
+priv fn close_jobs(jobs: Jobs) { jobs.queue.with { ch => ch.close() } }
+
+priv fn release_jobs(move jobs: Jobs) {
+    let Jobs { queue, sink } = move jobs
+    sink.release()
+    drop_queue(move queue)
+}
+
+priv fn drop_queue(move queue: std.sync.Shared<std.sync.Channel<Job>>) {
+    queue.release_with { move ch => ch.close_drain { move job => discard_job(move job) } }
+}
+
+/// How to reach one connection task.
+priv struct Link {
+    commands: std.sync.Sink<Command>
+    waker: std.sys.Waker
+}
+
+priv fn share_link(link: Link) -> Link { Link { commands: link.commands.share(), waker: link.waker.share() } }
+
+/// Queues `command`; a task that has ended drops it.
+priv fn post_through(link: Link, move command: Command) needs { std.sys.Net } {
+    match move link.commands.try_send(command) {
+        .Ok(_) => link.waker.wake(),
+        .Err(e) => match move e {
+            .Full { item } => discard(move item),
+            .Closed { item } => discard(move item),
+        }
+    }
+}
+
+priv fn release_link(move link: Link) {
+    let Link { commands, waker } = move link
+    commands.release()
+    waker.release()
+}
+
+priv struct Hub {
+    rules: Rules
+    url: nostr.RelayUrl
+    /// The HTTP response that serves the NIP-11 document.
+    info: str
+    /// Behind a lock because the configuration of a TLS server is not shared between tasks.
+    tls: std.sync.Mutex<Option<tls.TlsServer>>
+    links: Vec<Link>
+    /// Client messages for the workers.
+    jobs: Jobs
+    /// Events of [[Relay.publish]], for a worker of its own: a policy may publish from the others.
+    publishes: Jobs
+    /// Held while an event is queued for every task, so that all see one order.
+    order: std.sync.Mutex<()>
+    running: std.sync.Atomic<bool>
+    /// Open WebSocket connections.
+    clients: std.sync.Atomic<u64>
+    /// Connections counted against `max_connections`.
+    connections: std.sync.Atomic<u64>
+    /// Accepted sockets that are not WebSockets yet.
+    handshakes: std.sync.Atomic<u64>
+    next: std.sync.Atomic<u64>
+    /// Publications numbered so far.
+    published: std.sync.Atomic<u64>
+}
+
+/// Drops `command` without doing it: closes its socket and tells whoever waits.
+priv fn discard(move command: Command) needs { std.sys.Net } {
+    match move command {
+        .Listen(fd) => std.sys.Net.close_quiet(move fd),
+        .Accept { fd, peer: _ } => std.sys.Net.close_quiet(move fd),
+        .Upgraded { fd, buffered: _, peer: _, done } => {
+            std.sys.Net.close_quiet(move fd)
+            answer(move done, .Some(.Closed))
+        }
+        .Publish(published) => published.release(),
+        .Handled { connection: _, serial: _, session: _, out: _, failure: _ } => (),
+        .Shutdown | .Quit => (),
+    }
+}
+
+/// Sends the one answer of a reply channel and gives up this end.
+priv fn answer<T: std.Portable>(move reply: std.sync.Sink<T>, move value: T) {
+    let _ = reply.try_send(value)
+    reply.release()
+}
+
+priv fn finish(move done: Done, move error: Option<Error>) {
+    match move done {
+        .Nobody => (),
+        .Caller(reply) => answer(move reply, error),
+    }
+}
+
+/// Queues `command` for task `i`.
+priv fn post(hub: Hub, i: u64, move command: Command) needs { std.sys.Net } { post_through(hub.links[i], move command) }
+
+/// The task that takes the next connection.
+priv fn next_task(hub: Hub) -> u64 { hub.next.fetch_add(1, .SeqCst) % hub.links.len() }
+
+priv fn publication_number(hub: Hub) -> u64 { hub.published.fetch_add(1, .SeqCst) }
+
+priv fn publication(number: u64, move event: nostr.Event) -> std.sync.Shared<Published> {
+    let json = std.json.encode(event)
+    std.sync.Shared.new(Published { number, event, json })
+}
+
+/// Queues `published` for the subscriptions of every task.
+priv fn fan_in(hub: Hub, published: std.sync.Shared<Published>) needs { std.sys.Net } {
+    hub.order.with { mut _turn =>
+        for i in 0..hub.links.len() { post(hub, i, .Publish(published.share())) }
+    }
+}
+
+/// [[fan_in]] for an event a worker or a task holds.
+priv fn broadcast(hub: Hub, move event: nostr.Event) needs { std.sys.Net } {
+    // A subscription belongs to a connection that was counted before it was made.
+    if hub.clients.load(.SeqCst) == 0 { return }
+    let published = publication(publication_number(hub), move event)
+    fan_in(hub, published)
+    published.release()
+}
+
+/// Takes one of the `max_connections`.
+priv fn take_slot(hub: Hub) -> bool {
+    let .Some(max) = hub.rules.limits.max_connections else {
+        let _ = hub.connections.fetch_add(1, .SeqCst)
+        return true
+    }
+    if hub.connections.fetch_add(1, .SeqCst) < max { return true }
+    let _ = hub.connections.fetch_sub(1, .SeqCst)
+    false
+}
+
+priv fn release_slot(hub: Hub) { let _ = hub.connections.fetch_sub(1, .SeqCst) }
+
+priv fn hub_release(move hub: std.sync.Shared<Hub>) {
+    hub.release_with { move h =>
+        let Hub {
+            rules: _, url: _, info: _, tls, links, jobs, publishes, order, running: _, clients: _, connections: _,
+            handshakes: _, next: _,
+            published: _,
+        } = move h
+        close_tls(std.sync.Mutex.into_inner(move tls))
+        release_jobs(move jobs)
+        release_jobs(move publishes)
+        links.drain_with { move link => release_link(move link) }
+        std.sync.Mutex.into_inner(move order)
+    }
+}

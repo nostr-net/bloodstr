@@ -1,0 +1,174 @@
+/// The stream over `std.sim`'s in-memory network. The server's bytes are written before the
+/// client reads, so one task plays both ends.
+namespace tls12
+
+priv fn send_all(fd: std.os.Fd, bytes: [u8]) needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, bytes)? } catch { std.sys.IoError { .. } => assert false }
+}
+
+priv fn half_close(fd: std.os.Fd) needs { std.sys.Net } {
+    try { std.sys.Net.shutdown_write(fd)? } catch { std.sys.IoError { .. } => assert false }
+}
+
+/// `connect` with the seed of the recorded handshakes.
+priv fn start_recorded(move fd: std.os.Fd, roots: tls.TrustStore) -> Stream
+    needs { std.sys.Net, std.sys.Poll } fails { Error, tls.BadServerName } {
+    let tx = std.bytes.Bytes.new()
+    let client: Client = try {
+        recorded_client(mut tx)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    start(move fd, move client, move tx, roots, .None)?
+}
+
+/// What `connect` fails with when the server has sent `reply` and, with `hang_up`, ended its side.
+priv fn connect_failure(reply: str, hang_up: bool, timeout: Option<std.time.Duration>) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, tls.CertRejected } {
+    let roots = recorded_roots()?
+    let (client, server) = std.sim.SimNet.pair()?
+    defer std.sys.Net.close_quiet(move server)
+    if !reply.is_empty() { send_all(server, reply) }
+    if hang_up { half_close(server) }
+    try {
+        let s = connect(move client, tls.ServerName.parse("relay.test")?, roots, timeout: timeout)?
+        s.close()
+        .None
+    } catch {
+        tls.BadServerName { .. } => .None,
+        e => .Some(e),
+    }
+}
+
+test "connect fails on a silent, closed or non-TLS server" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        assert connect_failure("", false, .Some(std.time.millis(50)))? == .Some(Error.Timeout)
+        assert connect_failure("", true, .None)? == .Some(Error.Truncated)
+        assert connect_failure("220 smtp ready\r\n", false, .None)? == .Some(Error.Protocol(Rule.BadRecord))
+    }
+}
+
+/// The recorded session on a connected pair: data that came with the handshake, the end of the
+/// stream and a write.
+priv fn recorded_session(move fd: std.os.Fd, server: std.os.Fd, roots: tls.TrustStore) needs { std.sys.Net, std.sys.Poll, std.test.Asserts } fails { Error, tls.BadServerName } {
+    let flight = unhex(ECDSA_HANDSHAKE)
+    let data = unhex(ECDSA_DATA)
+    for b in data { flight.push(b) }
+    send_all(server, flight.view_of())
+    let s = start_recorded(move fd, roots)?
+    defer s.close()
+    assert s.alpn() == .Some("http/1.1")
+    assert s.suite() == Suite.EcdsaAes128GcmSha256
+    assert s.group() == tls.Group.X25519
+    assert s.buffered_read() == 6
+    let out = std.bytes.Bytes.new()
+    assert s.read(mut out)? == Flow.Moved(6)
+    assert std.slice.eq(out.view_of(), "olleh\n")
+    assert s.buffered_read() == 0
+    assert s.read(mut out)? == Flow.Ended
+    s.write_all("hello\n")?
+    assert !s.wants_write()
+}
+
+test "a stream delivers data that arrived with the handshake and ends on close_notify" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let roots = recorded_roots()?
+        let (fd, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        recorded_session(move fd, server, roots)?
+    }
+}
+
+@tag("live")
+test "the recorded session runs over a real socket" {
+    provide { std.sys.Host } {
+        let roots = recorded_roots()?
+        let (fd, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        recorded_session(move fd, server, roots)?
+    }
+}
+
+test "a stream read blocks, then reports a socket that ended without close_notify" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv } {
+        let flight = unhex(ECDSA_HANDSHAKE)
+        let roots = recorded_roots()?
+        let (fd, server) = std.sim.SimNet.pair()?
+        defer std.sys.Net.close_quiet(move server)
+        send_all(server, flight.view_of())
+        let s = start_recorded(move fd, roots)?
+        defer s.close()
+        let out = std.bytes.Bytes.new()
+        assert s.read(mut out)? == Flow.Blocked
+        half_close(server)
+        let cut: bool = try {
+            assert s.read(mut out)? == Flow.Blocked
+            false
+        } catch { e => e == Error.Truncated }
+        assert cut && out.is_empty()
+    }
+}
+
+/// A `connect` to a server that never answers.
+priv fn connect_silent(move fd: std.os.Fd) -> Option<Error>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let s = connect(move fd, tls.ServerName.parse("relay.test")?, tls.TrustStore.new(), timeout: .None)?
+        s.close()
+        .None
+    } catch {
+        tls.BadServerName { .. } => .None,
+        e => .Some(e),
+    }
+}
+
+/// Plays the server of [[connect_silent]]: takes the ClientHello, so that the dialer is waiting
+/// for the answer, and returns the open connection.
+priv fn take_hello(listener: std.os.Fd) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
+    let slot = std.sync.IoSlot.new()
+    defer { let _ = try slot.close() }
+    let pending = slot.io(listener.borrow(), std.sys.Interest.of(.Readable))?
+    let _ = std.sync.wait_any(mut slot, [pending], .None)?
+    let server = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move server)
+    let hello = slot.io(server.borrow(), std.sys.Interest.of(.Readable))?
+    let _ = std.sync.wait_any(mut slot, [hello], .None)?
+    let _ = slot.remove(hello)?
+    let _ = slot.remove(pending)?
+    server
+}
+
+priv fn dial_silent(port: u16, result: std.sync.Channel<bool>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        let _ = result.try_send(connect_silent(move fd) == .Some(Error.Cancelled))
+    } catch {
+        std.sys.IoError { .. } => return,
+    }
+}
+
+// Real threads over the simulated network: a cancel does not reach a waiting VM fiber.
+test "cancelling the task scope ends a handshake that is waiting" {
+    provide { std.tasks.PoolTasks, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sys.Random.Fixed } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 1 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let result: std.sync.Channel<bool> = std.sync.Channel.new(1)
+        defer result.release()
+        // The server outlives the dialer: a closed connection is another way to fail.
+        let accepted: Option<std.os.Fd> = scope {
+            let dialer = fork { dial_silent(port, result) }
+            let accepted: Option<std.os.Fd> = try { take_hello(listener)? }
+            dialer.cancel()
+            move accepted
+        }
+        match move accepted {
+            .Some(server) => std.sys.Net.close_quiet(move server),
+            .None => std.test.fail_msg("no ClientHello"),
+        }
+        assert result.recv() ?? false
+    }
+}

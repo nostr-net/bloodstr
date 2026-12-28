@@ -1,0 +1,253 @@
+// Sorted duplicates: a key's values live in a sub-page inside its leaf node (`F_DUPDATA`), or,
+// once that grows too large, in a tree of their own whose record the node holds (`F_SUBDATA`).
+// The values are the keys of that sub-page or tree.
+namespace lmdb;
+
+/// The sub-page inside node `i` of page `pg`.
+priv fn sub_page(t: ReadTxn, pg: u64, i: u64) -> [u8] from { t } fails { Error } {
+    let p: [u8] = page(t, pg)?
+    let sp: [u8] = node_data(p, node(p, i)?)?
+    check_page(sp)?
+    if nkeys(sp) == 0 { fail .Corrupted }
+    sp
+}
+
+/// The tree record inside node `i` of page `pg`.
+priv fn sub_tree(t: ReadTxn, pg: u64, i: u64) -> Tree fails { Error } {
+    let p: [u8] = page(t, pg)?
+    let data: [u8] = node_data(p, node(p, i)?)?
+    if data.len() != DB_RECORD { fail .Corrupted }
+    tree_read(data, 0)
+}
+
+priv fn node_flags(t: ReadTxn, pg: u64, i: u64) -> u16 fails { Error } { node(page(t, pg)?, i)?.flags }
+
+/// The smallest value of the duplicate node `i` of page `pg`.
+priv fn first_dup_value(t: ReadTxn, pg: u64, i: u64) -> [u8] from { t } fails { Error } {
+    if (node_flags(t, pg, i)? & F_SUBDATA) == 0 { return key_at(sub_page(t, pg, i)?, 0)? }
+    let tree: Tree = sub_tree(t, pg, i)?
+    let path: Path = empty_path()
+    if !seek_edge(t, tree, false, mut path)? { fail .Corrupted }
+    key_at(page(t, path.pg[path.n - 1])?, path.ix[path.n - 1])?
+}
+
+priv fn has_dup(t: ReadTxn, tree: Tree, dcmp: Compare, pg: u64, i: u64, value: [u8]) -> bool fails { Error } {
+    if (node_flags(t, pg, i)? & F_SUBDATA) == 0 {
+        return leaf_index(sub_page(t, pg, i)?, dcmp, value)?.1
+    }
+    let sub: Tree = sub_tree(t, pg, i)?
+    let path: Path = empty_path()
+    descend(t, sub, dcmp, value, mut path)?
+}
+
+priv fn dup_tree_flags(flags: u16) -> u16 {
+    if (flags & MD_DUPFIXED) == 0 { return 0 }
+    if (flags & MD_INTEGERDUP) != 0 { MD_DUPFIXED | MD_INTEGERKEY } else { MD_DUPFIXED }
+}
+
+/// Appends `item` as the last entry of a sub-page or first leaf.
+priv fn append_value(mut p: std.bytes.Bytes, item: [u8]) fails { Error } {
+    let n: u64 = nkeys(p.view_of())
+    let ok: bool = if (page_flags(p.view_of()) & P_LEAF2) != 0 {
+        leaf2_insert(mut p, n, item)
+    } else {
+        insert_leaf(mut p, n, 0, item, "", 0)
+    }
+    if !ok { fail .Corrupted }
+}
+
+priv fn value_room(item: [u8], fixed: bool) -> u64 { if fixed { item.len() } else { 2 + even(8 + item.len()) } }
+
+/// A copy of the values of `old` (which may be empty) without the one at `skip`, with `add`
+/// inserted before position `at`, laid out as a sub-page of exactly the needed size.
+priv fn build_sub_page(old: [u8], skip: u64, at: u64, add: Option<[u8]>, fixed: u64, pgno: u64)
+    -> std.bytes.Bytes fails { Error } {
+    let n: u64 = if old.len() == 0 { 0 } else { nkeys(old) }
+    let size: u64 = PAGE_HDR
+    for i in 0..n {
+        if i != skip { size += value_room(key_at(old, i)?, fixed != 0) }
+    }
+    if add is .Some(v) { size += value_room(v, fixed != 0) }
+    let out = std.bytes.Bytes.zeroed(size)
+    init_page(mut out, pgno, P_LEAF | P_SUBP | P_DIRTY | (if fixed != 0 { P_LEAF2 } else { 0 }))
+    if fixed != 0 { out.put_u16_le(8, fixed.to_u16()) }
+    for i in 0..n + 1 {
+        if i == at && add is .Some(v) { append_value(mut out, v)? }
+        if i < n && i != skip { append_value(mut out, key_at(old, i)?)? }
+    }
+    out
+}
+
+/// Whether a leaf node with this key and `size` bytes of data may stay in the leaf.
+priv fn fits_node(t: ReadTxn, key_len: u64, size: u64) -> bool {
+    8 + key_len + size <= (((t.st.psize - PAGE_HDR) / 2) & ~1u64) - 2
+}
+
+/// Replaces the leaf node `path` names (in a dirty page) by one with `data`.
+priv fn replace_node(mut t: ReadTxn, mut tree: Tree, mut path: Path, flags: u16, key: [u8], data: [u8]) fails { Error } {
+    let level: u64 = path.n - 1
+    let slot: u64 = dirty_slot(t, path.pg[level])?
+    remove_node(mut t.st.pages[slot], path.ix[level])?
+    let item = std.bytes.Bytes.new()
+    leaf_item(mut item, flags, key, data, data.len())
+    insert_at(mut t, mut tree, mut path, level, item.view_of())?
+}
+
+/// Moves the values of a sub-page that outgrew its node into a tree of their own.
+priv fn grow_into_tree(mut t: ReadTxn, mut tree: Tree, mut path: Path, key: [u8], sp: [u8]) fails { Error } {
+    let flags: u16 = dup_tree_flags(tree.flags)
+    let fixed: bool = (tree.flags & MD_DUPFIXED) != 0
+    let pg: u64 = alloc(mut t, 1)?
+    let leaf = std.bytes.Bytes.zeroed(t.st.psize)
+    init_page(mut leaf, pg, if fixed { P_LEAF | P_LEAF2 } else { P_LEAF })
+    let size: u64 = if fixed { get_u16(sp, 8) } else { 0 }
+    if fixed { leaf.put_u16_le(8, size.to_u16()) }
+    let n: u64 = nkeys(sp)
+    for i in 0..n { append_value(mut leaf, key_at(sp, i)?)? }
+    add_dirty(mut t, pg, move leaf)
+    let record = std.bytes.Bytes.new()
+    tree_write(Tree { pad: size.to_u32(), flags, depth: 1, branch: 0, leaf: 1, overflow: 0, entries: n, root: pg }, mut record)
+    replace_node(mut t, mut tree, mut path, F_DUPDATA | F_SUBDATA, key, record.view_of())?
+}
+
+/// Stores the sub-page `sp` in the node, converting it to a tree when it no longer fits.
+priv fn put_sub_page(mut t: ReadTxn, mut tree: Tree, mut path: Path, key: [u8], sp: [u8]) fails { Error } {
+    if fits_node(t, key.len(), sp.len()) {
+        replace_node(mut t, mut tree, mut path, F_DUPDATA, key, sp)?
+    } else {
+        grow_into_tree(mut t, mut tree, mut path, key, sp)?
+    }
+}
+
+/// Writes the record of a key's value tree back into its node.
+priv fn store_sub_tree(mut t: ReadTxn, path: Path, sub: Tree) fails { Error } {
+    let level: u64 = path.n - 1
+    let slot: u64 = dirty_slot(t, path.pg[level])?
+    let n = node(t.st.pages[slot].view_of(), path.ix[level])?
+    let record = std.bytes.Bytes.new()
+    tree_write(sub, mut record)
+    if n.off + 8 + n.ksize + DB_RECORD > t.st.pages[slot].len() { fail .Corrupted }
+    t.st.pages[slot].copy_from_slice(n.off + 8 + n.ksize, record.view_of(), 0, DB_RECORD)
+}
+
+/// The size every value of a `dup_fixed` key must have.
+priv fn fixed_size(t: ReadTxn, pg: u64, i: u64) -> u64 fails { Error } {
+    let flags: u16 = node_flags(t, pg, i)?
+    if (flags & F_DUPDATA) == 0 { return node_value(t, pg, i)?.len() }
+    if (flags & F_SUBDATA) != 0 { return sub_tree(t, pg, i)?.pad.to_u64() }
+    get_u16(sub_page(t, pg, i)?, 8)
+}
+
+/// Adds `value` to the values of the existing key `path` points at.
+priv fn put_dup(mut t: ReadTxn, mut tree: Tree, db: OrderedDb, mut path: Path, value: [u8], mode: PutMode) fails { Error } {
+    let level: u64 = path.n - 1
+    let pg: u64 = path.pg[level]
+    let i: u64 = path.ix[level]
+    let fixed: bool = (tree.flags & MD_DUPFIXED) != 0
+    if fixed {
+        let width: u64 = fixed_size(t, pg, i)?
+        if value.len() == 0 || value.len() != width { fail .ValueWidth { len: value.len(), width } }
+    }
+    let pad: u64 = if fixed { value.len() } else { 0 }
+    let nflags: u16 = node_flags(t, pg, i)?
+    let append: bool = mode is .Append
+    let exists: bool = mode is .New || append
+    let key = std.bytes.Bytes.new()
+    let p: [u8] = page(t, pg)?
+    key.push_bytes(node_key(p, node(p, i)?))
+
+    if (nflags & F_DUPDATA) == 0 {
+        let old = std.bytes.Bytes.new()
+        old.push_bytes(node_value(t, pg, i)?)
+        let order: std.Ordering = compare(db.dcmp, value, old.view_of())
+        if order is .Equal {
+            if exists { fail .KeyExists }
+            return
+        }
+        if order is .Less && append { fail .OutOfOrder }
+        touch(mut t, mut tree, mut path)?
+        let at: u64 = if order is .Less { 0 } else { 1 }
+        let one = build_sub_page("", NO_PAGE, 0, .Some(old.view_of()), pad, path.pg[level])?
+        let two = build_sub_page(one.view_of(), NO_PAGE, at, .Some(value), pad, path.pg[level])?
+        put_sub_page(mut t, mut tree, mut path, key.view_of(), two.view_of())?
+    } else if (nflags & F_SUBDATA) == 0 {
+        let sp: [u8] = sub_page(t, pg, i)?
+        match leaf_index(sp, db.dcmp, value)? {
+            (at, found) => {
+                if found {
+                    if exists { fail .KeyExists }
+                    return
+                }
+                if append && at != nkeys(sp) { fail .OutOfOrder }
+                let grown = build_sub_page(sp, NO_PAGE, at, .Some(value), pad, pg)?
+                touch(mut t, mut tree, mut path)?
+                put_sub_page(mut t, mut tree, mut path, key.view_of(), grown.view_of())?
+            },
+        }
+    } else {
+        let sub: Tree = sub_tree(t, pg, i)?
+        let inner: Path = empty_path()
+        if append && seek_edge(t, sub, true, mut inner)? {
+            let last: [u8] = key_at(page(t, inner.pg[inner.n - 1])?, inner.ix[inner.n - 1])?
+            let order: std.Ordering = compare(db.dcmp, value, last)
+            if order is .Equal { fail .KeyExists }
+            if order is .Less { fail .OutOfOrder }
+        }
+        if descend(t, sub, db.dcmp, value, mut inner)? {
+            if exists { fail .KeyExists }
+            return
+        }
+        touch(mut t, mut tree, mut path)?
+        touch(mut t, mut sub, mut inner)?
+        let item = std.bytes.Bytes.new()
+        if fixed { item.push_bytes(value) } else { leaf_item(mut item, 0, value, "", 0) }
+        insert_at(mut t, mut sub, mut inner, inner.n - 1, item.view_of())?
+        grow(mut sub.entries, 1)
+        store_sub_tree(mut t, path, sub)?
+    }
+    grow(mut tree.entries, 1)
+}
+
+/// Removes `value`, known to be there, from the duplicate node `path` points at.
+priv fn remove_dup(mut t: ReadTxn, mut tree: Tree, db: OrderedDb, mut path: Path, value: [u8]) fails { Error } {
+    touch(mut t, mut tree, mut path)?
+    let level: u64 = path.n - 1
+    let pg: u64 = path.pg[level]
+    let i: u64 = path.ix[level]
+    if (node_flags(t, pg, i)? & F_SUBDATA) == 0 {
+        let sp: [u8] = sub_page(t, pg, i)?
+        let at: u64 = leaf_index(sp, db.dcmp, value)?.0
+        if nkeys(sp) == 1 {
+            remove_at(mut t, mut tree, mut path, level)?
+        } else {
+            let pad: u64 = if (page_flags(sp) & P_LEAF2) != 0 { get_u16(sp, 8) } else { 0 }
+            let less = build_sub_page(sp, at, 0, .None, pad, pg)?
+            let key = std.bytes.Bytes.new()
+            let p: [u8] = page(t, pg)?
+            key.push_bytes(node_key(p, node(p, i)?))
+            replace_node(mut t, mut tree, mut path, F_DUPDATA, key.view_of(), less.view_of())?
+        }
+    } else {
+        let sub: Tree = sub_tree(t, pg, i)?
+        let inner: Path = empty_path()
+        if !descend(t, sub, db.dcmp, value, mut inner)? { fail .Corrupted }
+        touch(mut t, mut sub, mut inner)?
+        remove_at(mut t, mut sub, mut inner, inner.n - 1)?
+        shrink(mut sub.entries, 1)
+        if sub.root == NO_PAGE {
+            remove_at(mut t, mut tree, mut path, level)?
+        } else {
+            store_sub_tree(mut t, path, sub)?
+        }
+    }
+    shrink(mut tree.entries, 1)
+}
+
+/// Frees the value tree of a duplicate node, if it has one, and answers how many values it held.
+priv fn drop_dups(mut t: ReadTxn, pg: u64, i: u64) -> u64 fails { Error } {
+    if (node_flags(t, pg, i)? & F_SUBDATA) == 0 { return nkeys(sub_page(t, pg, i)?) }
+    let sub: Tree = sub_tree(t, pg, i)?
+    let count: u64 = sub.entries
+    free_tree(mut t, mut sub)?
+    count
+}

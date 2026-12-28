@@ -1,0 +1,273 @@
+namespace nostr
+
+/// One piece of a note's text. The views borrow from the text.
+pub enum Token {
+    /// A NIP-21 `nostr:` URI.
+    Nostr(nostr.nip19.Entity)
+    Url(nostr.Url)
+    /// A hashtag without its `#`.
+    Hashtag(view str)
+    /// Other text. A single space at either end is a [[Token.Whitespace]] of its own.
+    Text(view str)
+    LineBreak
+    Whitespace
+}
+
+impl Eq for Token {
+    fn eq(a: Token, b: Token) -> bool {
+        match a {
+            .Nostr(x) => b is .Nostr(y) && x == y
+            .Url(x) => b is .Url(y) && x == y
+            .Hashtag(x) => b is .Hashtag(y) && x == y
+            .Text(x) => b is .Text(y) && x == y
+            .LineBreak => b is .LineBreak
+            .Whitespace => b is .Whitespace
+        }
+    }
+}
+
+/// Which tokens to look for; a kind that is not looked for stays part of the text around it.
+@derive(Copy)
+pub struct Tokens.Options {
+    pub nostr_uris: bool = true
+    pub urls: bool = true
+    pub hashtags: bool = true
+    /// Text, line breaks and spaces.
+    pub plain: bool = true
+}
+
+/// The tokens of `text`, read one at a time: `tokenize(note.content, urls: false)`.
+///
+/// A URL is a scheme, `://` and the longest run of URL characters, without trailing
+/// punctuation or an unmatched `)`. A nostr URI is `nostr:`, a NIP-19 prefix, `1` and bech32
+/// characters. A hashtag is `#` at the start of the text or after ASCII whitespace, followed by
+/// anything but whitespace, control characters and punctuation.
+pub fn tokenize(text: str, options: Tokens.Options = Tokens.Options {}) -> Tokens from { text } {
+    Tokens { text, options }
+}
+
+@derive(Copy)
+priv enum Tokens.MatchKind { NostrUri, Url, Hashtag, LineBreak }
+
+/// A byte range of the text that looks like a token.
+@derive(Copy)
+priv struct Tokens.Match {
+    kind: Tokens.MatchKind
+    start: u64
+    end: u64
+}
+
+@derive(Copy)
+priv struct Tokens.Span {
+    start: u64
+    end: u64
+}
+
+/// The iterator of [[tokenize]]. The tokens borrow the text rather than it.
+pub struct Tokens {
+    priv text: view str
+    priv options: Tokens.Options
+    /// Where the search for the next match starts.
+    priv pos: u64 = 0
+    priv last_match_end: u64 = 0
+    /// A match to emit after the text in front of it.
+    priv pending_match: Option<Tokens.Match> = .None
+    /// The rest of a text segment whose first byte was emitted.
+    priv pending_text: Option<Tokens.Span> = .None
+    priv pending_whitespace: bool = false
+    /// No URL scheme starts before this offset: an earlier scan already ran over these bytes.
+    priv no_scheme_before: u64 = 0
+}
+
+/// The next token.
+pub fn Tokens.next(mut it: Tokens) -> Option<Token> {
+    if it.pending_whitespace {
+        it.pending_whitespace = false
+        return .Some(.Whitespace)
+    }
+    if it.pending_text is .Some(span) {
+        it.pending_text = .None
+        return .Some(text_token(mut it, span.start, span.end))
+    }
+    if it.pending_match is .Some(found) {
+        it.pending_match = .None
+        let token = match_token(mut it, found)
+        if token.is_some() { return token }
+    }
+    while find_match(mut it) is .Some(found) {
+        if it.options.plain && found.start > it.last_match_end {
+            it.pending_match = .Some(found)
+            return .Some(text_token(mut it, it.last_match_end, found.start))
+        }
+        let token = match_token(mut it, found)
+        if token.is_some() { return token }
+    }
+    if !it.options.plain || it.last_match_end >= it.text.len() { return .None }
+    let from = it.last_match_end
+    it.last_match_end = it.text.len()
+    .Some(text_token(mut it, from, it.text.len()))
+}
+
+/// The token for a match, or `.None` when it is invalid and text is disabled.
+priv fn match_token(mut it: Tokens, found: Tokens.Match) -> Option<Token> {
+    it.last_match_end = found.end
+    match found.kind {
+        .LineBreak => return .Some(.LineBreak)
+        .Hashtag => {
+            let tag: view str = it.text[found.start + 1..found.end]
+            return .Some(.Hashtag(tag))
+        }
+        .Url => { if parse_url(it.text, found) is .Some(url) { return .Some(.Url(url)) } }
+        .NostrUri => { if parse_uri(it.text, found) is .Some(uri) { return .Some(.Nostr(uri)) } }
+    }
+    if !it.options.plain { return .None }
+    .Some(text_token(mut it, found.start, found.end))
+}
+
+// Functions of their own, so that the results are known not to borrow the text.
+priv fn parse_url(text: str, found: Tokens.Match) -> Option<nostr.Url> from {} {
+    let data: view str = text[found.start..found.end]
+    (try nostr.Url.parse(data)).ok()
+}
+priv fn parse_uri(text: str, found: Tokens.Match) -> Option<nostr.nip19.Entity> from {} {
+    // An owned copy: the checker takes the result of `parse` to borrow a view passed to it.
+    let data: view str = text[found.start..found.end]
+    let owned = data.to_owned()
+    (try nostr.nip21.parse(owned)).ok()
+}
+
+/// The first token of a non-empty stretch of plain text; what is left is kept for the next calls.
+priv fn text_token(mut it: Tokens, from: u64, to: u64) -> Token {
+    let first = it.text.byte(from)
+    if first == '\n' || first == ' ' {
+        if to - from > 1 { it.pending_text = .Some(Tokens.Span { start: from + 1, end: to }) }
+        return if first == '\n' { .LineBreak } else { .Whitespace }
+    }
+    let end = to
+    if to - from > 1 && it.text.byte(to - 1) == ' ' {
+        it.pending_whitespace = true
+        end -= 1
+    }
+    let segment: view str = it.text[from..end]
+    .Text(segment)
+}
+
+/// Advances to the next match of an enabled pattern.
+priv fn find_match(mut it: Tokens) -> Option<Tokens.Match> {
+    let len = it.text.len()
+    while it.pos < len {
+        let start = it.pos
+        let first = it.text.byte(start)
+        if it.options.plain && first == '\n' { return matched(mut it, .LineBreak, start, start + 1) }
+        if it.options.hashtags && first == '#' {
+            if hashtag_end(it.text, start) is .Some(end) { return matched(mut it, .Hashtag, start, end) }
+        }
+        if it.options.nostr_uris && first == 'n' {
+            if nostr_uri_end(it.text, start) is .Some(end) { return matched(mut it, .NostrUri, start, end) }
+        }
+        if it.options.urls && start >= it.no_scheme_before && std.text.is_ascii_alpha(first) {
+            if url_end(mut it, start) is .Some(end) { return matched(mut it, .Url, start, end) }
+        }
+        it.pos += if first < 0x80 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 }
+    }
+    .None
+}
+
+priv fn matched(mut it: Tokens, kind: Tokens.MatchKind, start: u64, end: u64) -> Option<Tokens.Match> {
+    it.pos = end
+    .Some(Tokens.Match { kind, start, end })
+}
+
+/// The end of the hashtag whose `#` is at `start`.
+priv fn hashtag_end(text: str, start: u64) -> Option<u64> {
+    if start != 0 && !is_ascii_space(text.byte(start - 1)) { return .None }
+    let end = start + 1
+    let rest: view str = text[start + 1..]
+    for c in rest.chars() {
+        if is_forbidden_hashtag_char(c) { break }
+        end += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    if end == start + 1 { .None } else { .Some(end) }
+}
+
+/// The end of the `nostr:` URI starting at `start`.
+priv fn nostr_uri_end(text: str, start: u64) -> Option<u64> {
+    let rest: view str = text[start..]
+    if !rest.starts_with("nostr:") { return .None }
+    let entity: view str = rest[6..]
+    let prefix: u64 = if entity.starts_with("nsec") || entity.starts_with("npub") || entity.starts_with("note") {
+        4
+    } else if entity.starts_with("ncryptsec") {
+        9
+    } else if entity.starts_with("nprofile") {
+        8
+    } else if entity.starts_with("nevent") {
+        6
+    } else if entity.starts_with("naddr") {
+        5
+    } else {
+        return .None
+    }
+    let data = start + 6 + prefix + 1
+    if data > text.len() || text.byte(data - 1) != '1' { return .None }
+    let end = data
+    while end < text.len() && is_bech32_char(text.byte(end)) { end += 1 }
+    if end == data { .None } else { .Some(end) }
+}
+
+/// The end of the URL starting with the ASCII letter at `start`.
+priv fn url_end(mut it: Tokens, start: u64) -> Option<u64> {
+    let len = it.text.len()
+    let at = start + 1
+    while at < len && is_scheme_byte(it.text.byte(at)) { at += 1 }
+    if len - at < 3 || it.text.byte(at) != ':' || it.text.byte(at + 1) != '/' || it.text.byte(at + 2) != '/' {
+        it.no_scheme_before = at
+        return .None
+    }
+    let after_scheme = at + 3
+    let end = after_scheme
+    while end < len && is_allowed_url_byte(it.text.byte(end)) { end += 1 }
+    while end > after_scheme && is_url_trailing_punctuation(it.text.byte(end - 1)) { end -= 1 }
+    // A `)` is punctuation, so none is left at the end to balance against the `(` of the URL.
+    if end == after_scheme {
+        // No later letter of this scheme does better: do not rescan the run for each of them.
+        it.no_scheme_before = at
+        return .None
+    }
+    .Some(end)
+}
+
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 }
+
+priv fn is_scheme_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.' }
+
+priv fn is_bech32_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) && !(b == '1' || b == 'b' || b == 'i' || b == 'o' || b == 'B' || b == 'I' || b == 'O')
+}
+
+/// Unicode whitespace, control characters and most ASCII punctuation end a hashtag.
+priv fn is_forbidden_hashtag_char(c: u32) -> bool {
+    if c < 0x80 {
+        if c <= 0x20 || c == 0x7F { return true }
+        return match c {
+            '.' | ',' | '!' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | '@' | '#' | ';' | ':' => true
+            '&' | '*' | '+' | '=' | '<' | '>' | '/' | '\\' | '|' | '^' | '~' | '%' | '$' | '`' => true
+            _ => false
+        }
+    }
+    (c <= 0xA0) || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F
+        || c == 0x3000
+}
+
+priv fn is_allowed_url_byte(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    match b {
+        '-' | '.' | '_' | '~' | ':' | '/' | '?' | '#' | '[' | ']' | '@' | '!' | '$' | '&' | '\'' | '(' | ')' => true
+        '*' | '+' | ',' | ';' | '=' | '%' => true
+        _ => false
+    }
+}
+
+priv fn is_url_trailing_punctuation(b: u8) -> bool {
+    b == '.' || b == ',' || b == ';' || b == ':' || b == '!' || b == '?' || b == ')' || b == ']' || b == '}'
+}

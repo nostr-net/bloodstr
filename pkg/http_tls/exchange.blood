@@ -1,0 +1,298 @@
+/// One request and response on a connection: framing the request, reading the head and the body.
+namespace http_tls
+
+/// Interim (1xx) responses accepted before the final one.
+priv const INTERIM_MAX: u64 = 32
+
+/// How the rest of the body is delimited.
+priv enum Framing {
+    Done
+    Sized { left: u64 }
+    Chunked { decoder: http.ChunkedDecoder }
+    UntilClose
+}
+
+/// A response whose head is in and whose body is being read.
+priv linear struct Body {
+    wire: Wire
+    /// Bytes off the wire not yet decoded.
+    rx: std.bytes.Bytes
+    /// Decoded body bytes not yet handed out.
+    ready: std.bytes.Bytes
+    framing: Framing
+    idle_ms: u64
+    total: Option<u64>
+    method: http.Method
+    url: str
+    /// `scheme://host:port`, the pool key.
+    origin: str
+    /// Whether the connection may serve another request after this body.
+    reusable: bool
+}
+
+priv linear struct Exchange {
+    status: u16
+    headers: http.ClientHeaders
+    body: Body
+}
+
+priv fn request_bytes(req: http.ClientRequest, url: http.Url) -> std.bytes.Bytes fails { Fault } {
+    let headers: str = ""
+    for h in req.headers.entries() {
+        // An empty `Content-Type` asks for none: a body otherwise gets a default one.
+        if h.value.is_empty() && h.name.eq_ignore_ascii_case("content-type") { continue }
+        headers.push(h.name)
+        headers.push(": ")
+        try {
+            std.text.push_utf8(mut headers, h.value.view_of())?
+        } catch { std.Malformed { .. } => fail Fault.Url { detail: "header ${h.name} is not UTF-8" } }
+        headers.push("\r\n")
+    }
+    if !req.headers.contains("Content-Type") {
+        if req.body.default_content_type() is .Some(kind) { headers.push("Content-Type: $kind\r\n") }
+    }
+    let head: str = try {
+        http.format_request_head(req.method, url, "*/*", headers, req.body.len(), true)?
+    } catch { http.BadUrl { .. } => fail Fault.Url { detail: "request cannot be framed (bad target or header)" } }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(head.len() + req.body.len())
+    out.push_str(head)
+    match req.body {
+        http.ClientBody.Empty => ()
+        http.ClientBody.Bytes { data } => out.push_bytes(data.view_of())
+        http.ClientBody.Text { data } => out.push_str(data)
+        http.ClientBody.Json { data } => out.push_str(data)
+    }
+    out
+}
+
+/// Whether a blank line ends somewhere at or after `from`.
+priv fn head_ended(rx: [u8], from: u64) -> bool {
+    for i in (if from < 1 { 1 } else { from })..rx.len {
+        if rx[i] == '\n' && (rx[i - 1] == '\n' || (i >= 2 && rx[i - 1] == '\r' && rx[i - 2] == '\n')) { return true }
+    }
+    false
+}
+
+priv fn response_headers(lines: str) -> http.ClientHeaders fails { Fault } {
+    let headers: http.ClientHeaders = http.ClientHeaders.new()
+    for line in lines.split("\n") {
+        let text: str = line.trim()
+        if text.is_empty() { continue }
+        let colon: u64 = text.find(":") ?? fail Fault.Malformed { detail: "header line without a colon" }
+        let name: str = text[0..colon].clone()
+        let value: str = text[colon + 1..text.len()].trim()
+        try {
+            headers.append(name, value)?
+        } catch { http.InvalidHeader.BadValueByte { .. } => fail Fault.Malformed { detail: "invalid value of header $name" }
+            e => fail Fault.Malformed { detail: "invalid header $e" } }
+    }
+    headers
+}
+
+/// Reads up to the end of the final (not 1xx) response head. `answered` is set once any byte of
+/// a response has arrived.
+priv fn read_head(move w: Wire, head_only: bool, deadline: Option<u64>, mut answered: bool) -> (Wire, http.ReplyHead, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let interim: u64 = 0
+    loop (wire: Wire = w, scanned: u64 = 0) {
+        if head_ended(rx.view_of(), scanned) {
+            let parsed: Result<http.ReplyHead, http.BadReply> = try {
+                Result.Ok(http.parse_reply_head(rx.view_of(), head_only)?)
+            } catch { e => Result.Err(e) }
+            match move parsed {
+                .Ok(head) => {
+                    rx.consume(head.body_start)
+                    // 101 ends HTTP on this connection; nothing here asks to upgrade.
+                    if head.status >= 200 { return (wire, head, rx) }
+                    if head.status == 101 || interim == INTERIM_MAX {
+                        wire_close(move wire)
+                        fail Fault.Malformed { detail: "unexpected interim response" }
+                    }
+                    interim += 1
+                    continue(wire, 0)
+                }
+                .Err(_) => {
+                    wire_close(move wire)
+                    fail Fault.Malformed { detail: "malformed response head" }
+                }
+            }
+        }
+        if rx.len() > http.MAX_REPLY_HEAD {
+            wire_close(move wire)
+            fail Fault.Malformed { detail: "response head too large" }
+        }
+        let seen: u64 = rx.len()
+        let (next, more) = wire_recv(move wire, mut rx, deadline, .Header)?
+        if !more {
+            wire_close(move next)
+            fail Fault.Io { detail: "connection closed before the response" }
+        }
+        answered = true
+        continue(next, seen)
+    }
+}
+
+/// Whether the server lets the connection carry another request (RFC 9112 §9.3).
+priv fn keeps_alive(head: http.ReplyHead, headers: http.ClientHeaders, request: http.ClientHeaders) -> bool {
+    if says_close(request) || says_close(headers) { return false }
+    head.minor >= 1 || connection_has(headers, "keep-alive")
+}
+
+priv fn says_close(h: http.ClientHeaders) -> bool { connection_has(h, "close") }
+
+priv fn connection_has(h: http.ClientHeaders, token: str) -> bool {
+    for entry in h.entries() {
+        if !std.text.eq_ignore_ascii_case(entry.name, "connection") { continue }
+        let value: str = std.text.lower(std.text.from_utf8_lossy(entry.value.view_of()))
+        for part in value.split(",") {
+            if part.trim() == token { return true }
+        }
+    }
+    false
+}
+
+/// Methods a second send cannot change the outcome of (RFC 9110 §9.2.2).
+priv fn idempotent(m: http.Method) -> bool {
+    !(m is http.Method.Post || m is http.Method.Patch || m is http.Method.Connect)
+}
+
+/// Sends the request on `wire` and reads the response head.
+priv fn round_trip(move wire: Wire, out: std.bytes.Bytes, head_only: bool, deadline: Option<u64>, mut answered: bool) -> (Wire, http.ReplyHead, std.bytes.Bytes)
+    needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let sent: Wire = wire_send(move wire, out, deadline)?
+    read_head(move sent, head_only, deadline, mut answered)?
+}
+
+priv fn exchange(state: std.sync.Mutex<State>, req: http.ClientRequest) -> Exchange
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Fault } {
+    let start: u64 = std.sync.wait_clock_ns()
+    let total = deadline_after(start, req.timeout.total_ms)
+    let url: http.Url = try {
+        http.parse_url(req.url)?
+    } catch { http.BadUrl { .. } => fail Fault.Url { detail: "not an http or https URL" } }
+    let out: std.bytes.Bytes = request_bytes(req, url)?
+    // It may carry credentials.
+    defer out.zeroize()
+    let origin: str = "${url.scheme}://${url.host}:${url.port}"
+    let connect_by = earlier(total, deadline_after(start, req.timeout.connect_ms))
+    let head_only: bool = req.method is http.Method.Head
+    // A pooled connection the server has dropped fails here; an idempotent request then goes
+    // once more, on a new one.
+    let pooled: Option<u64> = take_idle(state, origin)
+    let (wire, head, rx) = loop (held: Option<u64> = pooled) {
+        let reused: bool = held is .Some(_)
+        let conn: Wire = match held {
+            .Some(raw) => match unbox_wire(raw) {
+                .Some(w) => w
+                .None => continue(.None)
+            }
+            .None => connect(state, url, origin, connect_by)?
+        }
+        let headers_by = earlier(total, deadline_after(std.sync.wait_clock_ns(), req.timeout.headers_ms))
+        let answered: bool = false
+        try {
+            break round_trip(move conn, out, head_only, headers_by, mut answered)?
+        } catch {
+            e => {
+                let lost: bool = e is Fault.Io { .. } || e is Fault.Tls { kind: http.TlsErrorKind.Closed, .. }
+                if !(reused && !answered && lost && idempotent(req.method)) { fail e }
+                continue(.None)
+            }
+        }
+    }
+    let headers: http.ClientHeaders = try {
+        response_headers(head.headers)?
+    } catch {
+        e => {
+            wire_close(move wire)
+            fail e
+        }
+    }
+    let framing: Framing = match head.framing {
+        http.BodyFraming.Empty => .Done
+        http.BodyFraming.Chunked => .Chunked { decoder: http.ChunkedDecoder.new() }
+        http.BodyFraming.Sized { len } => if len == 0 { .Done } else { .Sized { left: len } }
+        http.BodyFraming.UntilClose => .UntilClose
+    }
+    let reusable: bool = keeps_alive(head, headers, req.headers) && !(framing is Framing.UntilClose)
+    Exchange {
+        status: head.status,
+        headers,
+        body: Body { wire, rx, ready: std.bytes.Bytes.new(), framing, idle_ms: req.timeout.idle_ms, total, method: req.method, url: req.url.clone(), origin, reusable },
+    }
+}
+
+/// Moves what `rx` holds of the body into `ready`.
+priv fn decode(mut framing: Framing, mut rx: std.bytes.Bytes, mut ready: std.bytes.Bytes) fails { Fault } {
+    match framing {
+        Framing.Done => ()
+        Framing.Sized { left } => {
+            let n: u64 = if rx.len() < left { rx.len() } else { left }
+            ready.push_bytes(rx.view_of()[0..n])
+            rx.consume(n)
+            framing = if n == left { .Done } else { .Sized { left: left - n } }
+        }
+        Framing.Chunked { decoder } => {
+            let d: http.ChunkedDecoder = decoder
+            let n: u64 = try {
+                d.feed(rx.view_of(), mut ready)?
+            } catch { http.BadReply { .. } => fail Fault.Malformed { detail: "malformed chunked body" } }
+            rx.consume(n)
+            framing = if d.is_done() { .Done } else { .Chunked { decoder: d } }
+        }
+        Framing.UntilClose => {
+            ready.push_bytes(rx.view_of())
+            rx.clear()
+        }
+    }
+}
+
+/// Fills `ready` unless the body is over. The wire is closed on failure.
+priv fn pull(move b: Body) -> Body needs { std.sys.Net, std.sys.Poll } fails { Fault } {
+    let Body { wire, rx, ready, framing, idle_ms, total, method, url, origin, reusable } = b
+    loop (current: Wire = wire) {
+        try {
+            decode(mut framing, mut rx, mut ready)?
+        } catch {
+            e => {
+                wire_close(move current)
+                fail e
+            }
+        }
+        if !ready.is_empty() || framing is Framing.Done {
+            break Body { wire: current, rx, ready, framing, idle_ms, total, method, url, origin, reusable }
+        }
+        let deadline = earlier(total, deadline_after(std.sync.wait_clock_ns(), idle_ms))
+        let (next, more) = wire_recv(move current, mut rx, deadline, .Idle)?
+        if !more {
+            if !(framing is Framing.UntilClose) {
+                wire_close(move next)
+                fail Fault.Io { detail: "connection closed inside the response body" }
+            }
+            framing = .Done
+        }
+        continue(next)
+    }
+}
+
+priv fn body_close(move b: Body) needs { std.sys.Net } {
+    let Body { wire, .. } = b
+    wire_close(move wire)
+}
+
+priv fn client_error(method: http.Method, url: str, move fault: Fault) -> http.ClientError {
+    let kind: http.RequestError = match fault {
+        Fault.Url { detail } => .InvalidUrl { detail: detail.clone() }
+        Fault.Dns { host } => .Dns { host: host.clone(), detail: "name resolution failed" }
+        Fault.Connect { detail } => .Connect { detail: detail.clone() }
+        Fault.Tls { kind, detail } => .Tls { kind, detail: detail.clone() }
+        Fault.Timeout { phase } => .Timeout { phase }
+        Fault.Cancelled => .Cancelled
+        Fault.Io { detail } => .Transport { detail: detail.clone() }
+        Fault.Malformed { detail } => {
+            return http.ClientError.Response { method, url: url.clone(), status: 0, headers: http.ClientHeaders.new(), body: [], kind: .Malformed { detail: detail.clone() } }
+        }
+    }
+    http.ClientError.Request { method, url: url.clone(), kind }
+}

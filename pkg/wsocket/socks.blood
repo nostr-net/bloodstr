@@ -1,0 +1,81 @@
+/// The client side of SOCKS5 without authentication (RFC 1928).
+namespace wsocket;
+
+/// Reads exactly `n` more bytes, never past them.
+priv fn read_exact(fd: std.os.Fd, mut slot: std.sync.IoSlot, mut into: std.bytes.Bytes, n: u64, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let want = into.len() + n
+    while into.len() < want {
+        match move try std.sys.Net.recv_upto(fd, mut into, want - into.len()) {
+            .Ok(got) => if got == 0 { fail .ProxyClosed },
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail io_error(e) }
+                await_fd(mut slot, fd.borrow(), std.sys.Interest.of(.Readable), deadline)?
+            }
+        }
+    }
+}
+
+priv fn send_exact(fd: std.os.Fd, mut slot: std.sync.IoSlot, data: std.bytes.Bytes, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let at: u64 = 0
+    while at < data.len() {
+        match move try std.sys.Net.send_from(fd, data, at) {
+            .Ok(n) => at += n,
+            .Err(e) => {
+                if !(e.kind is .WouldBlock) { fail io_error(e) }
+                await_fd(mut slot, fd.borrow(), std.sys.Interest.of(.Writable), deadline)?
+            }
+        }
+    }
+}
+
+/// Asks the SOCKS5 proxy at the other end of `fd` to connect to `host:port`.
+priv fn socks_connect(fd: std.os.Fd, mut slot: std.sync.IoSlot, host: str, port: u16, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([5, 1, 0])
+    send_exact(fd, mut slot, out, deadline)?
+    let reply = std.bytes.Bytes.new()
+    read_exact(fd, mut slot, mut reply, 2, deadline)?
+    if reply.view_of()[0] != 5 { fail .ProxyReply }
+    if reply.view_of()[1] != 0 { fail .ProxyAuthentication }
+
+    out.clear()
+    out.push_bytes([5, 1, 0])
+    match move try std.sys.SocketAddr.parse_ip(host, port) {
+        .Ok(addr) => match addr.ip() {
+            .V4(ip) => {
+                out.push_byte(1)
+                out.push_bytes(ip.octets())
+            }
+            .V6(ip) => {
+                out.push_byte(4)
+                out.push_u64_be(ip.hi)
+                out.push_u64_be(ip.lo)
+            }
+        },
+        .Err(_) => {
+            if host.len() > 255 { fail .ProxyHostTooLong { len: host.len() } }
+            out.push_byte(3)
+            out.push_byte(host.len().to_u8())
+            out.push_str(host)
+        }
+    }
+    out.push_u16_be(port)
+    send_exact(fd, mut slot, out, deadline)?
+
+    reply.clear()
+    read_exact(fd, mut slot, mut reply, 4, deadline)?
+    if reply.view_of()[0] != 5 { fail .ProxyReply }
+    let code = reply.view_of()[1]
+    if code != 0 { fail .ProxyRefused { code } }
+    // The bound address and port that follow are not used.
+    let rest: u64 = match reply.view_of()[3] {
+        1 => 6,
+        4 => 18,
+        3 => {
+            read_exact(fd, mut slot, mut reply, 1, deadline)?
+            reply.view_of()[4].to_u64() + 2
+        }
+        _ => fail .ProxyReply,
+    }
+    read_exact(fd, mut slot, mut reply, rest, deadline)?
+}

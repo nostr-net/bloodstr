@@ -1,0 +1,23 @@
+namespace nostr
+
+test "a tag letter is one byte" { assert std.mem.size_of<TagLetter>() == 1 && std.mem.align_of<TagLetter>() == 1 }
+
+test "letters from text" {
+    assert TagLetter.parse("a")? == TagLetter.A
+    assert TagLetter.parse("p")? == TagLetter.P
+    assert TagLetter.parse("P")? == TagLetter.UPPER_P
+    assert TagLetter.parse("Z")?.to_byte() == 'Z'
+    assert "${TagLetter.P}" == "p"
+}
+
+test "text that is no letter is refused" {
+    for text in ["", "ab", "é", "1", "_", " ", "#"] {
+        assert TagLetter.of(text) == .None
+        assert (try TagLetter.parse(text)) is .Err(e) && e == .InvalidTag { name: text.clone() }
+    }
+}
+
+test "letters order alphabetically, lowercase first" {
+    assert TagLetter.A < TagLetter.UPPER_A
+    assert TagLetter.UPPER_A < TagLetter.parse("b")?
+}

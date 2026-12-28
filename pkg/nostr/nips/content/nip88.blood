@@ -1,0 +1,101 @@
+/// NIP-88: polls and votes.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/88.md>
+namespace nostr.nip88
+
+/// A question with choices (kind 1068).
+@derive(Eq, Show)
+pub struct Poll {
+    pub question: str
+    pub type: Poll.Type = .SingleChoice
+    pub choices: Vec<Poll.Choice> = []
+    /// Where voters are asked to publish.
+    pub relays: Vec<nostr.RelayUrl> = []
+    /// When voting closes; never if absent.
+    pub ends_at: Option<nostr.Timestamp> = .None
+}
+
+/// Whether a voter picks one choice or several.
+@derive(Copy, Eq, Hash)
+pub enum Poll.Type { SingleChoice, MultipleChoice }
+
+@derive(Eq, Hash, Show)
+pub struct Poll.Choice {
+    /// What a vote names: alphanumeric.
+    pub id: str
+    pub label: str
+}
+
+pub fn Poll.Type.parse(text: str) -> Poll.Type fails { nostr.Error } {
+    match text {
+        "singlechoice" => .SingleChoice
+        "multiplechoice" => .MultipleChoice
+        _ => fail nostr.Error.InvalidTag { name: "polltype" }
+    }
+}
+
+pub fn Poll.Type.as_str(t: Poll.Type) -> view str {
+    match t { .SingleChoice => "singlechoice", .MultipleChoice => "multiplechoice" }
+}
+
+impl Show for Poll.Type { fn show(x: Poll.Type, mut s: str) { s.push(x.as_str()) } }
+
+pub fn Poll.to_draft(p: Poll) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["polltype", p.type.as_str()])
+    for choice in p.choices { tags.push_row(["option", choice.id, choice.label]) }
+    for relay in p.relays { tags.push_row(["relay", relay.as_str()]) }
+    if p.ends_at is .Some(at) {
+        let time = "${at.secs}"
+        tags.push_row(["endsAt", time])
+    }
+    nostr.Draft { kind: .Poll, content: p.question.clone(), tags }
+}
+
+/// Reads a poll; tags that do not parse are skipped, and an unknown type means a single choice.
+pub fn Poll.parse(event: nostr.Event) -> Poll fails { nostr.Error } {
+    if event.kind != .Poll { fail nostr.Error.WrongKind { expected: .Poll, found: event.kind } }
+    let poll = Poll { question: event.content.clone() }
+    if event.tags.value("polltype") is .Some(text) { poll.type = (try Poll.Type.parse(text)).ok() ?? .SingleChoice }
+    if event.tags.find("endsAt") is .Some(tag) { poll.ends_at = (try tag.timestamp(1)).ok() }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        match tag.name() {
+            "option" => if tag.get(2) is .Some(label) {
+                poll.choices.push(Poll.Choice { id: (tag.value() ?? "").to_owned(), label: label.to_owned() })
+            }
+            "relay" => if (try tag.relay_url(1)) is .Ok(relay) { poll.relays.push(relay.clone()) }
+            _ => {}
+        }
+    }
+    poll
+}
+
+/// A vote (kind 1018). A single-choice poll counts the first choice only; a multiple-choice one
+/// counts each ID once.
+@derive(Eq, Show)
+pub struct Response {
+    pub poll: nostr.EventId
+    /// The IDs of the chosen options.
+    pub choices: Vec<str>
+}
+
+pub fn Response.to_draft(r: Response) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push(r.poll)
+    for choice in r.choices { tags.push_row(["response", choice]) }
+    nostr.Draft { kind: .PollResponse, tags }
+}
+
+pub fn Response.parse(event: nostr.Event) -> Response fails { nostr.Error } {
+    if event.kind != .PollResponse { fail nostr.Error.WrongKind { expected: .PollResponse, found: event.kind } }
+    let .Some(target) = event.tags.find("e") else { fail nostr.Error.MissingTag { name: "e" } }
+    let poll = target.event_id(1) catch { _ => fail nostr.Error.InvalidTag { name: "e" } }
+    let choices: Vec<str> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "response" { continue }
+        if tag.value() is .Some(id) { choices.push(id.to_owned()) }
+    }
+    Response { poll, choices }
+}

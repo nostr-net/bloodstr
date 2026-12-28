@@ -1,0 +1,106 @@
+namespace nostr.nip94
+
+priv const HASH: str = "1aea8e98e0e5d969b7124f553b88dfae47d1f00472ea8c0dbf4ac4577d39ef02"
+priv const THUMB_HASH: str = "2aea8e98e0e5d969b7124f553b88dfae47d1f00472ea8c0dbf4ac4577d39ef02"
+priv const URL: str = "https://image.nostr.build/99a95fcb4b7a2591ad32467032c52a62d90a204d3b176bc2459ad7427a3f2b89.jpg"
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+priv fn example() -> File fails { nostr.Error } {
+    File {
+        url: nostr.Url.parse(URL)?,
+        mime_type: "image/jpeg",
+        hash: nostr.Sha256Hash.from_hex(HASH)?,
+        original_hash: .Some(nostr.Sha256Hash.from_hex(HASH)?),
+        dimensions: .Some(nostr.image.Dimensions { width: 640, height: 640 }),
+        torrent_infohash: .Some("abc123"),
+        thumbnail: .Some(Preview { url: nostr.Url.parse("https://image.nostr.build/thumb.jpg")?, hash: .Some(nostr.Sha256Hash.from_hex(THUMB_HASH)?) }),
+        summary: .Some("example summary"),
+        alt: .Some("example alt"),
+        fallbacks: [nostr.Url.parse("https://fallback.example.com/file.jpg")?],
+        service: .Some("nip96"),
+    }
+}
+
+test "metadata reads from tags in any order" {
+    let tags = nostr.Tags.from_rows([
+        ["dim", "640x640"], ["x", HASH], ["url", URL], ["m", "image/jpeg"], ["ox", HASH], ["i", "abc123"],
+        ["thumb", "https://image.nostr.build/thumb.jpg", THUMB_HASH], ["summary", "example summary"], ["alt", "example alt"],
+        ["fallback", "https://fallback.example.com/file.jpg"], ["service", "nip96"],
+    ])?
+    assert File.from_tags(tags)? == example()?
+}
+
+test "a file metadata event is written in the NIP's tag order with the caption as content" {
+    let file = example()?
+    file.description = "about"
+    file.size = .Some(42)
+    file.magnet = .Some("magnet:?xt=urn:btih:1")
+    file.blurhash = .Some("LEHV6nWB2yk8")
+    file.image = .Some(Preview { url: nostr.Url.parse("https://image.nostr.build/preview.jpg")? })
+    let draft = file.to_draft()
+    assert draft.kind == .FileMetadata
+    assert draft.content == "about"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["url", URL], ["m", "image/jpeg"], ["x", HASH], ["ox", HASH], ["size", "42"], ["dim", "640x640"],
+        ["magnet", "magnet:?xt=urn:btih:1"], ["i", "abc123"], ["blurhash", "LEHV6nWB2yk8"],
+        ["thumb", "https://image.nostr.build/thumb.jpg", THUMB_HASH], ["image", "https://image.nostr.build/preview.jpg"],
+        ["summary", "example summary"], ["alt", "example alt"], ["fallback", "https://fallback.example.com/file.jpg"], ["service", "nip96"],
+    ])?
+    assert File.parse(event_of(draft))? == file
+}
+
+test "a URL, a MIME type and a hash are required" {
+    let no_url = nostr.Tags.from_rows([["x", HASH], ["m", "image/jpeg"]])?
+    assert (try File.from_tags(no_url)) is .Err(.MissingTag { .. })
+    let no_mime = nostr.Tags.from_rows([["x", HASH], ["url", URL]])?
+    assert (try File.from_tags(no_mime)) is .Err(.MissingTag { .. })
+    let no_hash = nostr.Tags.from_rows([["url", URL], ["m", "image/jpeg"]])?
+    assert (try File.from_tags(no_hash)) is .Err(.MissingTag { .. })
+    let bad_hash = nostr.Tags.from_rows([["url", URL], ["m", "image/jpeg"], ["x", "00"]])?
+    assert (try File.from_tags(bad_hash)) is .Err(.InvalidTag { .. })
+}
+
+test "optional tags that do not parse are skipped" {
+    let tags = nostr.Tags.from_rows([
+        ["url", URL], ["m", "image/jpeg"], ["x", HASH], ["ox", "00"], ["size", "big"], ["dim", "640"], ["thumb", "no url"],
+        ["image", "https://e.com/i.jpg", "00"],
+    ])?
+    assert File.from_tags(tags)? == File {
+        url: nostr.Url.parse(URL)?,
+        mime_type: "image/jpeg",
+        hash: nostr.Sha256Hash.from_hex(HASH)?,
+        image: .Some(Preview { url: nostr.Url.parse("https://e.com/i.jpg")? }),
+    }
+}
+
+test "any file survives the round trip" {
+    let words = ["", "a", "two words"]
+    let url = nostr.Url.parse(URL)?
+    let hash = nostr.Sha256Hash.from_hex(HASH)?
+    verify.property(name: "nip94_round_trip", trials: 100) { mut t =>
+        let file = File { url: url.clone(), mime_type: words[t.pick(3)].clone(), hash, description: words[t.pick(3)].clone() }
+        if t.pick(2) == 1 { file.original_hash = .Some(hash) }
+        if t.pick(2) == 1 { file.size = .Some(t.uint_span(0, 1_000_000)) }
+        if t.pick(2) == 1 { file.dimensions = .Some(nostr.image.Dimensions { width: t.uint_span(0, 9999), height: t.uint_span(0, 9999) }) }
+        if t.pick(2) == 1 { file.magnet = .Some(words[t.pick(3)].clone()) }
+        if t.pick(2) == 1 { file.thumbnail = .Some(Preview { url: url.clone() }) }
+        if t.pick(2) == 1 { file.image = .Some(Preview { url: url.clone(), hash: .Some(hash) }) }
+        if t.pick(2) == 1 { file.service = .Some(words[t.pick(3)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { file.fallbacks.push(url.clone()) }
+        match try File.parse(event_of(file.to_draft())) {
+            .Ok(back) => back == file
+            .Err(_) => false
+        }
+    }
+}

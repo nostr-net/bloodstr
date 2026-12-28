@@ -1,0 +1,106 @@
+namespace nostr.nip98
+
+const LOWERCASE: str = "nostr eyJpZCI6ImZlOTY0ZTc1ODkwMzM2MGYyOGQ4NDI0ZDA5MmRhODQ5NGVkMjA3Y2JhODIzMTEwYmUzYTU3ZGZlNGI1Nzg3MzQiLCJwdWJrZXkiOiI2M2ZlNjMxOGRjNTg1ODNjZmUxNjgxMGY4NmRkMDllMThiZmQ3NmFhYmMyNGEwMDgxY2UyODU2ZjMzMDUwNGVkIiwiY29udGVudCI6IiIsImtpbmQiOjI3MjM1LCJjcmVhdGVkX2F0IjoxNjgyMzI3ODUyLCJ0YWdzIjpbWyJ1IiwiaHR0cHM6Ly9hcGkuc25vcnQuc29jaWFsL2FwaS92MS9uNXNwL2xpc3QiXSxbIm1ldGhvZCIsIkdFVCJdXSwic2lnIjoiNWVkOWQ4ZWM5NThiYzg1NGY5OTdiZGMyNGFjMzM3ZDAwNWFmMzcyMzI0NzQ3ZWZlNGEwMGUyNGY0YzMwNDM3ZmY0ZGQ4MzA4Njg0YmVkNDY3ZDlkNmJlM2U1YTUxN2JiNDNiMTczMmNjN2QzMzk0OWEzYWFmODY3MDVjMjIxODQifQ=="
+const WRONG_KIND: str = "Nostr eyJpZCI6ImZlOTY0ZTc1ODkwMzM2MGYyOGQ4NDI0ZDA5MmRhODQ5NGVkMjA3Y2JhODIzMTEwYmUzYTU3ZGZlNGI1Nzg3MzQiLCJwdWJrZXkiOiI2M2ZlNjMxOGRjNTg1ODNjZmUxNjgxMGY4NmRkMDllMThiZmQ3NmFhYmMyNGEwMDgxY2UyODU2ZjMzMDUwNGVkIiwiY29udGVudCI6IiIsImtpbmQiOjEsImNyZWF0ZWRfYXQiOjE2ODIzMjc4NTIsInRhZ3MiOltbInUiLCJodHRwczovL2FwaS5zbm9ydC5zb2NpYWwvYXBpL3YxL241c3AvbGlzdCJdLFsibWV0aG9kIiwiR0VUIl1dLCJzaWciOiI1ZWQ5ZDhlYzk1OGJjODU0Zjk5N2JkYzI0YWMzMzdkMDA1YWYzNzIzMjQ3NDdlZmU0YTAwZTI0ZjRjMzA0MzdmZjRkZDgzMDg2ODRiZWQ0NjdkOWQ2YmUzZTVhNTE3YmI0M2IxNzMyY2M3ZDMzOTQ5YTNhYWY4NjcwNWMyMjE4NCJ9"
+const SNORT: str = "Nostr eyJpZCI6ImZlOTY0ZTc1ODkwMzM2MGYyOGQ4NDI0ZDA5MmRhODQ5NGVkMjA3Y2JhODIzMTEwYmUzYTU3ZGZlNGI1Nzg3MzQiLCJwdWJrZXkiOiI2M2ZlNjMxOGRjNTg1ODNjZmUxNjgxMGY4NmRkMDllMThiZmQ3NmFhYmMyNGEwMDgxY2UyODU2ZjMzMDUwNGVkIiwiY29udGVudCI6IiIsImtpbmQiOjI3MjM1LCJjcmVhdGVkX2F0IjoxNjgyMzI3ODUyLCJ0YWdzIjpbWyJ1IiwiaHR0cHM6Ly9hcGkuc25vcnQuc29jaWFsL2FwaS92MS9uNXNwL2xpc3QiXSxbIm1ldGhvZCIsIkdFVCJdXSwic2lnIjoiNWVkOWQ4ZWM5NThiYzg1NGY5OTdiZGMyNGFjMzM3ZDAwNWFmMzcyMzI0NzQ3ZWZlNGEwMGUyNGY0YzMwNDM3ZmY0ZGQ4MzA4Njg0YmVkNDY3ZDlkNmJlM2U1YTUxN2JiNDNiMTczMmNjN2QzMzk0OWEzYWFmODY3MDVjMjIxODQifQ=="
+const VALID: str = "Nostr eyJpZCI6IjEyYjQ2YmUwMDg5MjI3OWU3YmJhYThlYTg5ODA5ZWNiMWYyYzk5MmY1ZDk0ZWRmMmNkYmQ2Y2JhNmVlMzBjMDMiLCJwdWJrZXkiOiJhYTRmYzg2NjVmNTY5NmUzM2RiN2UxYTU3MmUzYjBmNWIzZDYxNTgzN2IwZjM2MmRjYjFjODA2OGIwOThjN2I0IiwiY3JlYXRlZF9hdCI6MTc0MjQ2MjYwNSwia2luZCI6MjcyMzUsInRhZ3MiOltbInUiLCJodHRwczovL2V4YW1wbGUuY29tLyJdLFsibWV0aG9kIiwiR0VUIl1dLCJjb250ZW50IjoiIiwic2lnIjoiZWEzNGU3NDA3ZGQ2OTFjNDJhYzY3ZjQ3YTMwYjBmMDEwZTFiYWYwMjM3MjhiNzI4OGFlYzA0Zjg3MzMyYmZlYTRhZjJkNDdiNTJiMjhkNGMxMGMwOWY3NmNiZGFhNWZjMTE0OTNiOTlkZTU2NDhmMzlhM2JkYzMwYjQxMTNjNjMifQ=="
+const HASH: str = "12f8ff0f5f6f023a4ae796a5f5f6d9030434bf2b9bb7a2f4f0f0f971b3e5d79f"
+
+priv fn url(text: str) -> nostr.Url fails { nostr.Error } { nostr.Url.parse(text)? }
+
+priv fn request(at: str, method: Method) -> Request fails { nostr.Error } { Request { url: url(at)?, method } }
+
+/// The refusal of `header` for a `method` request of `at` received at `now`; `.None` if accepted.
+priv fn refusal(header: str, at: str, method: Method, now: u64) -> Option<Error> fails { nostr.Error } {
+    match try request(at, method)?.verify(header, nostr.Timestamp.from_secs(now)) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "the draft names URL, method and body hash" {
+    let draft = Request { url: url("https://example.com/")?, method: .Post, payload: .Some(nostr.Sha256Hash.from_hex(HASH)?) }.to_draft()
+    assert draft.kind == .HttpAuth
+    assert draft.content.is_empty()
+    assert draft.tags == nostr.Tags.from_rows([["u", "https://example.com/"], ["method", "POST"], ["payload", HASH]])?
+    assert request("https://example.com/", .Delete)?.to_draft().tags.len() == 2
+}
+
+test "a header that is not a Nostr authorization is refused" {
+    for header in ["", "Test Nostr", "Nostr", "Nostr ", LOWERCASE, "Nostr !!!"] {
+        assert refusal(header, "https://example.com/", .Get, 0)? == .Some(.MalformedHeader)
+    }
+}
+
+test "an oversized event is refused before decoding" {
+    let header = "Nostr ${std.text.repeat("A", MAX_ENCODED_EVENT_SIZE + 1)}"
+    assert refusal(header, "https://example.com/", .Get, 0)? == .Some(.TooLarge)
+}
+
+test "an event of the largest size reaches the JSON parser" {
+    let spaces = std.text.repeat(" ", MAX_EVENT_SIZE)
+    let header = "Nostr ${std.enc.base64_str(std.bytes.of_str(spaces), .Standard)}"
+    let .Some(.InvalidEvent { .. }) = refusal(header, "https://example.com/", .Get, 0)? else { assert false }
+}
+
+test "another kind, URL or method is refused" {
+    assert refusal(WRONG_KIND, "https://example.com/", .Get, 1682327852)? == .Some(.WrongKind { found: .TextNote })
+    assert refusal(SNORT, "https://example.com/", .Get, 1682327852)? == .Some(.UrlMismatch)
+    assert refusal(SNORT, "https://api.snort.social/api/v1/n5sp/list", .Post, 1682327852)? == .Some(.MethodMismatch)
+}
+
+test "an old authorization is refused" {
+    let at = "https://api.snort.social/api/v1/n5sp/list"
+    assert refusal(SNORT, at, .Get, 1777777777)? == .Some(.Stale { created_at: nostr.Timestamp.from_secs(1682327852) })
+    assert refusal(SNORT, at, .Get, 1682327852 - 31)? == .Some(.Stale { created_at: nostr.Timestamp.from_secs(1682327852) })
+}
+
+test "a valid authorization names its signer" {
+    let public_key = nostr.PublicKey.from_hex("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")?
+    assert request("https://example.com", .Get)?.verify(VALID, nostr.Timestamp.from_secs(1742462605))? == public_key
+}
+
+test "a signed authorization covers the request body" {
+    provide { std.sys.Host } {
+        let sent = Request { url: url("https://example.com/api")?, method: .Post, payload: .Some(nostr.Sha256Hash.digest(std.bytes.of_str("{}"))) }
+        let other = Request { url: url("https://example.com/api")?, method: .Post, payload: .Some(nostr.Sha256Hash.digest(std.bytes.of_str("[]"))) }
+        let bare = request("https://example.com/api", .Post)?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let author = nostr.Signer.public_key()?
+            let header = sent.authorization()?
+            let now = nostr.Timestamp.now()
+            assert sent.verify(header, now)? == author
+            assert (try other.verify(header, now)) is .Err(.PayloadMismatch)
+            assert bare.verify(header, now)? == author
+        }
+    }
+}
+
+test "a changed event is refused" {
+    provide { std.sys.Host } {
+        let sent = request("https://example.com/", .Get)?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let event = nostr.Signer.sign(sent.to_draft())?
+            event.content = "changed"
+            let header = "Nostr ${std.enc.base64_str(std.bytes.of_str(std.json.encode(event)), .Standard)}"
+            assert (try sent.verify(header, event.created_at)) is .Err(.Unverified { .. })
+        }
+    }
+}
+
+test "every method and body signs a header that verifies" {
+    provide { std.sys.Host } {
+        let address = url("https://example.com/path?q=a%20b&r=1")?
+        provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+            let author = nostr.Signer.public_key()?
+            let methods: [Method; 6] = [.Get, .Head, .Post, .Put, .Patch, .Delete]
+            for method in methods {
+                for body in ["", "{}", "\u{1}ünïcode"] {
+                    let payload: Option<nostr.Sha256Hash> = if body.is_empty() { .None } else { .Some(nostr.Sha256Hash.digest(std.bytes.of_str(body))) }
+                    let sent = Request { url: address.clone(), method, payload }
+                    assert sent.verify(sent.authorization()?, nostr.Timestamp.now())? == author
+                }
+            }
+        }
+    }
+}

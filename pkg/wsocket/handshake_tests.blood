@@ -1,0 +1,114 @@
+namespace wsocket;
+
+priv fn text(bytes: std.bytes.Bytes) -> str {
+    std.bytes.to_str(bytes.view_of()) ?? ""
+}
+
+test "RFC 6455 accept key" {
+    assert accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "the upgrade request names the generated headers first and lowercases the caller's" {
+    let request = build_request("relay.example.com", "/", "dGhlIHNhbXBsZSBub25jZQ==", [("User-Agent", "nostr-sdk/0.1")])?
+    assert text(request.bytes) == "GET / HTTP/1.1\r\nHost: relay.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nuser-agent: nostr-sdk/0.1\r\n\r\n"
+}
+
+test "a caller header replaces the generated one" {
+    let request = build_request("a", "/p?q=1", "k", [("host", "other")])?
+    assert text(request.bytes).starts_with("GET /p?q=1 HTTP/1.1\r\nHost: other\r\nConnection: Upgrade\r\n")
+    assert !text(request.bytes).contains("host: other")
+}
+
+test "header injection is refused" {
+    assert (try build_request("a", "/", "k", [("x", "1\r\ny: 2")])) is .Err(.InvalidHeader { .. })
+    assert (try build_request("a", "/", "k", [("x y", "1")])) is .Err(.InvalidHeader { .. })
+}
+
+test "URL to target" {
+    let plain = parse_target(std.url.parse("ws://LocalHost:80/")?)?
+    assert !plain.secure && plain.host == "localhost" && plain.port == 80
+    assert plain.authority == "localhost" && plain.resource == "/"
+    let secure = parse_target(std.url.parse("wss://user:pw@[::1]:4848/a/b?c=d#e")?)?
+    assert secure.secure && secure.host == "::1" && secure.port == 4848
+    assert secure.authority == "[::1]:4848" && secure.resource == "/a/b?c=d"
+    assert (try parse_target(std.url.parse("https://example.com")?)) is .Err(.UnsupportedScheme { .. })
+}
+
+priv fn response(status: str, extra: str) -> str {
+    "HTTP/1.1 $status\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n$extra\r\n"
+}
+
+test "response checks" {
+    let key = "dGhlIHNhbXBsZSBub25jZQ=="
+    let request = build_request("a", "/", key, [])?
+    let accept = "Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"
+    assert (try check_response(response("101 Switching Protocols", accept), request)) is .Ok
+    assert (try check_response(response("403 Forbidden", accept), request)) is .Err(.Status { status: 403 })
+    assert (try check_response(response("101 x", "Sec-WebSocket-Accept: nope\r\n"), request)) is .Err(.AcceptMismatch)
+    assert (try check_response("HTTP/1.1 101 x\r\n$accept\r\n", request)) is .Err(.MissingHeader { name: "Upgrade" })
+    assert (try check_response(response("101 x", "${accept}Sec-WebSocket-Protocol: chat\r\n"), request)) is .Err(.Subprotocol)
+    assert (try check_response("garbage\r\n\r\n", request)) is .Err(.MalformedHead)
+}
+
+test "server answers a browser style request" {
+    let request = "GET /chat HTTP/1.1\r\nHost: server.example.com\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    assert server_response(request)? == "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+}
+
+test "upgrade request detection" {
+    let good = [
+        ("connection", "Upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-version", "13"),
+        ("sec-websocket-key", "k"),
+    ]
+    assert is_upgrade_request("GET", good)
+    assert !is_upgrade_request("POST", good)
+    assert !is_upgrade_request("GET", good[..3])
+    assert !is_upgrade_request("GET", good[1..])
+    assert (try server_response("GET / HTTP/1.0\r\n\r\n")) is .Err(.HttpVersion)
+    assert (try server_response("POST / HTTP/1.1\r\n\r\n")) is .Err(.Method)
+}
+
+test "a host or target that would break the request is refused" {
+    for (host, target) in [("a\r\nx: 1", "/"), ("a", "/ HTTP/1.1"), ("a", "/\nb"), ("a b", "/")] {
+        assert (try build_request(host, target, "k", [])) is .Err(.InvalidUrl)
+    }
+}
+
+test "a head with too many header lines is refused" {
+    let head = std.bytes.Bytes.new()
+    head.push_str("GET / HTTP/1.1\r\n")
+    for _ in 0..124 {
+        head.push_str("a: b\r\n")
+    }
+    head.push_str("\r\n")
+    assert (try parse_head(head.view_of())) is .Ok
+    head.truncate(head.len() - 2)
+    head.push_str("a: b\r\n\r\n")
+    assert (try parse_head(head.view_of())) is .Err(.TooManyHeaders)
+}
+
+test "an upgrade request arriving in pieces is answered once it is whole" {
+    let request = "GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let bytes = std.bytes.of_str(request)
+    assert upgrade_response(bytes.view_of()[..bytes.len() - 1])? is .None
+    assert upgrade_response(bytes.view_of(), bytes.len() - 1)? is .Some(_)
+    bytes.push_byte('x')
+    assert (try upgrade_response(bytes.view_of())) is .Err(.EarlyData)
+    let long: Vec<u8> = Vec.filled(MAX_HEAD + 1, 'a')
+    assert (try upgrade_response(long)) is .Err(.HeadTooLarge)
+}
+
+test "a request head is read for servers that answer more than upgrades" {
+    let request = std.bytes.of_str("GET /?q=1 HTTP/1.1\r\nHost: relay.test\r\nAccept: application/nostr+json\r\n\r\nrest")
+    assert RequestHead.read(request.view_of()[..20])? is .None
+    let .Some(head) = RequestHead.read(request.view_of(), 20)? else {
+        std.test.fail_msg("no head")
+        return
+    }
+    assert head.method == "GET" && head.target == "/?q=1"
+    assert head.header("accept") == .Some("application/nostr+json")
+    assert head.header("Origin") is .None
+    assert (try RequestHead.read(std.bytes.of_str("GET /\r\n\r\n").view_of())) is .Err(.MalformedHead)
+}

@@ -1,0 +1,105 @@
+namespace nostr.nip05
+
+const NAMES_JSON: str = r#"{
+            "names": {
+              "yuki": "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272",
+              "_": "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272"
+            }
+          }"#
+const PROFILE_JSON: str = r#"{
+  "names": {
+    "nostr-tool-test-user": "94a9eb13c37b3c1519169a426d383c51530f4fe8f693c62f32b321adfdd4ec7f",
+    "robosatsob": "3b57518d02e6acfd5eb7198530b2e351e5a52278fb2499d14b66db2b5791c512",
+    "0xtr": "b2d670de53b27691c0c3400225b65c35a26d06093bcc41f48ffc71e0907f9d4a",
+    "_": "b2d670de53b27691c0c3400225b65c35a26d06093bcc41f48ffc71e0907f9d4a"
+  },
+  "relays": {
+    "b2d670de53b27691c0c3400225b65c35a26d06093bcc41f48ffc71e0907f9d4a": [ "wss://nostr.oxtr.dev", "wss://relay.damus.io", "wss://relay.nostr.band" ]
+  }
+}"#
+const YUKI: str = "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272"
+const OTHER: str = "b2d670de53b27691c0c3400225b65c35a26d06093bcc41f48ffc71e0907f9d4a"
+
+test "a bare domain is the root identifier" {
+    for text in ["_@yukikishimoto.com", "yukikishimoto.com"] {
+        let id = Identifier.parse(text)?
+        assert "${id.url()}" == "https://yukikishimoto.com/.well-known/nostr.json?name=_"
+        assert id.name() == "_"
+        assert id.profile(NAMES_JSON)?.public_key == nostr.PublicKey.from_hex(YUKI)?
+    }
+}
+
+test "a profile lists the key and its relays" {
+    let profile = Identifier.parse("0xtr@oxtr.dev")?.profile(PROFILE_JSON)?
+    assert profile == Profile {
+        public_key: nostr.PublicKey.from_hex(OTHER)?,
+        relays: [
+            nostr.RelayUrl.parse("wss://nostr.oxtr.dev")?,
+            nostr.RelayUrl.parse("wss://relay.damus.io")?,
+            nostr.RelayUrl.parse("wss://relay.nostr.band")?,
+        ],
+    }
+}
+
+test "a relay list with a bad entry counts as empty" {
+    let json = "{\"names\":{\"a\":\"$YUKI\"},\"relays\":{\"$YUKI\":[\"wss://a.example\",\"http://b.example\"]},\"nip46\":{\"$YUKI\":[\"wss://c.example\"]}}"
+    let profile = Identifier.parse("a@example.com")?.profile(json)?
+    assert profile.relays.is_empty()
+    assert profile.nip46_relays == [nostr.RelayUrl.parse("wss://c.example")?]
+}
+
+test "the signer relays of a NIP-46 announcement are read" {
+    let json = "{\"names\":{\"_\":\"$YUKI\"},\"nip46\":{\"relays\":[\"wss://c.example\"],\"nostrconnect_url\":\"https://x.example/<nostrconnect>\"}}"
+    assert Identifier.parse("example.com")?.profile(json)?.nip46_relays == [nostr.RelayUrl.parse("wss://c.example")?]
+}
+
+test "a document without the name or with broken JSON is refused" {
+    let id = Identifier.parse("a@example.com")?
+    assert (try id.profile("[]")) is .Err(.NotListed)
+    assert (try id.profile(NAMES_JSON)) is .Err(.NotListed)
+    assert (try id.profile("{\"names\":{\"a\":\"npub\"}}")) is .Err(.NotListed)
+    assert (try id.profile("{")) is .Err(.InvalidDocument { .. })
+}
+
+priv fn accepts(text: str) -> bool { (try Identifier.parse(text)).is_ok() }
+
+test "only a local part and a host name make an identifier" {
+    assert accepts("alice@example.com")
+    assert accepts("yuki@sub.example.com")
+    assert accepts("alice-1_x@example.com")
+    assert accepts("john.doe@example.com")
+    assert !accepts("@example.com")
+    assert !accepts("bad name@example.com")
+    assert !accepts("bad/slash@example.com")
+    assert !accepts("bad@name@example.com")
+    assert !accepts("üñí@example.com")
+    assert !accepts("yuki@")
+    assert !accepts("yuki@example.com:8443")
+    assert !accepts("yuki@127.0.0.1")
+    assert !accepts("yuki@example.com/path")
+    assert !accepts("yuki@example.com?name=x")
+    assert !accepts("yuki@example.com#fragment")
+    assert !accepts("yuki@ex%ample.com")
+    assert !accepts("yuki@-example.com")
+    assert !accepts("alice@trusted.example/uploads/attacker.json#")
+    assert !accepts("alice@127.0.0.1:8443/internal/api?action=1#")
+    assert !accepts("alice@victim.example@evil.example")
+}
+
+test "the URL is always the well-known one" {
+    let id = Identifier.parse("alice@example.com")?
+    assert "${id.url()}" == "https://example.com/.well-known/nostr.json?name=alice"
+    assert id.domain() == "example.com"
+    assert "$id" == "alice@example.com"
+}
+
+test "any identifier that is shown parses back" {
+    verify.property(name: "nip05_round_trip", trials: 200) { mut t =>
+        let name = "a${t.uint_span(0, 999)}_.-"
+        let domain = "d${t.uint_span(0, 999)}.example"
+        match try Identifier.parse("$name@$domain") {
+            .Ok(id) => (try Identifier.parse("$id")) is .Ok(back) && back == id
+            .Err(_) => false
+        }
+    }
+}

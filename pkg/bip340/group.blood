@@ -1,0 +1,335 @@
+// The group y^2 = x^3 + 7.
+//
+// Secret scalars use homogeneous projective points with the complete formulas of Renes,
+// Costello and Batina (2015, algorithms 7 to 9), which have no exceptional cases, so the
+// instruction flow is fixed. Verification uses Jacobian points, which are faster but branch.
+//
+// Kernel: ecmult_gen scans a comb of precomputed multiples of G; ecmult_verify splits both scalars with the curve's endomorphism and interleaves their wNAF digits.
+// Reference: pkg/bip340/group.blood#ecmult_secret
+// Test: pkg/bip340/math_tests.blood#scalar multiplications agree with each other
+namespace bip340
+
+// An affine point; never the point at infinity.
+@derive(Copy)
+priv struct Ge {
+    x: Fe
+    y: Fe
+}
+
+// Homogeneous projective: (X/Z, Y/Z); infinity is (0, 1, 0).
+@derive(Copy)
+priv struct Proj {
+    x: Fe
+    y: Fe
+    z: Fe
+}
+
+priv const PROJ_INFINITY: Proj = Proj { x: FE_ZERO, y: FE_ONE, z: FE_ZERO }
+
+priv fn proj_add(p: Proj, q: Proj) -> Proj {
+    let t0 = fe_mul(p.x, q.x)
+    let t1 = fe_mul(p.y, q.y)
+    let t2 = fe_mul(p.z, q.z)
+    let t3 = fe_sub(fe_mul(fe_add(p.x, p.y), fe_add(q.x, q.y)), fe_add(t0, t1))
+    let t4 = fe_sub(fe_mul(fe_add(p.y, p.z), fe_add(q.y, q.z)), fe_add(t1, t2))
+    let y = fe_sub(fe_mul(fe_add(p.x, p.z), fe_add(q.x, q.z)), fe_add(t0, t2))
+    proj_add_tail(t0, t1, fe_mul21(t2), t3, t4, fe_mul21(y))
+}
+
+priv fn proj_add_ge(p: Proj, q: Ge) -> Proj {
+    let t0 = fe_mul(p.x, q.x)
+    let t1 = fe_mul(p.y, q.y)
+    let t3 = fe_sub(fe_mul(fe_add(q.x, q.y), fe_add(p.x, p.y)), fe_add(t0, t1))
+    let t4 = fe_add(fe_mul(q.y, p.z), p.y)
+    let y = fe_add(fe_mul(q.x, p.z), p.x)
+    proj_add_tail(t0, t1, fe_mul21(p.z), t3, t4, fe_mul21(y))
+}
+
+priv fn proj_add_tail(xx: Fe, yy: Fe, bzz: Fe, xy: Fe, yz: Fe, bxz: Fe) -> Proj {
+    let xx3 = fe_add(fe_add(xx, xx), xx)
+    let sum = fe_add(yy, bzz)
+    let diff = fe_sub(yy, bzz)
+    Proj {
+        x: fe_sub(fe_mul(xy, diff), fe_mul(yz, bxz)),
+        y: fe_add(fe_mul(diff, sum), fe_mul(bxz, xx3)),
+        z: fe_add(fe_mul(sum, yz), fe_mul(xx3, xy)),
+    }
+}
+
+priv fn proj_double(p: Proj) -> Proj {
+    let yy = fe_sqr(p.y)
+    let yy2 = fe_add(yy, yy)
+    let yy4 = fe_add(yy2, yy2)
+    let yy8 = fe_add(yy4, yy4)
+    let yz = fe_mul(p.y, p.z)
+    let bzz = fe_mul21(fe_sqr(p.z))
+    let diff = fe_sub(yy, fe_add(fe_add(bzz, bzz), bzz))
+    let half_x = fe_mul(diff, fe_mul(p.x, p.y))
+    Proj {
+        x: fe_add(half_x, half_x),
+        y: fe_add(fe_mul(bzz, yy8), fe_mul(diff, fe_add(yy, bzz))),
+        z: fe_mul(yz, yy8),
+    }
+}
+
+priv fn proj_select(mask: u64, a: Proj, b: Proj) -> Proj {
+    Proj { x: fe_select(mask, a.x, b.x), y: fe_select(mask, a.y, b.y), z: fe_select(mask, a.z, b.z) }
+}
+
+// Affine form of a point that is not infinity.
+priv fn proj_to_ge(p: Proj) -> Ge {
+    let zi = fe_inv(p.z)
+    Ge { x: fe_mul(p.x, zi), y: fe_mul(p.y, zi) }
+}
+
+priv fn ge_from_row(row: [u64; 8]) -> Ge {
+    Ge {
+        x: Fe { n0: row[0], n1: row[1], n2: row[2], n3: row[3] },
+        y: Fe { n0: row[4], n1: row[5], n2: row[6], n3: row[7] },
+    }
+}
+
+// k * G for a secret k below n: one table entry per 4-bit window, found by scanning the
+// whole window.
+priv fn ecmult_gen(k: [u64; 4]) -> Proj {
+    let r = PROJ_INFINITY
+    for window in 0..64 {
+        let digit = (k[window / 16] >> (4 * (window % 16))) & 15
+        let row: [u64; 8] = G_COMB[window * 15]
+        for j in 1..15 {
+            let mask = ct_mask(ct_is_zero_u64(digit ^ (j + 1)))
+            for i in 0..8 {
+                row[i] ^= mask & (row[i] ^ G_COMB[window * 15 + j][i])
+            }
+        }
+        let sum = proj_add_ge(r, ge_from_row(row))
+        r = proj_select(ct_mask(ct_is_zero_u64(digit)), r, sum)
+    }
+    r
+}
+
+// k * p for a secret k below n, with fixed 4-bit windows and full table scans.
+priv fn ecmult_secret(k: [u64; 4], p: Ge) -> Proj {
+    let table: [Proj; 16] = [PROJ_INFINITY; 16]
+    for i in 1..16 {
+        table[i] = proj_add_ge(table[i - 1], p)
+    }
+    let r = PROJ_INFINITY
+    for n in 0..64 {
+        let window = 63 - n
+        let digit = (k[window / 16] >> (4 * (window % 16))) & 15
+        r = proj_double(proj_double(proj_double(proj_double(r))))
+        let entry = table[0]
+        for j in 1..16 {
+            entry = proj_select(ct_mask(ct_is_zero_u64(digit ^ j)), table[j], entry)
+        }
+        r = proj_add(r, entry)
+    }
+    r
+}
+
+// The point with x coordinate `x` and even y (BIP-340 `lift_x`); false when there is none.
+priv fn lift_x(x: [u8; 32], mut out: Ge) -> bool {
+    let fx = FE_ZERO
+    if !fe_from_bytes(x, mut fx) { return false }
+    let rhs = fe_add(fe_mul(fe_sqr(fx), fx), FE_SEVEN)
+    let y = fe_sqrt_candidate(rhs)
+    if !fe_eq(fe_sqr(y), rhs) { return false }
+    out = Ge { x: fx, y: if y.n0 & 1 == 0 { y } else { fe_neg(y) } }
+    true
+}
+
+// Jacobian: (X/Z^2, Y/Z^3). Variable time.
+@derive(Copy)
+priv struct Gej {
+    x: Fe
+    y: Fe
+    z: Fe
+    infinity: bool
+}
+
+priv const GEJ_INFINITY: Gej = Gej { x: FE_ZERO, y: FE_ZERO, z: FE_ZERO, infinity: true }
+
+priv fn gej_from_ge(p: Ge) -> Gej {
+    Gej { x: p.x, y: p.y, z: FE_ONE, infinity: false }
+}
+
+priv fn gej_double(p: Gej) -> Gej {
+    // The group has odd order, so doubling a finite point never gives infinity.
+    if p.infinity { return p }
+    let a = fe_sqr(p.x)
+    let b = fe_sqr(p.y)
+    let c = fe_sqr(b)
+    let half_d = fe_sub(fe_sub(fe_sqr(fe_add(p.x, b)), a), c)
+    let d = fe_add(half_d, half_d)
+    let e = fe_add(fe_add(a, a), a)
+    let x = fe_sub(fe_sqr(e), fe_add(d, d))
+    let c2 = fe_add(c, c)
+    let c4 = fe_add(c2, c2)
+    let y = fe_sub(fe_mul(e, fe_sub(d, x)), fe_add(c4, c4))
+    let yz = fe_mul(p.y, p.z)
+    Gej { x, y, z: fe_add(yz, yz), infinity: false }
+}
+
+// The shared end of both additions, from the coordinates brought to a common denominator.
+priv fn gej_add_tail(p: Gej, u1: Fe, s1: Fe, h: Fe, s2: Fe, z: Fe) -> Gej {
+    let rr = fe_sub(s2, s1)
+    if fe_is_zero(h) == 1 {
+        return if fe_is_zero(rr) == 1 { gej_double(p) } else { GEJ_INFINITY }
+    }
+    let hh = fe_sqr(h)
+    let hhh = fe_mul(h, hh)
+    let v = fe_mul(u1, hh)
+    let x = fe_sub(fe_sub(fe_sqr(rr), hhh), fe_add(v, v))
+    let y = fe_sub(fe_mul(rr, fe_sub(v, x)), fe_mul(s1, hhh))
+    Gej { x, y, z: fe_mul(z, h), infinity: false }
+}
+
+priv fn gej_add_ge(p: Gej, q: Ge) -> Gej {
+    if p.infinity { return gej_from_ge(q) }
+    let zz = fe_sqr(p.z)
+    let u2 = fe_mul(q.x, zz)
+    let s2 = fe_mul(q.y, fe_mul(p.z, zz))
+    gej_add_tail(p, p.x, p.y, fe_sub(u2, p.x), s2, p.z)
+}
+
+priv fn gej_add(p: Gej, q: Gej) -> Gej {
+    if p.infinity { return q }
+    if q.infinity { return p }
+    let pzz = fe_sqr(p.z)
+    let qzz = fe_sqr(q.z)
+    let u1 = fe_mul(p.x, qzz)
+    let u2 = fe_mul(q.x, pzz)
+    let s1 = fe_mul(p.y, fe_mul(q.z, qzz))
+    let s2 = fe_mul(q.y, fe_mul(p.z, pzz))
+    gej_add_tail(p, u1, s1, fe_sub(u2, u1), s2, fe_mul(p.z, q.z))
+}
+
+// lambda * (x, y) = (beta * x, y) for every point of the group.
+priv const BETA: Fe = Fe {
+    n0: 0xC1396C28719501EE,
+    n1: 0x9CF0497512F58995,
+    n2: 0x6E64479EAC3434E9,
+    n3: 0x7AE96A2B657C0710,
+}
+priv const LAMBDA: [u64; 4] = [0xDF02967C1B23BD72, 0x122E22EA20816678, 0xA5261C028812645A, 0x5363AD4CC05C30E0]
+priv const MINUS_B1: [u64; 4] = [0x6F547FA90ABFE4C3, 0xE4437ED6010E8828, 0, 0]
+priv const MINUS_B2: [u64; 4] = [0xD765CDA83DB1562C, 0x8A280AC50774346D, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF]
+priv const GLV_G1: [u64; 4] = [0xE893209A45DBB031, 0x3DAA8A1471E8CA7F, 0xE86C90E49284EB15, 0x3086D221A7D46BCD]
+priv const GLV_G2: [u64; 4] = [0x1571B4AE8AC47F71, 0x221208AC9DF506C6, 0x6F547FA90ABFE4C4, 0xE4437ED6010E8828]
+
+// round(k * g / 2^384).
+priv fn mul_shift_384(k: [u64; 4], g: [u64; 4]) -> [u64; 4] {
+    let t = scalar_mul_wide(k, g)
+    scalar_add([t[6], t[7], 0u64, 0u64], [t[5] >> 63, 0u64, 0u64, 0u64])
+}
+
+// Splits k into r1 + r2 * lambda (mod n) where r1 and r2, taken as signed, have at most
+// 128 bits (the decomposition of libsecp256k1).
+priv fn split_lambda(k: [u64; 4]) -> ([u64; 4], [u64; 4]) {
+    let c1 = scalar_mul(mul_shift_384(k, GLV_G1), MINUS_B1)
+    let c2 = scalar_mul(mul_shift_384(k, GLV_G2), MINUS_B2)
+    let r2 = scalar_add(c1, c2)
+    let r1 = scalar_add(k, scalar_neg(scalar_mul(r2, LAMBDA)))
+    (r1, r2)
+}
+
+// Signed odd digits of a half scalar, least significant first.
+priv struct Wnaf {
+    digits: [i64; 132]
+    len: u64
+}
+
+// Width-`w` non-adjacent form of `k`, a value mod n that is small or close to n. A value
+// close to n is negated and its digits flipped, so at most 130 digits come out.
+priv fn wnaf(k: [u64; 4], w: u64) -> Wnaf {
+    let out = Wnaf { digits: [0i64; 132], len: 0 }
+    let negate = k[3] != 0
+    let v = if negate { scalar_neg(k) } else { k }
+    let lo = v[0]
+    let mid = v[1]
+    let hi = v[2]
+    let window: u64 = 1u64 << w
+    let at: u64 = 0
+    while lo | mid | hi != 0 {
+        if lo & 1 == 1 {
+            let low = lo & (window - 1)
+            let digit: i64 = low.to_i64()
+            if low >= window >> 1 {
+                digit -= window.to_i64()
+                // k - digit clears the window and carries into the bits above it.
+                let (l, c0): (u64, u64) = std.u64.add_carry(lo, window - low, 0)
+                let (m, c1): (u64, u64) = std.u64.add_carry(mid, 0, c0)
+                lo = l
+                mid = m
+                hi = hi.wrapping_add(c1)
+            } else {
+                lo -= low
+            }
+            out.digits[at] = if negate { -digit } else { digit }
+            out.len = at + 1
+        }
+        lo = (lo >> 1) | (mid << 63)
+        mid = (mid >> 1) | (hi << 63)
+        hi = hi >> 1
+        at += 1
+    }
+    out
+}
+
+// Width of the windows over the variable point, and over G whose table is precomputed.
+priv const WINDOW_P: u64 = 5
+priv const WINDOW_G: u64 = 8
+
+priv fn signed_y(p: Ge, digit: i64) -> Ge {
+    if digit < 0 { Ge { x: p.x, y: fe_neg(p.y) } } else { p }
+}
+
+priv fn add_g_digit(r: Gej, digit: i64, lambda: bool) -> Gej {
+    let index = (if digit < 0 { -digit } else { digit }).to_u64() >> 1
+    let p = ge_from_row(G_ODD[index])
+    let q = if lambda { Ge { x: fe_mul(p.x, BETA), y: p.y } } else { p }
+    gej_add_ge(r, signed_y(q, digit))
+}
+
+priv fn add_p_digit(r: Gej, digit: i64, table: [Gej; 8]) -> Gej {
+    let q = table[(if digit < 0 { -digit } else { digit }).to_u64() >> 1]
+    if digit < 0 {
+        gej_add(r, Gej { x: q.x, y: fe_neg(q.y), z: q.z, infinity: q.infinity })
+    } else {
+        gej_add(r, q)
+    }
+}
+
+// a * p + b * G by Strauss interleaving over the four GLV halves. Variable time.
+priv fn ecmult_verify(a: [u64; 4], p: Ge, b: [u64; 4]) -> Gej {
+    let (a1, a2) = split_lambda(a)
+    let (b1, b2) = split_lambda(b)
+    let na1 = wnaf(a1, WINDOW_P)
+    let na2 = wnaf(a2, WINDOW_P)
+    let nb1 = wnaf(b1, WINDOW_G)
+    let nb2 = wnaf(b2, WINDOW_G)
+
+    // Odd multiples p, 3p, .. 15p and their images under lambda.
+    let odd: [Gej; 8] = [gej_from_ge(p); 8]
+    let twice = gej_double(odd[0])
+    for i in 1..8 {
+        odd[i] = gej_add(odd[i - 1], twice)
+    }
+    let lam = odd
+    for i in 0..8 {
+        lam[i].x = fe_mul(lam[i].x, BETA)
+    }
+
+    let bits = std.num.max(std.num.max(na1.len, na2.len), std.num.max(nb1.len, nb2.len))
+    let r = GEJ_INFINITY
+    for n in 0..bits {
+        let i = bits - 1 - n
+        r = gej_double(r)
+        if na1.digits[i] != 0 { r = add_p_digit(r, na1.digits[i], odd) }
+        if na2.digits[i] != 0 { r = add_p_digit(r, na2.digits[i], lam) }
+        if nb1.digits[i] != 0 { r = add_g_digit(r, nb1.digits[i], false) }
+        if nb2.digits[i] != 0 { r = add_g_digit(r, nb2.digits[i], true) }
+    }
+    r
+}

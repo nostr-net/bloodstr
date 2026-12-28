@@ -1,0 +1,601 @@
+/// Moves bytes between a relay's state machine and its connection. With threads each relay has a
+/// task; on a hosted transport the calls that wait step every relay.
+namespace nostr.client
+
+/// Bounds writing one message.
+priv const WRITE_TIMEOUT: u64 = 10_000_000_000
+/// Bounds writing the closing frame.
+priv const CLOSE_TIMEOUT: std.time.Duration = std.time.seconds(1)
+priv const USER_AGENT: str = "bloodstr/0.1.0"
+/// Messages read before the commands and timers get a turn.
+priv const READ_BATCH: u64 = 64
+
+priv linear struct Endpoint {
+    relay: Relay
+    /// Empty without a connection, one with it.
+    conn: Vec<wsocket.Conn>
+    /// The epoch of the relay the connection belongs to.
+    epoch: u64 = 0
+    /// Set while a frame is being written: when it has to be out.
+    writing: Option<u64> = .None
+}
+
+priv fn new_endpoint(client: Hub, link: Link) -> Endpoint {
+    Endpoint { relay: new_relay(link.key, link.url, client.settings.clone()), conn: Vec.new_linear() }
+}
+
+priv fn drop_endpoint(move e: Endpoint) needs { std.sys.Net, std.sys.Poll } {
+    let Endpoint { relay: _, conn, epoch: _, writing: _ } = move e
+    conn.drain_with { move c => c.abort() }
+}
+
+/// What one connection attempt gave.
+priv linear enum Dialed {
+    Open(wsocket.Conn)
+    Refused
+    Failed(str)
+}
+
+priv struct DialPlan {
+    url: nostr.RelayUrl
+    proxy: Option<std.sys.SocketAddr>
+}
+
+priv fn dial_plan(link: Link) -> DialPlan {
+    DialPlan { url: link.url.clone(), proxy: link.proxy.address(link.url) }
+}
+
+/// Asks the admission policy and opens the connection.
+priv fn dial(plan: DialPlan, timeout_ns: Option<u64>) -> Dialed needs { Transport, Admission } {
+    if !Admission.connect(plan.url) { return .Refused }
+    let config = wsocket.Config {
+        headers: [("user-agent", USER_AGENT)],
+        proxy: plan.proxy,
+        handshake_timeout: match timeout_ns { .Some(ns) => .Some(std.time.nanos(ns)), .None => .None },
+    }
+    match move try Transport.connect(plan.url, config) {
+        .Ok(conn) => .Open(move conn)
+        .Err(e) => .Failed("$e")
+    }
+}
+
+priv fn finish_dial(mut e: Endpoint, move dialed: Dialed, now: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, std.Log } {
+    match move dialed {
+        .Open(conn) => {
+            drop_connection(mut e, true)
+            e.conn.push_linear(move conn)
+            e.epoch = e.relay.epoch
+        }
+        .Refused => refused(mut e.relay)
+        .Failed(why) => lost(mut e.relay, why, now, entropy())
+    }
+}
+
+priv fn discard_dial(move dialed: Dialed) needs { std.sys.Net, std.sys.Poll } {
+    match move dialed {
+        .Open(conn) => conn.abort()
+        .Refused => {}
+        .Failed(_) => {}
+    }
+}
+
+priv fn discard_result(move result: (u64, Dialed)) needs { std.sys.Net, std.sys.Poll } {
+    let (_, dialed) = move result
+    discard_dial(move dialed)
+}
+
+priv fn entropy() -> u64 needs { std.sys.Random, std.sys.Clock } {
+    // A failing random source only weakens the jitter and the ping nonces.
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => return std.sys.Clock.now() }
+    std.bytes.load_u64_be(bytes.view_of(), 0)
+}
+
+/// Closes the connection, telling the peer unless `abort`.
+priv fn drop_connection(mut e: Endpoint, abort: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    e.writing = .None
+    let .Ok(conn) = try e.conn.pop_linear() else { return }
+    let closing = conn
+    if !abort && !closing.is_connecting() {
+        // A connection that is already broken is dropped all the same.
+        if (try closing.send(.Close(.None), .Some(CLOSE_TIMEOUT))) is .Err(_) {}
+    }
+    closing.abort()
+}
+
+/// Drops the connection the machine gave up. A banned or removed relay gets no closing frame.
+priv fn drop_stale(mut e: Endpoint) needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if e.conn.len() == 0 || e.epoch == e.relay.epoch { return }
+    drop_connection(mut e, e.relay.status is .Banned | .Removed)
+}
+
+priv fn has_connection(e: Endpoint) -> bool { e.conn.len() > 0 && e.epoch == e.relay.epoch }
+
+/// Sees whether a new connection is open: the first read tells, also how it failed.
+priv fn check_open(client: Hub, mut e: Endpoint) -> bool
+    needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    if e.relay.dialing is .None || !has_connection(e) || e.conn[0].is_connecting() { return false }
+    let first: Result<Option<wsocket.Message>, wsocket.Error> = try e.conn[0].poll()
+    let now = std.sys.Clock.now()
+    match move first {
+        .Ok(message) => {
+            connected(mut e.relay, now, nostr.Timestamp.now())
+            if move message is .Some(m) { on_frame(client, mut e, move m) }
+        }
+        .Err(why) => lost(mut e.relay, "$why", now, entropy())
+    }
+    true
+}
+
+priv fn on_frame(client: Hub, mut e: Endpoint, move message: wsocket.Message)
+    needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random } {
+    let now = std.sys.Clock.now()
+    match move message {
+        .Text(text) => received(mut e.relay, text, now, nostr.Timestamp.now(), client.verified)
+        .Pong(payload) => pong(mut e.relay, payload.view_of(), now, entropy())
+        .Close(_) => lost(mut e.relay, "the relay closed the connection", now, entropy())
+        .Binary(_) => log_relay(.Warn, e.relay.url, "Binary messages are not supported.")
+        // Answered by the connection.
+        .Ping(_) => {}
+    }
+}
+
+/// Handles what the connection has, without waiting.
+priv fn read_frames(client: Hub, mut e: Endpoint) -> bool
+    needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let any = false
+    for _ in 0..READ_BATCH {
+        if !has_connection(e) || e.relay.status != .Connected { break }
+        let got: Result<Option<wsocket.Message>, wsocket.Error> = try e.conn[0].poll()
+        match move got {
+            .Ok(message) => {
+                let .Some(m) = move message else { break }
+                any = true
+                on_frame(client, mut e, move m)
+            }
+            .Err(why) => {
+                lost(mut e.relay, "$why", std.sys.Clock.now(), entropy())
+                return true
+            }
+        }
+    }
+    any
+}
+
+/// Writes the pending frames as far as the socket takes them.
+priv fn write_frames(mut e: Endpoint) -> bool needs { std.Log, std.sys.Clock, std.sys.Random, std.sys.Net } {
+    let any = false
+    loop {
+        if !has_connection(e) || e.relay.status != .Connected { break }
+        let now = std.sys.Clock.now()
+        if e.writing is .Some(until) {
+            let flushed: Result<bool, wsocket.Error> = try e.conn[0].flush()
+            match flushed {
+                .Ok(done) => {
+                    if !done {
+                        if now >= until { lost(mut e.relay, "a message could not be written in time", now, entropy()) }
+                        break
+                    }
+                    e.writing = .None
+                }
+                .Err(why) => {
+                    lost(mut e.relay, "$why", now, entropy())
+                    break
+                }
+            }
+            continue
+        }
+        let message: wsocket.Message = if e.relay.ping_due is .Some(nonce) {
+            e.relay.ping_due = .None
+            let payload = std.bytes.Bytes.new()
+            payload.push_u64_be(nonce)
+            .Ping(payload.into_vec())
+        } else if move e.relay.frames.pop_front() is .Some(frame) {
+            e.relay.stats.bytes_sent += frame.len()
+            e.relay.changed = true
+            if std.Log.enabled(.Debug, LOG) { log_relay(.Debug, e.relay.url, "Sending a message.", frame) }
+            .Text(move frame)
+        } else {
+            break
+        }
+        any = true
+        if (try e.conn[0].queue(message)) is .Err(why) {
+            lost(mut e.relay, "$why", now, entropy())
+            break
+        }
+        e.writing = .Some(now.saturating_add(WRITE_TIMEOUT))
+    }
+    any
+}
+
+/// Hands the machine's status changes and replies to the handle. The table comes first, so that a
+/// caller holding its reply reads the status that goes with it.
+priv fn deliver(client: Hub, mut e: Endpoint) -> bool {
+    if e.relay.changed {
+        e.relay.changed = false
+        client.table.with { mut table =>
+            for i in 0..table.len() {
+                if table[i].key == e.relay.key {
+                    table[i].status = e.relay.status
+                    table[i].stats = e.relay.stats
+                    table[i].failure = e.relay.failure.clone()
+                }
+            }
+        }
+    }
+    let changes: Vec<Status> = std.mem.replace(mut e.relay.changes, [])
+    let replies: Vec<(Ticket, Reply)> = std.mem.replace(mut e.relay.replies, [])
+    let any = changes.len() > 0 || replies.len() > 0
+    for status in changes { announce(client, e.relay.url, status) }
+    for entry in move replies { post(client, entry.0, entry.1.clone()) }
+    any
+}
+
+priv fn announce(client: Hub, url: nostr.RelayUrl, status: Status) {
+    let watchers: Vec<Ticket> = client.watchers.with { mut w => [t for t in w] }
+    for ticket in watchers { post(client, ticket, .Status(StatusChange { relay: url.clone(), status })) }
+}
+
+/// Applies the queued commands.
+priv fn take_commands(link: Link, mut e: Endpoint) -> bool needs { std.Log, std.sys.Clock } {
+    let any = false
+    while e.relay.status != .Removed {
+        let .Ok(command) = move link.commands.try_recv() else { break }
+        any = true
+        apply(mut e.relay, move command, std.sys.Clock.now())
+    }
+    any
+}
+
+// ---------------------------------------------------------------- one task per relay
+
+priv fn set_waker(link: Link, move signal: Option<std.sync.InboxSignal>) {
+    let held = signal
+    link.waker.with { mut wakers =>
+        while (try wakers.pop_linear()).ok() is .Some(old) { old.release() }
+        if move std.mem.replace(mut held, .None) is .Some(s) { wakers.push_linear(move s) }
+    }
+    if move held is .Some(unused) { unused.release() }
+}
+
+// A dial and a signature run beside the relay's task. `Task.cancel` cancels the whole scope of a
+// task, so each helper has a flag of its own that tells it to give up, and it ends on its own:
+// `race` cancels what it was doing and nothing else.
+
+/// A helper that has not been joined.
+priv linear struct Helper {
+    number: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// A new flag for the helper `number`, which takes it from the link.
+priv fn new_stop(link: Link, number: u64) -> std.sync.Shared<std.sync.WaitFlag> {
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    let held: Option<Stop> = .Some(Stop { number, flag: flag.share() })
+    link.stops.with { mut stops =>
+        if move std.mem.replace(mut held, .None) is .Some(stop) { stops.push_linear(move stop) }
+    }
+    if move held is .Some(unused) { drop_stop(move unused) }
+    flag
+}
+
+/// Returns once the helper `number` is told to stop, or when cancelled.
+priv fn stop_asked(link: Link, number: u64) -> u64 {
+    let mine: Vec<Stop> = Vec.new_linear()
+    link.stops.with { mut stops =>
+        for i in 0..stops.len() {
+            if stops[i].number != number { continue }
+            if (try stops.remove(i)) is .Ok(stop) { mine.push_linear(move stop) }
+            break
+        }
+    }
+    mine.drain_with { move stop =>
+        let Stop { number: _, flag } = move stop
+        flag.with { f => let _ = f.wait_cancel(.None) }
+        release_flag(move flag)
+    }
+    number
+}
+
+priv fn ask_to_stop(helpers: [Helper], number: u64) {
+    for helper in helpers {
+        if helper.number == number { helper.flag.with { f => f.notify_all() } }
+    }
+}
+
+priv fn join_helper(move helper: Helper) needs { std.tasks.Tasks } {
+    let Helper { number: _, flag, task } = move helper
+    task.join_ok()
+    release_flag(move flag)
+}
+
+priv fn join_finished(mut helpers: Vec<Helper>, number: u64) needs { std.tasks.Tasks } {
+    let i: u64 = 0
+    while i < helpers.len() {
+        if helpers[i].number == number {
+            if (try helpers.swap_remove(i)) is .Ok(helper) { join_helper(move helper) }
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Connects, delivers the result and wakes the task.
+priv fn dial_and_report(link: Link, number: u64, results: std.sync.Channel<(u64, Dialed)>)
+    -> u64 needs { Transport, Admission, std.sys.Net, std.sys.Poll } {
+    let (epoch, timeout_ns) = link.dialing.with { mut asked => asked }
+    let dialed = dial(dial_plan(link), timeout_ns)
+    match move results.try_send((epoch, move dialed)) {
+        .Ok(_) => {}
+        // The task is leaving.
+        .Err(e) => match move e {
+            .Full { item } => discard_result(move item)
+            .Closed { item } => discard_result(move item)
+        }
+    }
+    number
+}
+
+priv fn dial_task(link: Link, number: u64, results: std.sync.Channel<(u64, Dialed)>, done: std.sync.Channel<u64>)
+    needs { Transport, Admission, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let _ = race { dial_and_report(link, number, results), stop_asked(link, number) }
+    let _ = done.try_send(number)
+    let _ = tell(link, .Dialed)
+}
+
+priv fn sign_and_report(link: Link, number: u64) -> u64 needs { Admission } {
+    let (epoch, challenge) = link.signing.with { mut asked => (asked.0, asked.1.clone()) }
+    let event = Admission.authenticate(link.url, challenge)
+    let _ = tell(link, .Signed { epoch, event: move event })
+    number
+}
+
+priv fn sign_task(link: Link, number: u64, done: std.sync.Channel<u64>) needs { Admission, std.tasks.Tasks } {
+    let _ = race { sign_and_report(link, number), stop_asked(link, number) }
+    let _ = done.try_send(number)
+    let _ = tell(link, .Dialed)
+}
+
+/// The task of the relay `key`; it ends when the relay is removed.
+priv fn relay_task(client: Hub, key: u64) needs { std.tasks.Tasks, Services } {
+    let mine: Vec<std.sync.Shared<Link>> = Vec.new_linear()
+    client.unborn.with { mut unborn =>
+        for i in 0..unborn.len() {
+            if unborn[i].with({ link => link.key }) != key { continue }
+            if (try unborn.remove(i)) is .Ok(link) { mine.push_linear(move link) }
+            break
+        }
+    }
+    mine.drain_with { move link =>
+        link.with { l => run_relay(client, l) }
+        release_link(move link)
+    }
+    let _ = client.starts.try_send(.Done(key))
+}
+
+priv fn run_relay(client: Hub, link: Link) needs { std.tasks.Tasks, Services } {
+    let waiter = std.sync.IoSlot.new()
+    let inbox = waiter.inbox()
+    set_waker(link, waiter.inbox_signal(inbox))
+    let results: std.sync.Channel<(u64, Dialed)> = std.sync.Channel.unbounded()
+    let done: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+    let e = new_endpoint(client, link)
+    drive(client, link, mut e, mut waiter, inbox, results, done)
+    set_waker(link, .None)
+    results.close_drain { move item => discard_result(move item) }
+    done.release()
+    drop_endpoint(move e)
+    if (try waiter.close()) is .Err(cause) && std.Log.enabled(.Debug, LOG) {
+        let why = "$cause"
+        std.Log.log(.Debug, LOG, "Cannot close the poller.", [.Str("error", why)])
+    }
+}
+
+priv fn drive(client: Hub, link: Link, mut e: Endpoint, mut waiter: std.sync.IoSlot, inbox: std.sync.WaitSource,
+    results: std.sync.Channel<(u64, Dialed)>, done: std.sync.Channel<u64>) needs { std.tasks.Tasks, Services } {
+    scope {
+        let helpers: Vec<Helper> = Vec.new_linear()
+        let started: u64 = 0
+        // The numbers of the dialer and signer still wanted, or `0`.
+        let dialer: u64 = 0
+        let signer: u64 = 0
+        let dialing: u64 = 0
+        loop {
+            let _ = take_commands(link, mut e)
+            let now = std.sys.Clock.now()
+            while results.try_recv() is .Ok(found) {
+                let (epoch, dialed) = move found
+                if epoch == e.relay.epoch && e.relay.dialing is .Some(_) {
+                    dialer = 0
+                    finish_dial(mut e, move dialed, now)
+                    let _ = check_open(client, mut e)
+                } else {
+                    discard_dial(move dialed)
+                }
+            }
+            while done.try_recv() is .Ok(number) { join_finished(mut helpers, number) }
+            tick(mut e.relay, now, entropy())
+            drop_stale(mut e)
+            // Disconnecting, banning or removing gives up a connection attempt.
+            if dialer != 0 && dialing != e.relay.epoch {
+                ask_to_stop(helpers.view_of(), dialer)
+                dialer = 0
+            }
+            if e.relay.status == .Removed { break }
+            if wants_dial(e.relay, now) && dialer == 0 {
+                let limit = dial_started(mut e.relay, now)
+                let timeout: Option<u64> = match limit { .Some(at) => .Some(at.saturating_sub(now)), .None => .None }
+                dialing = e.relay.epoch
+                link.dialing.with { mut asked => asked = (dialing, timeout) }
+                started += 1
+                dialer = started
+                let number = started
+                let flag = new_stop(link, number)
+                helpers.push_linear(Helper { number, flag: move flag, task: fork { dial_task(link, number, results, done) } })
+            }
+            if take_challenge(mut e.relay) is .Some(challenge) {
+                // One still signing for an earlier connection is given up.
+                if signer != 0 { ask_to_stop(helpers.view_of(), signer) }
+                link.signing.with { mut asked => asked = (e.relay.epoch, challenge.clone()) }
+                started += 1
+                signer = started
+                let number = started
+                let flag = new_stop(link, number)
+                helpers.push_linear(Helper { number, flag: move flag, task: fork { sign_task(link, number, done) } })
+            }
+            let _ = write_frames(mut e)
+            let _ = deliver(client, mut e)
+            if !wait_for_news(client, mut e, mut waiter, inbox) { break }
+        }
+        let _ = deliver(client, mut e)
+        for helper in helpers { helper.flag.with { f => f.notify_all() } }
+        helpers.drain_with { move helper => join_helper(move helper) }
+    }
+}
+
+/// Sleeps until a command, a message or a timer, and reads what came. `false` once the task is
+/// cancelled.
+priv fn wait_for_news(client: Hub, mut e: Endpoint, mut waiter: std.sync.IoSlot, inbox: std.sync.WaitSource) -> bool needs { Services } {
+    let now = std.sys.Clock.now()
+    let due: u64 = next_deadline(e.relay, now) ?? std.u64.MAX
+    let until = std.num.min(due, e.writing ?? std.u64.MAX)
+    let deadline: Option<u64> = if until == std.u64.MAX {
+        .None
+    } else {
+        .Some(std.sync.wait_clock_ns().saturating_add(until.saturating_sub(now)))
+    }
+    if has_connection(e) && e.relay.status == .Connected {
+        let woke: Result<wsocket.Wake, wsocket.Error> = try e.conn[0].wait(mut waiter, [inbox], deadline)
+        match woke {
+            .Ok(.Socket) => {
+                let _ = read_frames(client, mut e)
+            }
+            .Ok(_) => {}
+            .Err(why) => {
+                if why == .Cancelled { return false }
+                lost(mut e.relay, "$why", std.sys.Clock.now(), entropy())
+            }
+        }
+        return true
+    }
+    try {
+        let _ = std.sync.wait_any(mut waiter, [inbox], deadline)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.tasks.Cancelled { .. } => false
+    }
+}
+
+// ---------------------------------------------------------------- hosted transports
+
+priv fn take_endpoint(link: Link) -> Vec<Endpoint> {
+    link.endpoint.with { mut held => std.mem.replace(mut held, Vec.new_linear()) }
+}
+
+priv fn put_endpoint(link: Link, move endpoint: Vec<Endpoint>) needs { std.sys.Net, std.sys.Poll } {
+    let back = endpoint
+    link.endpoint.with { mut held => std.mem.swap(mut held, mut back) }
+    back.drain_with { move e => drop_endpoint(move e) }
+}
+
+/// What one step of a hosted relay did.
+@derive(Copy)
+priv struct Stepped {
+    progressed: bool
+    /// When to step it again if nothing arrives.
+    wake_at: u64
+}
+
+/// The work of one relay that needs no waiting. Connections and signatures are made inline: there
+/// is no thread to make them on.
+priv fn step(client: Hub, link: Link, mut e: Endpoint) -> Stepped needs { Services } {
+    let progressed = take_commands(link, mut e)
+    let now = std.sys.Clock.now()
+    let before = e.relay.epoch
+    tick(mut e.relay, now, entropy())
+    if e.relay.epoch != before { progressed = true }
+    drop_stale(mut e)
+    if wants_dial(e.relay, now) {
+        let limit = dial_started(mut e.relay, now)
+        let timeout: Option<u64> = match limit { .Some(at) => .Some(at.saturating_sub(now)), .None => .None }
+        let dialed = dial(dial_plan(link), timeout)
+        finish_dial(mut e, move dialed, now)
+        progressed = true
+    }
+    if check_open(client, mut e) { progressed = true }
+    if take_challenge(mut e.relay) is .Some(challenge) {
+        let epoch = e.relay.epoch
+        let event = Admission.authenticate(e.relay.url, challenge)
+        apply(mut e.relay, .Signed { epoch, event: move event }, now)
+        progressed = true
+    }
+    if write_frames(mut e) { progressed = true }
+    if read_frames(client, mut e) { progressed = true }
+    if write_frames(mut e) { progressed = true }
+    drop_stale(mut e)
+    if deliver(client, mut e) { progressed = true }
+    Stepped { progressed, wake_at: next_deadline(e.relay, now) ?? std.u64.MAX }
+}
+
+/// Steps the relay of a link unless it is being stepped already, and says whether it is gone.
+priv fn step_link(client: Hub, link: Link, mut all: Stepped) -> bool needs { Services } {
+    let held = take_endpoint(link)
+    if held.len() == 0 {
+        put_endpoint(link, move held)
+        return false
+    }
+    let stepped = step(client, link, mut held[0])
+    if stepped.progressed { all.progressed = true }
+    all.wake_at = std.num.min(all.wake_at, stepped.wake_at)
+    if held[0].relay.status != .Removed {
+        put_endpoint(link, move held)
+        return false
+    }
+    held.drain_with { move e => drop_endpoint(move e) }
+    true
+}
+
+/// Advances every hosted relay once. A relay's connection is out of its link while it is stepped,
+/// so that a wait inside its step (a signer that asks a relay) advances the others.
+priv fn step_all(client: Hub) -> Stepped needs { Services } {
+    let all = Stepped { progressed: false, wake_at: std.u64.MAX }
+    let links: Vec<std.sync.Shared<Link>> = Vec.new_linear()
+    client.table.with { mut table => for entry in table { links.push_linear(entry.link.share()) } }
+    client.leaving.with { mut leaving => for link in leaving { links.push_linear(link.share()) } }
+    let gone: Vec<u64> = []
+    links.drain_with { move link =>
+        link.with { l => if step_link(client, l, mut all) { gone.push(l.key) } }
+        release_link(move link)
+    }
+    for key in gone { forget(client, key) }
+    all
+}
+
+/// Lets go of a removed relay whose connection is closed.
+priv fn forget(client: Hub, key: u64) needs { std.sys.Net, std.sys.Poll } {
+    client.leaving.with { mut leaving =>
+        for i in 0..leaving.len() {
+            if leaving[i].with({ link => link.key }) != key { continue }
+            if (try leaving.remove(i)) is .Ok(link) { release_link(move link) }
+            break
+        }
+    }
+}
+
+/// Lets the host deliver and steps the relays; if none had anything to do, waits for the host
+/// until a timer is due or `deadline`. `false` once `deadline` passed with nothing left to do.
+priv fn pump(client: Hub, deadline: Option<u64>) -> bool needs { Services } {
+    Transport.turn(std.time.nanos(0))
+    let stepped = step_all(client)
+    if stepped.progressed { return true }
+    let now = std.sys.Clock.now()
+    if deadline is .Some(at) && now >= at { return false }
+    let until = std.num.min(deadline ?? std.u64.MAX, stepped.wake_at)
+    // With nothing due, the host still gets a turn a second; with something overdue that no
+    // step takes up, it gets one rather than a busy loop.
+    let pause = std.num.min(std.num.max(until.saturating_sub(now), 1_000_000), 1_000_000_000)
+    Transport.turn(std.time.nanos(pause))
+    true
+}

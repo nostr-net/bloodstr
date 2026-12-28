@@ -1,0 +1,92 @@
+// AES-256 in CBC mode with PKCS#7 padding, as NIP-04 uses it.
+
+namespace ciphers
+
+/// Why an AES-256-CBC ciphertext was refused.
+@derive(Copy, Eq)
+pub enum Error {
+    /// `len` bytes is not a positive multiple of 16.
+    BadLength { len: u64 }
+    /// The plaintext does not end in PKCS#7 padding: a wrong key or IV, or damaged input.
+    BadPadding
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .BadLength { len } => out.push("ciphertext of ${len} bytes, not a positive multiple of 16")
+            .BadPadding => out.push("invalid padding")
+        }
+    }
+}
+
+const BLOCK: u64 = std.crypto.AES_BLOCK_LEN
+
+/// Appends the encryption of `plain` to `out`: the next multiple of 16 bytes above `plain.len()`.
+/// Nothing authenticates the result.
+pub fn aes256_cbc_encrypt(key: [u8; 32], iv: [u8; 16], plain: [u8], mut out: std.bytes.Bytes) {
+    let rk: [u64; 120] = [0; 120]
+    expand_key(key, mut rk)
+    let total = (plain.len() / BLOCK + 1) * BLOCK
+    let pad = (total - plain.len()).to_u8()
+    out.reserve(total)
+    // The first block of the batch holds the previous ciphertext block, the IV before any.
+    let batch: [u8; 64] = [0; 64]
+    for i in 0..BLOCK { batch[i] = iv[i] }
+    let at: u64 = 0
+    while at < total {
+        for i in 0..BLOCK {
+            batch[i] ^= if at + i < plain.len() { plain[at + i] } else { pad }
+        }
+        encrypt_batch(rk, mut batch)
+        out.push_bytes(batch[0..BLOCK])
+        at += BLOCK
+    }
+    std.mem.volatile_zero_slice(mut rk)
+}
+
+/// Length of the PKCS#7 padding at the end of `data` (at least one block), examined without
+/// branching on its bytes. Zero when the padding is invalid.
+priv fn padding_len(data: [u8]) -> u64 {
+    let n = data[data.len() - 1].to_u64()
+    // The top bit of a wrapped difference is set exactly when the left side is smaller.
+    let bad = (n.wrapping_sub(1) >> 63) | (BLOCK.wrapping_sub(n) >> 63)
+    for i in 0..BLOCK {
+        let inside = 0u64.wrapping_sub(i.wrapping_sub(n) >> 63)
+        bad |= inside & (data[data.len() - 1 - i].to_u64() ^ n)
+    }
+    if bad == 0 { n } else { 0 }
+}
+
+/// Appends the plaintext of `sealed`, without its padding, to `out`. A failure leaves `out` as it
+/// was. Whether the padding was valid is an oracle: authenticate `sealed` first where the
+/// protocol has a way to.
+pub fn aes256_cbc_decrypt(key: [u8; 32], iv: [u8; 16], sealed: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    if sealed.is_empty() || sealed.len() % BLOCK != 0 { fail .BadLength { len: sealed.len() } }
+    let rk: [u64; 120] = [0; 120]
+    expand_key(key, mut rk)
+    let start = out.len()
+    // Reserved at once, so that no copy of the plaintext is left behind by a growing buffer.
+    out.reserve(sealed.len())
+    let batch: [u8; 64] = [0; 64]
+    let at: u64 = 0
+    while at < sealed.len() {
+        let count = std.num.min(64, sealed.len() - at)
+        for i in 0..count { batch[i] = sealed[at + i] }
+        decrypt_batch(rk, mut batch)
+        for i in 0..count {
+            let pos = at + i
+            batch[i] ^= if pos < BLOCK { iv[pos] } else { sealed[pos - BLOCK] }
+        }
+        out.push_bytes(batch[0..count])
+        at += count
+    }
+    std.mem.volatile_zero(mut batch)
+    std.mem.volatile_zero_slice(mut rk)
+    let pad = padding_len(out.view_range(start, out.len()))
+    if pad == 0 {
+        out.truncate_zeroize(start)
+        fail .BadPadding
+    }
+    out.truncate_zeroize(out.len() - pad)
+}

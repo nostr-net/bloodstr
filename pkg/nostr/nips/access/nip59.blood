@@ -1,0 +1,124 @@
+/// NIP-59: gift wrap. A rumor (an unsigned event) is encrypted into a seal signed by its
+/// author, which is encrypted into a gift wrap signed by a one-off key.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/59.md>
+namespace nostr.nip59
+
+/// Seal and wrap timestamps lie up to this far in the past, so that they do not tell when the
+/// rumor was sent: two days.
+priv const TIMESTAMP_SPREAD_SECS: u64 = 172_800
+
+@derive(Eq)
+pub enum Error {
+    NotGiftWrap { found: nostr.Kind }
+    NotSeal { found: nostr.Kind }
+    SealHasTags
+    /// The rumor names another author than the one who signed the seal.
+    SenderMismatch
+    /// A layer is not the event it should be: its ID or signature is wrong, or no key or random
+    /// bytes could be had for the wrap.
+    Invalid { cause: nostr.Error }
+    /// A layer does not decrypt to an event or rumor.
+    Malformed { cause: std.json.Bad }
+    Signer { cause: nostr.Signer.Error }
+    /// The seal could not be encrypted into the wrap.
+    Encryption { cause: nostr.nip44.Error }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .NotGiftWrap { found } => s.push("expected a gift wrap, found kind $found")
+            .NotSeal { found } => s.push("expected a seal, found kind $found")
+            .SealHasTags => s.push("the seal has tags")
+            .SenderMismatch => s.push("the rumor's author did not sign the seal")
+            .Invalid { cause } => s.push("$cause")
+            .Malformed { cause } => s.push("invalid sealed event: $cause")
+            .Signer { cause } => s.push("$cause")
+            .Encryption { cause } => s.push("$cause")
+        }
+    }
+}
+
+/// How long relays should keep a gift wrap.
+@derive(Copy, Eq)
+pub enum Retention {
+    Keep
+    /// A NIP-40 `expiration` this long after the wrap's `created_at`, which lies up to two days
+    /// back: under two days the wrap may be expired from the start.
+    Expire(std.time.Duration)
+    /// Kind 21059, which relays pass on and do not store.
+    Ephemeral
+}
+
+/// The seal (kind 13) that carries `rumor` to `receiver`, signed by the ambient signer's user.
+/// Receivers refuse it unless that user is the rumor's author.
+pub fn seal(rumor: nostr.Rumor, receiver: nostr.PublicKey) -> nostr.Event needs { std.sys.Clock, std.sys.Random, nostr.Signer } fails { Error } {
+    let json = std.json.encode(rumor)
+    let content = nostr.Signer.encrypt(receiver, json, .Nip44) catch { e => fail Error.Signer { cause: e } }
+    let draft = nostr.Draft { kind: .Seal, content, created_at: .Some(past_timestamp()?) }
+    nostr.Signer.sign(move draft) catch { e => fail Error.Signer { cause: e } }
+}
+
+@derive(Eq)
+pub struct Options {
+    pub retention: Retention = .Keep
+    /// Tags of the wrap, put before its `p` tag.
+    pub tags: nostr.Tags = nostr.Tags.new()
+}
+
+/// Seals `rumor` and wraps the seal for `receiver` under a one-off key: the event to publish.
+/// Every receiver gets a wrap of their own around the same rumor.
+pub fn wrap(rumor: nostr.Rumor, receiver: nostr.PublicKey, options: Options = Options {}) -> nostr.Event needs { std.sys.Clock, std.sys.Random, nostr.Signer } fails { Error } {
+    let sealed = std.json.encode(seal(rumor, receiver)?)
+    let keys = nostr.Keys.generate() catch { e => fail Error.Invalid { cause: e } }
+    defer keys.wipe()
+    let content = nostr.nip44.encrypt(keys, receiver, sealed) catch { e => fail Error.Encryption { cause: e } }
+    let created_at = past_timestamp()?
+    let tags = options.tags.clone()
+    tags.push(receiver)
+    if options.retention is .Expire(lifetime) {
+        let secs = if lifetime.ns < 0 { 0 } else { lifetime.ns.to_u64() / 1_000_000_000 }
+        let expiration = "${created_at.add_secs(secs).secs}"
+        tags.push_row(["expiration", expiration])
+    }
+    let kind: nostr.Kind = if options.retention is .Ephemeral { .GiftWrapEphemeral } else { .GiftWrap }
+    let draft = nostr.Draft { kind, content, tags, created_at: .Some(created_at) }
+    draft.sign(keys) catch { e => fail Error.Invalid { cause: e } }
+}
+
+/// An opened gift wrap.
+@derive(Eq, Show)
+pub struct Gift {
+    /// Who signed the seal, and so wrote the rumor.
+    pub sender: nostr.PublicKey
+    pub rumor: nostr.Rumor
+}
+
+/// Opens a gift wrap addressed to the ambient signer's user, verifying the wrap, the seal and
+/// the rumor.
+pub fn unwrap(gift_wrap: nostr.Event) -> Gift needs { nostr.Signer } fails { Error } {
+    if !gift_wrap.kind.is_gift_wrap() { fail .NotGiftWrap { found: gift_wrap.kind } }
+    // Authenticate the outer event before using its metadata or decrypting its content.
+    gift_wrap.verify() catch { e => fail Error.Invalid { cause: e } }
+    let seal = decrypt_as<nostr.Event>(gift_wrap.pubkey, gift_wrap.content)?
+    if seal.kind != .Seal { fail .NotSeal { found: seal.kind } }
+    if !seal.tags.is_empty() { fail .SealHasTags }
+    seal.verify() catch { e => fail Error.Invalid { cause: e } }
+    // Decoding checks the rumor's ID against its fields.
+    let rumor = decrypt_as<nostr.Rumor>(seal.pubkey, seal.content)?
+    if rumor.pubkey != seal.pubkey { fail .SenderMismatch }
+    Gift { sender: seal.pubkey, rumor }
+}
+
+priv fn decrypt_as<T: std.Json>(sender: nostr.PublicKey, payload: str) -> T needs { nostr.Signer } fails { Error } {
+    let json = nostr.Signer.decrypt(sender, payload, .Nip44) catch { e => fail Error.Signer { cause: e } }
+    std.json.decode<T>(json) catch { bad => fail Error.Malformed { cause: bad } }
+}
+
+/// A random time in the two days before now.
+priv fn past_timestamp() -> nostr.Timestamp needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(8) catch { errno => fail Error.Invalid { cause: .Random { errno } } }
+    // The bias of the remainder of 64 random bits is below 1 in 10^14.
+    nostr.Timestamp.now().sub_secs(std.bytes.load_u64_le(bytes, 0) % TIMESTAMP_SPREAD_SECS)
+}

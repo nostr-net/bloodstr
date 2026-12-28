@@ -1,0 +1,49 @@
+/// The code of README.md.
+namespace wsocket.readme
+
+/// Takes one connection and sends its first message back.
+priv fn serve(ports: std.sync.Channel<u16>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { wsocket.Error } {
+    let listener = wsocket.listen(std.sys.SocketAddr.localhost(0))?
+    defer listener.close()
+    let _ = ports.try_send(listener.local_addr().port())
+    let conn = wsocket.accept(listener.accept()?)?
+    let echoed = try {
+        if conn.recv()? is .Text(text) { conn.send(.Text(text.clone()))? }
+    }
+    conn.close()
+    echoed?
+}
+
+priv fn talk(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { wsocket.Error, std.Malformed } {
+    let url = std.url.parse("ws://127.0.0.1:$port/")?
+    let conn = wsocket.connect(url)?
+    let answered = try {
+        conn.send(.Text("hello"))?
+        assert conn.recv()? is .Text(_)
+    }
+    conn.close()
+    answered?
+}
+
+test "the README example" {
+    provide {
+        std.tasks.Tasks.Deterministic, std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore,
+        std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory, std.sys.TlsRoots.Empty,
+    } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork {
+                let done: Option<()> = try { serve(ports)? }
+                done.is_some()
+            }
+            let port = ports.recv() ?? 0
+            let talked: Option<()> = try { talk(port)? }
+            assert server.join()?
+            assert talked.is_some()
+        }
+    }
+}

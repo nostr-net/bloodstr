@@ -1,0 +1,19 @@
+namespace wasm_check
+
+/// Natively and under WASI the report goes to standard output.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let text = provide { std.sys.Clock.Live, std.sys.Random.Live } { report() }
+    let written = try std.sys.Stdio.write_out(text)
+    if written is .Ok(_) { 0 } else { 1 }
+}
+
+/// `wasm32-unknown-unknown` has no standard output: the report is written into `out`, whose used
+/// length is returned.
+@export("wasm_report")
+pub fn export_report(mut out: [u8]) -> u32 {
+    let text = provide { std.sys.Clock.Live, std.sys.Random.Live } { report() }
+    let bytes: [u8] = text
+    let n = std.num.min(bytes.len(), out.len())
+    let _ = std.slice.copy_bytes(mut out[0..n], bytes[0..n])
+    n.to_u32()
+}

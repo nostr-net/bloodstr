@@ -1,0 +1,230 @@
+namespace nostr
+
+/// A message a relay sends to a client.
+@derive(Eq)
+pub enum RelayMessage {
+    /// `["EVENT", <subscription_id>, <event>]`
+    Event { subscription_id: SubscriptionId, event: Event }
+    /// `["OK", <event_id>, <accepted>, <message>]`
+    Ok { event_id: EventId, accepted: bool, message: str }
+    /// `["EOSE", <subscription_id>, [<hint>, ..]?]`: the stored events are through. No hint
+    /// list is `.None`, an empty one `.Some`.
+    Eose { subscription_id: SubscriptionId, hints: Option<Vec<RelayMessage.Hint>> }
+    /// `["NOTICE", <message>]`
+    Notice(str)
+    /// `["CLOSED", <subscription_id>, <message>]`
+    Closed { subscription_id: SubscriptionId, message: str }
+    /// `["AUTH", <challenge>]` (NIP-42)
+    Auth { challenge: str }
+    /// `["COUNT", <subscription_id>, {"count": <n>}]` (NIP-45)
+    Count { subscription_id: SubscriptionId, count: u64 }
+    /// `["NEG-MSG", <subscription_id>, <hex>]` (NIP-77)
+    NegMsg { subscription_id: SubscriptionId, message: str }
+    /// `["NEG-ERR", <subscription_id>, <reason>]` (NIP-77)
+    NegErr { subscription_id: SubscriptionId, message: str }
+}
+
+/// What a relay says about how complete the stored events of a subscription are (NIP-67).
+@derive(Eq)
+pub enum RelayMessage.Hint {
+    /// Every matching stored event was sent.
+    Finish
+    /// There are more matching stored events to paginate.
+    More
+    /// Authenticating may reveal more stored events.
+    Auth
+    /// An unrecognized hint, which says nothing about completeness.
+    Unknown(str)
+}
+
+pub fn RelayMessage.Hint.as_str(h: RelayMessage.Hint) -> view str {
+    match h { .Finish => "finish", .More => "more", .Auth => "auth", .Unknown(hint) => hint }
+}
+
+impl Show for RelayMessage.Hint { fn show(x: RelayMessage.Hint, mut s: str) { s.push(x.as_str()) } }
+impl std.Json for RelayMessage.Hint {
+    fn to_json(x: RelayMessage.Hint, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
+    fn from_json(bytes: [u8], mut at: u64) -> RelayMessage.Hint fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RelayMessage.Hint fails { std.json.Bad } {
+        let hint = json_string(bytes, mut at)?
+        match hint {
+            "finish" => .Finish
+            "more" => .More
+            "auth" => .Auth
+            _ => .Unknown(hint)
+        }
+    }
+    fn absent() -> RelayMessage.Hint fails { std.json.Bad } { fail json_missing("a hint") }
+}
+
+/// The word before the colon in the message of an `OK` or `CLOSED`.
+@derive(Eq)
+pub enum RelayMessage.Prefix {
+    Duplicate
+    Pow
+    Blocked
+    RateLimited
+    Invalid
+    Error
+    Unsupported
+    /// NIP-42: the client must authenticate first.
+    AuthRequired
+    /// NIP-42: the authenticated client may not do this.
+    Restricted
+    /// Any other single word.
+    Custom(str)
+}
+
+/// The prefix of `message`; `.None` without a colon or when what precedes it is empty or has
+/// whitespace.
+pub fn RelayMessage.Prefix.parse(message: str) -> Option<RelayMessage.Prefix> {
+    let end = (try message.find(":")).ok()?
+    let word: view str = message[..end]
+    .Some(match word {
+        "duplicate" => .Duplicate
+        "pow" => .Pow
+        "blocked" => .Blocked
+        "rate-limited" => .RateLimited
+        "invalid" => .Invalid
+        "error" => .Error
+        "unsupported" => .Unsupported
+        "auth-required" => .AuthRequired
+        "restricted" => .Restricted
+        _ => {
+            if !is_single_word(word) { return .None }
+            .Custom(word.to_owned())
+        }
+    })
+}
+
+/// The word as written in messages.
+pub fn RelayMessage.Prefix.as_str(p: RelayMessage.Prefix) -> view str {
+    match p {
+        .Duplicate => "duplicate"
+        .Pow => "pow"
+        .Blocked => "blocked"
+        .RateLimited => "rate-limited"
+        .Invalid => "invalid"
+        .Error => "error"
+        .Unsupported => "unsupported"
+        .AuthRequired => "auth-required"
+        .Restricted => "restricted"
+        .Custom(word) => word
+    }
+}
+
+/// Whether the text is not empty and has no ASCII whitespace.
+priv fn is_single_word(word: str) -> bool {
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c == ' ' || (c >= 9 && c <= 13 && c != 11) { return false }
+    }
+    !word.is_empty()
+}
+
+impl Show for RelayMessage.Prefix { fn show(x: RelayMessage.Prefix, mut s: str) { s.push(x.as_str()) } }
+
+/// Reads the object of a `COUNT` reply.
+priv fn read_count(bytes: [u8], mut at: u64) -> u64 fails { std.json.Bad } {
+    json_open(bytes, mut at, '{')?
+    let count: Option<u64> = .None
+    let first = true
+    while json_more(bytes, mut at, '}', first)? {
+        first = false
+        let p = json_pull(bytes[at..])
+        let key = p.read_str_raw()?
+        at += p.offset()
+        json_open(bytes, mut at, ':')?
+        if std.json.key_eq(key, "count") {
+            if count.is_some() { fail json_duplicate(at, "count") }
+            at = std.json.skip_ws(bytes, at)
+            count = .Some(json_value<u64>(bytes, mut at)?)
+        } else {
+            std.json.skip_value(bytes, mut at)?
+        }
+    }
+    count ?? fail json_missing("count")
+}
+
+/// Elements after the known ones are ignored when decoding.
+impl std.Json for RelayMessage {
+    fn to_json(x: RelayMessage, mut out: [u8], mut at: u64) {
+        match x {
+            .Event { subscription_id, event } => {
+                put_bytes(mut out, mut at, b"[\"EVENT\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, event)
+            }
+            .Ok { event_id, accepted, message } => {
+                put_bytes(mut out, mut at, b"[\"OK\"")
+                put_next(mut out, mut at, event_id)
+                put_next(mut out, mut at, accepted)
+                put_next(mut out, mut at, message)
+            }
+            .Eose { subscription_id, hints } => {
+                put_bytes(mut out, mut at, b"[\"EOSE\"")
+                put_next(mut out, mut at, subscription_id)
+                if hints is .Some(hints) { put_next(mut out, mut at, hints) }
+            }
+            .Notice(message) => {
+                put_bytes(mut out, mut at, b"[\"NOTICE\"")
+                put_next(mut out, mut at, message)
+            }
+            .Closed { subscription_id, message } => {
+                put_bytes(mut out, mut at, b"[\"CLOSED\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, message)
+            }
+            .Auth { challenge } => {
+                put_bytes(mut out, mut at, b"[\"AUTH\"")
+                put_next(mut out, mut at, challenge)
+            }
+            .Count { subscription_id, count } => {
+                put_bytes(mut out, mut at, b"[\"COUNT\"")
+                put_next(mut out, mut at, subscription_id)
+                put_bytes(mut out, mut at, b",{\"count\":")
+                put_u64(mut out, mut at, count)
+                put_bytes(mut out, mut at, b"}")
+            }
+            .NegMsg { subscription_id, message } => {
+                put_bytes(mut out, mut at, b"[\"NEG-MSG\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, message)
+            }
+            .NegErr { subscription_id, message } => {
+                put_bytes(mut out, mut at, b"[\"NEG-ERR\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, message)
+            }
+        }
+        put_bytes(mut out, mut at, b"]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> RelayMessage fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> RelayMessage fails { std.json.Bad } {
+        let name = message_name(bytes, mut at)?
+        let message: RelayMessage = match name {
+            "EVENT" => .Event { subscription_id: next_element(bytes, mut at)?, event: next_element(bytes, mut at)? }
+            "OK" => .Ok { event_id: next_element(bytes, mut at)?, accepted: next_element(bytes, mut at)?, message: next_string(bytes, mut at)? }
+            "EOSE" => {
+                let subscription_id: SubscriptionId = next_element(bytes, mut at)?
+                if !json_more(bytes, mut at, ']', false)? { return .Eose { subscription_id, hints: .None } }
+                at = std.json.skip_ws(bytes, at)
+                .Eose { subscription_id, hints: .Some(json_value<Vec<RelayMessage.Hint>>(bytes, mut at)?) }
+            }
+            "NOTICE" => .Notice(next_string(bytes, mut at)?)
+            "CLOSED" => .Closed { subscription_id: next_element(bytes, mut at)?, message: next_string(bytes, mut at)? }
+            "AUTH" => .Auth { challenge: next_string(bytes, mut at)? }
+            "COUNT" => {
+                let subscription_id: SubscriptionId = next_element(bytes, mut at)?
+                if !json_more(bytes, mut at, ']', false)? { fail json_expected(at, "a count") }
+                .Count { subscription_id, count: read_count(bytes, mut at)? }
+            }
+            "NEG-MSG" => .NegMsg { subscription_id: next_element(bytes, mut at)?, message: next_string(bytes, mut at)? }
+            "NEG-ERR" => .NegErr { subscription_id: next_element(bytes, mut at)?, message: next_string(bytes, mut at)? }
+            _ => fail json_expected(at, "a relay message")
+        }
+        skip_rest(bytes, mut at)?
+        message
+    }
+    fn absent() -> RelayMessage fails { std.json.Bad } { fail json_missing("a relay message") }
+}

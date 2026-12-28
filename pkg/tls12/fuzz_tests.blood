@@ -1,0 +1,60 @@
+/// Hostile bytes through the record layer and the handshake parsers: no input may trap, and none
+/// but the recorded one may complete a handshake. Run longer with `blood test --fuzz 60s`.
+namespace tls12
+
+/// Flips, truncates or splices `data` as the tape says.
+priv fn mutate(data: Vec<u8>, mut t: std.Tape) -> Vec<u8> {
+    let out = data.clone()
+    for _ in 0..1 + t.pick(6) {
+        if out.is_empty() { break }
+        let at: u64 = t.pick(out.len())
+        match t.pick(4) {
+            0 => out[at] ^= (1 + t.pick(255)).to_u8()
+            1 => out[at] = (t.pick(256)).to_u8()
+            2 => out.truncate(at)
+            _ => { for b in t.bytes(40) { out.push(b) } }
+        }
+    }
+    out
+}
+
+test "fuzzed handshake parsers reject or accept without trapping" (seed: u64, mut t: std.Tape) {
+    let body = t.bytes(300)
+    try { let _ = parse_server_hello(body.view_of(), true, ["h2"])? } catch { _ => assert true }
+    try { let _ = parse_certificate(body.view_of())? } catch { _ => assert true }
+    try { parse_certificate_request(body.view_of())? } catch { _ => assert true }
+    try { let _ = record_len(body.view_of(), seed % 2 == 0)? } catch { _ => assert true }
+}
+
+test "fuzzed handshake messages never complete a handshake" (seed: u64, mut t: std.Tape) {
+    let server = unhex(if seed % 2 == 0 { ECDSA_HANDSHAKE } else { RSA_HANDSHAKE })
+    let flight = take_apart(server.view_of())?
+    let changed = mutate(flight.messages, mut t)
+    let same: bool = std.slice.eq(changed.view_of(), flight.messages.view_of())
+    flight.messages = changed
+    let bytes = reassemble(flight, 1 + t.pick(600))
+    let outcome = replay_recorded(bytes.view_of())?
+    assert same || !(outcome == Outcome.Established)
+}
+
+test "fuzzed records never trap" (seed: u64, mut t: std.Tape) {
+    let server = unhex(if seed % 2 == 0 { ECDSA_HANDSHAKE } else { CHACHA_HANDSHAKE })
+    let bytes = mutate(server, mut t)
+    let tx = std.bytes.Bytes.new()
+    let _ = replay(recorded_client(mut tx)?, recorded_roots()?, bytes.view_of(), 1 + t.pick(2000))
+}
+
+test "fuzzed records after the handshake never trap" (seed: u64, mut t: std.Tape) {
+    let tx = std.bytes.Bytes.new()
+    let c = established(mut tx)?
+    defer c.wipe()
+    let data = mutate(unhex(ECDSA_DATA), mut t)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(data.view_of())
+    let plain = std.bytes.Bytes.new()
+    try { c.receive(mut rx, mut tx, mut plain)? } catch { _ => assert true }
+    // Records the server itself sealed, with arbitrary content of any kind.
+    let kind: u8 = KIND_CCS + t.pick(4).to_u8()
+    let content = t.bytes(64)
+    try { deliver(mut c, kind, content.view_of(), mut tx, mut plain)? } catch { _ => assert true }
+}

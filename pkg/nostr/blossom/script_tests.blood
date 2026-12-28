@@ -1,0 +1,149 @@
+// A scripted `http.Client`: it answers requests in the order of its replies and records them.
+namespace nostr.blossom
+
+priv const SECRET: str = "0000000000000000000000000000000000000000000000000000000000000001"
+
+priv fn keys() -> nostr.Keys fails { nostr.Error } { nostr.Keys.parse(SECRET)? }
+
+priv fn author() -> nostr.PublicKey fails { nostr.Error } {
+    let keys = keys()?
+    defer keys.wipe()
+    keys.public_key()
+}
+
+priv fn signed(move draft: nostr.Draft) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let keys = keys()?
+    defer keys.wipe()
+    draft.sign(keys)?
+}
+
+priv struct Reply {
+    priv status: u16 = 200
+    priv headers: Vec<(str, str)> = []
+    priv body: str = ""
+    /// Most bytes per read; 0 is the whole body at once.
+    priv chunk: u64 = 0
+}
+
+priv fn reply(status: u16, body: str) -> Reply { Reply { status, body: body.clone() } }
+
+priv fn redirect(location: str) -> Reply { Reply { status: 307, headers: [("Location", location.clone())] } }
+
+priv struct Wire {
+    priv replies: Vec<Reply> = []
+    priv sent: Vec<http.ClientRequest> = []
+    /// What is left of each answer's body.
+    priv bodies: Vec<Reply> = []
+    priv open: u64 = 0
+}
+
+priv service Script {
+    /// The requests sent so far.
+    fn sent() -> Vec<http.ClientRequest>
+    /// Answers whose body is not yet closed.
+    fn open_bodies() -> u64
+}
+
+priv fn wire_of(move replies: Vec<Reply>) -> std.sync.Mutex<Wire> { std.sync.Mutex.new(Wire { replies: move replies }) }
+
+priv fn answer(mut wire: Wire, req: http.ClientRequest) -> Option<(u16, http.ClientHeaders, u32)> {
+    wire.sent.push(req.clone())
+    let .Ok(next) = try wire.replies.remove(0) else { return .None }
+    let headers = http.ClientHeaders.new()
+    for (name, value) in next.headers { if (try headers.set(name, value)).is_err() { return .None } }
+    let status = next.status
+    let slot = wire.bodies.len().to_u32()
+    wire.bodies.push(move next)
+    wire.open += 1
+    .Some((status, move headers, slot))
+}
+
+priv fn take_chunk(mut wire: Wire, slot: u32, max: u64) -> http.ClientBodyChunk {
+    let rest = wire.bodies[slot.to_u64()].body.clone()
+    let limit = wire.bodies[slot.to_u64()].chunk
+    let size = std.num.min<u64>(rest.len(), if limit == 0 { max } else { std.num.min<u64>(limit, max) })
+    let data = std.bytes.of_str(rest[..size])
+    wire.bodies[slot.to_u64()].body = rest[size..].clone()
+    http.ClientBodyChunk { data, done: size == rest.len() }
+}
+
+priv layer Scripted(move replies: Vec<Reply>): http.Client, Script {
+    let cap: http.BodyMintCap = http.next_client_issuer()
+    let wire: std.sync.Mutex<Wire> = wire_of(move replies)
+
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        match (wire.with { w => answer(mut w, req) }) {
+            .Some((status, headers, slot)) => http.OpenedResponse.new(status, move headers, http.BodyHandle.mint(cap, slot, 0))
+            .None => fail http.ClientError.Request { method: req.method, url: req.url.clone(), kind: .Transport { detail: "no reply left" } }
+        }
+    }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } {
+        let (slot, _) = http.BodyHandle.parts(cap, handle) ?? (0, 0)
+        wire.with { w => take_chunk(mut w, slot, max_bytes) }
+    }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } {
+        let _ = http.BodyHandle.unpack(cap, move handle)
+        wire.with { w => w.open -= 1 }
+    }
+    fn execute_all(reqs: [http.ClientRequest], max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> {
+        let _ = (reqs.len, max_in_flight)
+        []
+    }
+
+    fn sent() -> Vec<http.ClientRequest> { wire.with { w => [r.clone() for r in w.sent] } }
+    fn open_bodies() -> u64 { wire.with { w => w.open } }
+}
+
+priv fn server() -> nostr.Url fails { nostr.Error } { nostr.Url.parse("https://cdn.example/some/path?q=1")? }
+
+priv fn blob() -> Vec<u8> { std.bytes.of_str("blob") }
+
+priv fn blob_hash() -> nostr.Sha256Hash { nostr.Sha256Hash.digest(b"blob") }
+
+/// The descriptor a server gives for [[blob]].
+priv fn stored() -> Descriptor fails { nostr.Error } {
+    let hash = blob_hash()
+    Descriptor {
+        url: nostr.Url.parse("https://cdn.example/$hash.bin")?,
+        sha256: hash,
+        size: 4,
+        mime_type: "application/octet-stream",
+        uploaded: nostr.Timestamp.from_secs(1),
+    }
+}
+
+priv fn header(req: http.ClientRequest, name: str) -> Option<str> { req.headers.get(name) }
+
+priv fn text_of(bytes: [u8]) -> str {
+    match try std.text.from_utf8_slice(bytes) {
+        .Ok(text) => move text
+        .Err(_) => ""
+    }
+}
+
+priv fn body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Empty => ""
+        .Bytes { data } => text_of(data.view_of())
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+    }
+}
+
+/// The event JSON of the `Authorization` header.
+priv fn authorization_bytes(req: http.ClientRequest, alphabet: std.enc.Base64) -> str {
+    let value = header(req, "Authorization") ?? ""
+    if !value.starts_with("Nostr ") { return "" }
+    let encoded: view str = value[6..]
+    let .Ok(bytes) = try std.enc.base64_decode_vec(encoded, alphabet) else { return "" }
+    text_of(bytes.view_of())
+}
+
+/// The verified authorization event of a request.
+priv fn authorization(req: http.ClientRequest) -> nostr.Event fails { nostr.Error, std.json.Bad } {
+    let event: nostr.Event = std.json.decode(authorization_bytes(req, .UrlNoPad))?
+    event.verify()?
+    event
+}
+
+priv fn row(event: nostr.Event, index: u64) -> Vec<str> { event.tags.at(index).to_vec() }

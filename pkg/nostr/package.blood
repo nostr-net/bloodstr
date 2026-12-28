@@ -1,0 +1,13 @@
+Package {
+    name: "nostr"
+    version: "0.1.0"
+    caps: [.Clock, .Random]
+    test_caps: [.Clock, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bip340" }
+        Dep { name: "bech32" }
+        Dep { name: "ciphers" }
+        Dep { name: "unicode" }
+    ]
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

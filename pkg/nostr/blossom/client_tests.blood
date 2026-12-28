@@ -1,0 +1,424 @@
+namespace nostr.blossom
+
+priv fn expected(method: http.Method, url: str, headers: [(str, str)], move body: http.ClientBody) -> http.ClientRequest
+    fails { http.InvalidHeader } {
+    let req = http.ClientRequest { method, url: url.clone(), body, timeout: Options {}.timeout, max_response_bytes: std.u64.MAX }
+    for (name, value) in headers { req.headers.set(name, value)? }
+    req
+}
+
+test "an upload sends the bytes and their hash, with a content type only if one is given" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(500, ""), reply(500, ""), reply(500, ""), reply(500, "")]) } {
+        let at = server()?
+        let refused: Error = .Refused { status: 500, reason: .None }
+        let plain = try upload(at, blob())
+        assert plain is .Err(e) && e == refused
+        let typed = try upload(at, blob(), content_type: .Some("text/plain"))
+        assert typed is .Err(e) && e == refused
+        let media = try upload_media(at, blob())
+        assert media is .Err(e) && e == refused
+        let typed_media = try upload_media(at, blob(), content_type: .Some("image/png"))
+        assert typed_media is .Err(e) && e == refused
+        let sent = Script.sent()
+        let hex = blob_hash().to_hex()
+        assert sent[0] == put("https://cdn.example/upload", hex, "")?
+        assert sent[1] == put("https://cdn.example/upload", hex, "text/plain")?
+        assert sent[2] == put("https://cdn.example/media", hex, "")?
+        assert sent[3] == put("https://cdn.example/media", hex, "image/png")?
+        assert Script.open_bodies() == 0
+    }
+}
+
+priv fn put(url: str, hex: str, content_type: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    expected(.Put, url, [("X-SHA-256", hex.clone()), ("Content-Type", content_type.clone())], .Bytes { data: blob() })?
+}
+
+test "a signed upload carries a BUD-11 event scoped to the blob" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted([reply(201, std.json.encode(stored()?))]) } {
+        let descriptor = upload(server()?, blob())?
+        assert descriptor == stored()?
+        let event = authorization(Script.sent()[0])?
+        assert event.kind == .BlossomAuth
+        assert event.pubkey == author()?
+        assert event.content == "Blossom upload authorization"
+        assert event.tags.len() == 3
+        assert row(event, 0) == ["x", blob_hash().to_hex()]
+        assert row(event, 1) == ["expiration", "${event.created_at.secs + 300}"]
+        assert row(event, 2) == ["t", "upload"]
+    }
+}
+
+test "every operation signs its own action" {
+    let descriptor = std.json.encode(stored()?)
+    let replies: Vec<Reply> = [
+        reply(200, descriptor), reply(200, descriptor), reply(200, "[]"), reply(200, ""), reply(204, ""), reply(200, ""), reply(200, ""),
+        reply(200, "blob"),
+    ]
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted(move replies) } {
+        let at = server()?
+        let hash = blob_hash()
+        let _ = upload_media(at, blob())?
+        let _ = mirror(at, stored()?)?
+        let _ = list(at, author()?)?
+        let _ = contains(at, hash)?
+        delete(at, hash)?
+        let _ = check_upload(at, hash, 4)?
+        let _ = check_media(at, hash, 4)?
+        let _ = download(at, hash)?
+        let actions: Vec<(str, str)> = []
+        for req in Script.sent() {
+            let event = authorization(req)?
+            actions.push(((event.tags.value("t") ?? "").to_owned(), event.content.clone()))
+        }
+        assert actions == [
+            ("media", "Blossom media authorization"),
+            ("upload", "Blossom mirror authorization"),
+            ("list", "Blossom list authorization"),
+            ("get", "Blossom get authorization"),
+            ("delete", "Blossom delete authorization"),
+            ("upload", "Blossom upload preflight authorization"),
+            ("media", "Blossom upload preflight authorization"),
+            ("get", "Blossom get authorization"),
+        ]
+        // A list is scoped to the server, everything else to the blob.
+        assert row(authorization(Script.sent()[2])?, 0) == ["server", "cdn.example"]
+        assert row(authorization(Script.sent()[4])?, 0) == ["x", hash.to_hex()]
+    }
+}
+
+test "the description and the lifetime change the authorization" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted([reply(200, "")]) } {
+        delete(server()?, blob_hash(), description: .Some("Remove my cat"), lifetime: std.time.seconds(60))?
+        let event = authorization(Script.sent()[0])?
+        assert event.content == "Remove my cat"
+        assert event.tags.expiration() == .Some(event.created_at.add_secs(60))
+    }
+}
+
+test "a signer that cannot sign stops the request" {
+    provide { std.sys.Clock.Test, Refusing, Scripted([]) } {
+        let result = try delete(server()?, blob_hash())
+        assert result is .Err(e) && e == .Signer { cause: .Rejected { reason: "no" } }
+        assert Script.sent().is_empty()
+    }
+}
+
+priv layer Refusing: Authorizer {
+    fn authorize(authorization: Authorization) -> Option<nostr.Event> fails { nostr.Signer.Error } {
+        let _ = authorization
+        fail .Rejected { reason: "no" }
+    }
+}
+
+test "upload and mirror check the stored blob, not its MIME type" {
+    let original = stored()?
+    for status in [200u16, 201] {
+        for mismatch in ["none", "hash", "size", "url"] {
+            for mirrored in [false, true] {
+                let descriptor = stored()?
+                descriptor.mime_type = "text/plain"
+                match mismatch {
+                    "hash" => descriptor.sha256 = nostr.Sha256Hash.digest(b"other")
+                    "size" => descriptor.size += 1
+                    "url" => descriptor.url = nostr.Url.parse("https://cdn.example/wrong")?
+                    _ => ()
+                }
+                provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(status, std.json.encode(descriptor))]) } {
+                    let result = if mirrored { try mirror(server()?, original) } else { try upload(server()?, blob()) }
+                    match mismatch {
+                        "none" => assert result is .Ok(got) && got == descriptor
+                        "url" => assert result is .Err(e) && e == .InvalidDescriptorUrl { url: "https://cdn.example/wrong" }
+                        _ => assert result is .Err(e) && e == .DescriptorMismatch { sha256: descriptor.sha256, size: descriptor.size }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a descriptor URL names the hash at a public HTTP(S) address" {
+    let hash = blob_hash()
+    for url in ["https://cdn.example/$hash", "http://cdn.example/files/$hash.tar.gz"] {
+        let descriptor = stored()?
+        descriptor.url = nostr.Url.parse(url)?
+        assert (try check_stored(descriptor, hash, 4)).is_ok()
+    }
+    for url in [
+        "ftp://cdn.example/$hash",
+        "https://user:password@cdn.example/$hash",
+        "https://cdn.example/$hash?token=secret",
+        "https://cdn.example/$hash#fragment",
+        "https://cdn.example/$hash/",
+        "https://cdn.example/wrong.bin",
+    ] {
+        let descriptor = stored()?
+        descriptor.url = nostr.Url.parse(url)?
+        let result = try check_stored(descriptor, hash, 4)
+        assert result is .Err(e) && e == .InvalidDescriptorUrl { url: descriptor.url.as_str().to_owned() }
+    }
+}
+
+test "media optimization may change the hash and size" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(201, std.json.encode(stored()?))]) } {
+        let descriptor = upload_media(server()?, std.bytes.of_str("unoptimized media"))?
+        assert descriptor == stored()?
+        assert body_text(Script.sent()[0]) == "unoptimized media"
+    }
+}
+
+test "the descriptor answer is bounded with and without a content length" {
+    let descriptor = stored()?
+    for announced in [false, true] {
+        for oversized in [false, true] {
+            let body = std.json.encode(descriptor)
+            let size = if oversized { MAX_DESCRIPTOR_BYTES + 1 } else { MAX_DESCRIPTOR_BYTES }
+            while body.len() < size { body.push(" ") }
+            // Two chunks exercise the cumulative count.
+            let answer = Reply {
+                status: 201,
+                headers: if announced { [("Content-Length", "${body.len()}")] } else { [] },
+                body: move body,
+                chunk: MAX_DESCRIPTOR_BYTES / 2,
+            }
+            provide { std.sys.Clock.Test, Authorizer.None, Scripted([move answer]) } {
+                let result = try upload(server()?, blob())
+                if oversized {
+                    assert result is .Err(e) && e == .TooLarge { max: MAX_DESCRIPTOR_BYTES }
+                } else {
+                    assert result is .Ok(got) && got == descriptor
+                }
+                assert Script.open_bodies() == 0
+            }
+        }
+    }
+}
+
+test "an answer that is not a descriptor is refused" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(200, "{")]) } {
+        let result = try upload(server()?, blob())
+        assert result is .Err(e) && e is .BadResponse
+    }
+}
+
+test "a transport failure keeps its cause" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([]) } {
+        let result = try contains(server()?, blob_hash())
+        assert result is .Err(e) && e is .Http
+        assert result is .Err(e) && "$e" == "HEAD https://cdn.example/${blob_hash()}: transport: no reply left"
+    }
+}
+
+test "mirroring sends the blob's URL and metadata" {
+    let hash = blob_hash()
+    let origin = stored()?
+    origin.url = nostr.Url.parse("https://origin.example/$hash.bin")?
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(201, std.json.encode(stored()?))]) } {
+        let proof = PaymentProof { method: "cashu", proof: "cashuBproof" }
+        let _ = mirror(server()?, origin, payment: .Some(move proof))?
+        let want = expected(
+            .Put,
+            "https://cdn.example/mirror",
+            [
+                ("Content-Type", "application/json"),
+                ("X-SHA-256", hash.to_hex()),
+                ("X-Content-Length", "4"),
+                ("X-Content-Type", "application/octet-stream"),
+                ("X-cashu", "cashuBproof"),
+            ],
+            .Json { data: "{\"url\":\"https://origin.example/$hash.bin\"}" },
+        )?
+        assert Script.sent() == [want]
+    }
+}
+
+test "a server list is uploaded to its first server and mirrored to the others without the payment" {
+    let answer = std.json.encode(stored()?)
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(201, answer), reply(201, answer)]) } {
+        let servers = [nostr.Url.parse("https://a.example")?, nostr.Url.parse("https://b.example")?]
+        let proof = PaymentProof { method: "cashu", proof: "cashuBproof" }
+        let descriptors = upload_and_mirror(servers, blob(), payment: .Some(move proof))?
+        assert descriptors == [stored()?, stored()?]
+        let sent = Script.sent()
+        assert sent[0].url == "https://a.example/upload"
+        assert header(sent[0], "X-Cashu") == .Some("cashuBproof")
+        assert sent[1].url == "https://b.example/mirror"
+        assert header(sent[1], "X-Cashu") == .None
+    }
+}
+
+test "an empty server list uploads nowhere" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([]) } {
+        let result = try upload_and_mirror([], blob())
+        assert result is .Err(e) && e == .NoServers
+    }
+}
+
+priv fn legacy_options() -> Options {
+    // Text whose Base64 differs between the alphabets, whatever the time and the keys.
+    Options { description: .Some("\u{fff}\u{fff}\u{fff}"), payment: .Some(PaymentProof { method: "cashu", proof: "cashuBproof" }) }
+}
+
+test "a signed upload or mirror that is rejected is sent once more with the same event in padded Base64" {
+    let descriptor = stored()?
+    for status in [400u16, 401, 404] {
+        for mirrored in [false, true] {
+            let replies: Vec<Reply> = [reply(status, ""), reply(201, std.json.encode(descriptor))]
+            provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted(move replies) } {
+                let got = if mirrored {
+                    mirror(server()?, descriptor, legacy_options())?
+                } else {
+                    upload(server()?, blob(), legacy_options())?
+                }
+                assert got == descriptor
+                let sent = Script.sent()
+                assert sent.len() == 2
+                let first = authorization_bytes(sent[0], .UrlNoPad)
+                assert !first.is_empty()
+                assert authorization_bytes(sent[1], .Standard) == first
+                assert header(sent[1], "X-Cashu") == .Some("cashuBproof")
+                assert body_text(sent[0]) == body_text(sent[1])
+                assert Script.open_bodies() == 0
+            }
+        }
+    }
+}
+
+test "the legacy encoding is tried once, and only for signed requests the server rejects" {
+    for status in [400u16, 401, 404, 402, 403, 500] {
+        let replies: Vec<Reply> = [reply(status, ""), reply(status, ""), reply(status, "")]
+        provide { std.sys.Clock.Test, std.sys.Random.Fixed, nostr.Signer.Local(keys()?), Authorizer.Signed, Scripted(move replies) } {
+            let result = try upload(server()?, blob(), legacy_options())
+            assert result is .Err(e) && e == .Refused { status, reason: .None }
+            assert Script.sent().len() == if status == 400 || status == 401 || status == 404 { 2 } else { 1 }
+        }
+        provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(status, ""), reply(status, "")]) } {
+            let result = try upload(server()?, blob(), legacy_options())
+            assert result is .Err(e) && e == .Refused { status, reason: .None }
+            assert Script.sent().len() == 1
+        }
+    }
+}
+
+test "a preflight sends the blob's metadata and reads the server's answer" {
+    let hash = blob_hash()
+    let pay = Reply { status: 402, headers: [("X-Cashu", "creqArequest"), ("X-Reason", "payment needed")] }
+    let unreadable = Reply { status: 402, headers: [("X-Cashu", "not a request")] }
+    let replies: Vec<Reply> = [reply(200, ""), reply(404, ""), move pay, move unreadable, reply(413, "")]
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted(move replies) } {
+        let at = server()?
+        assert check_upload(at, hash, 4, content_type: .Some("application/pdf"))? == .Accepted
+        assert check_media(at, hash, 4)? == .Unsupported
+        assert check_upload(at, hash, 4)? == .PaymentRequired([PaymentRequest { method: "cashu", request: "creqArequest" }])
+        let invalid = try check_upload(at, hash, 4)
+        assert invalid is .Err(e) && e == .InvalidPaymentRequest
+        let large = try check_upload(at, hash, 4)
+        assert large is .Err(e) && e == .Refused { status: 413, reason: .None }
+        let want = expected(
+            .Head,
+            "https://cdn.example/upload",
+            [("X-SHA-256", hash.to_hex()), ("X-Content-Length", "4"), ("X-Content-Type", "application/pdf")],
+            .Empty,
+        )?
+        assert Script.sent()[0] == want
+        assert Script.sent()[1].url == "https://cdn.example/media"
+    }
+}
+
+test "a 402 answer gives the payments the server takes" {
+    let pay = Reply { status: 402, headers: [("X-Cashu", "creqArequest"), ("X-Lightning", "lnbc1invoice")] }
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([move pay]) } {
+        let result = try download(server()?, blob_hash())
+        assert result is .Err(e) && e == .PaymentRequired {
+            requests: [
+                PaymentRequest { method: "cashu", request: "creqArequest" },
+                PaymentRequest { method: "lightning", request: "lnbc1invoice" },
+            ],
+        }
+    }
+}
+
+test "a payment proof is checked before anything is sent" {
+    for (method, proof) in [("cashu", "cashuAtoken"), ("lightning", "abc"), ("", "x"), ("other", "")] {
+        provide { std.sys.Clock.Test, Authorizer.None, Scripted([]) } {
+            let payment = PaymentProof { method: method.clone(), proof: proof.clone() }
+            let result = try upload(server()?, blob(), payment: .Some(move payment))
+            assert result is .Err(e) && e == .InvalidPaymentProof { method: method.clone() }
+            assert Script.sent().is_empty()
+        }
+    }
+}
+
+test "a header value with a line break is refused" {
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([]) } {
+        let result = try upload(server()?, blob(), content_type: .Some("text/plain\r\nX-Injected: 1"))
+        assert result is .Err(e) && e is .InvalidHeader
+        assert Script.sent().is_empty()
+    }
+}
+
+test "a list page sends its cursor, limit and time bounds" {
+    let public_key = author()?
+    let cursor = nostr.Sha256Hash.digest(b"cursor")
+    let one: Vec<Descriptor> = [stored()?]
+    let page = std.json.encode(one)
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted([reply(200, page), reply(200, "[]")]) } {
+        let listed = list(server()?, public_key)?
+        assert listed == [stored()?]
+        let empty = list(
+            server()?,
+            public_key,
+            cursor: .Some(cursor),
+            limit: .Some(25),
+            since: .Some(nostr.Timestamp.from_secs(5)),
+            until: .Some(nostr.Timestamp.from_secs(9)),
+        )?
+        assert empty.is_empty()
+        let path = "https://cdn.example/list/${public_key.to_hex()}"
+        assert Script.sent()[0].url == path
+        assert Script.sent()[1].url == "$path?cursor=$cursor&limit=25&since=5&until=9"
+    }
+}
+
+test "contains and delete read the status" {
+    let hash = blob_hash()
+    let forbidden = Reply { status: 403, headers: [("X-Reason", "no coffee")] }
+    let replies: Vec<Reply> = [reply(200, ""), reply(404, ""), move forbidden, reply(204, ""), reply(401, "")]
+    provide { std.sys.Clock.Test, Authorizer.None, Scripted(move replies) } {
+        let at = server()?
+        assert contains(at, hash)?
+        assert !contains(at, hash)?
+        let failed = try contains(at, hash)
+        assert failed is .Err(e) && e == .Refused { status: 403, reason: .Some("no coffee") }
+        assert failed is .Err(e) && "$e" == "the server answered 403 Forbidden: no coffee"
+        delete(at, hash)?
+        let refused = try delete(at, hash)
+        assert refused is .Err(e) && e == .Refused { status: 401, reason: .None }
+        assert Script.sent()[0] == expected(.Head, "https://cdn.example/$hash", [], .Empty)?
+        assert Script.sent()[3] == expected(.Delete, "https://cdn.example/$hash", [], .Empty)?
+        assert Script.open_bodies() == 0
+    }
+}
+
+test "a report sends the signed event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Scripted([reply(200, "")]) } {
+        let tags = nostr.Tags.new()
+        let hex = blob_hash().to_hex()
+        tags.push_row(["x", hex, "spam"])
+        let event = signed(nostr.Draft { kind: .Reporting, content: "spam", tags })?
+        report(server()?, event)?
+        let want = expected(.Put, "https://cdn.example/report", [("Content-Type", "application/json")], .Json { data: std.json.encode(event) })?
+        assert Script.sent() == [want]
+    }
+}
+
+test "only a report that names a blob is sent" {
+    provide { std.sys.Clock.Test, std.sys.Random.Fixed, Scripted([]) } {
+        let note = signed(nostr.Draft { kind: .TextNote, content: "not a report" })?
+        let empty = signed(nostr.Draft { kind: .Reporting })?
+        for event in [note, empty] {
+            let result = try report(server()?, event)
+            assert result is .Err(e) && e == .NotAReport
+        }
+        assert Script.sent().is_empty()
+    }
+}

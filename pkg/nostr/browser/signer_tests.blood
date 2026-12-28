@@ -1,0 +1,155 @@
+namespace nostr.browser
+
+priv const SECRET: str = "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e"
+
+priv fn user_keys() -> nostr.Keys fails { nostr.Error } { nostr.Keys.parse(SECRET)? }
+
+priv fn author() -> nostr.PublicKey fails { nostr.Error } {
+    let keys = user_keys()?
+    defer keys.wipe()
+    keys.public_key()
+}
+
+priv fn hello() -> nostr.Draft {
+    nostr.Draft { kind: .TextNote, content: "hello", created_at: .Some(nostr.Timestamp { secs: 1700000000 }) }
+}
+
+/// A `window.nostr` that expects one request and gives one reply.
+priv layer Window.Fixed(move request: str, move reply: str): Window {
+    fn call(got: str) -> str {
+        assert got == request
+        reply.clone()
+    }
+}
+
+/// A `window.nostr` with the same reply to everything.
+priv layer Window.Always(move reply: str): Window {
+    fn call(_request: str) -> str { reply.clone() }
+}
+
+/// The event an extension makes of the `signEvent` request, `content` replaced if it is not empty.
+priv fn extension_signs(request: str, content: str) -> str needs { std.sys.Clock, std.sys.Random } {
+    let prefix = "{\"method\":\"signEvent\",\"args\":["
+    assert request.starts_with(prefix)
+    let signed: Option<str> = try {
+        let draft: nostr.Draft = std.json.decode<nostr.Draft>(request[prefix.len()..request.len() - 2])?
+        if !content.is_empty() { draft.content = content.clone() }
+        let keys = user_keys()?
+        defer keys.wipe()
+        "{\"result\":${std.json.encode(draft.sign(keys)?)}}"
+    }
+    signed ?? ""
+}
+
+/// An extension that reports the account `account` and signs like a real one, but `content` instead
+/// of what it was asked.
+priv layer Window.Signing(account: nostr.PublicKey, move content: str): Window needs { std.sys.Clock, std.sys.Random } {
+    fn call(request: str) -> str {
+        if request.contains("\"getPublicKey\"") { return "{\"result\":\"$account\"}" }
+        extension_signs(request, content)
+    }
+}
+
+priv fn public_key_reply(reply: str) -> str needs { std.sys.Clock } {
+    provide { Window.Fixed("{\"method\":\"getPublicKey\",\"args\":[]}", reply.clone()) } {
+        provide { Signer } {
+            match (try nostr.Signer.public_key()) {
+                .Ok(key) => "$key"
+                .Err(e) => "$e"
+            }
+        }
+    }
+}
+
+test "the public key is the extension's" {
+    provide { std.sys.Clock.Test } {
+        let user = author()?
+        assert public_key_reply("{\"result\":\"$user\"}") == "$user"
+    }
+}
+
+test "every failure of the page is an error of the signer" {
+    provide { std.sys.Clock.Test } {
+        assert public_key_reply(r#"{"missing":"window.nostr"}"#) == "the signer is unavailable: the page has no window.nostr function window.nostr"
+        assert public_key_reply(r#"{"missing":"getPublicKey"}"#) == "the signer is unavailable: the page has no window.nostr function getPublicKey"
+        assert public_key_reply(r#"{"error":"not granted"}"#) == "the signer refused: not granted"
+        for reply in ["{}", "", r#"{"result":42}"#, r#"{"result":"nothex"}"#] {
+            assert public_key_reply(reply) == "the signer sent an invalid answer"
+        }
+    }
+}
+
+test "a page without window.nostr has no signer" {
+    provide { Window.Fixed("{\"method\":\"\",\"args\":[]}", r#"{"missing":"window.nostr"}"#) } { assert !is_available() }
+    provide { Window.Fixed("{\"method\":\"\",\"args\":[]}", "{}") } { assert is_available() }
+}
+
+test "a draft is signed by the extension and checked" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let user = author()?
+        provide { Window.Signing(user, "") } {
+            provide { Signer } {
+                let event = nostr.Signer.sign(hello())?
+                assert event.content == "hello" && event.created_at.secs == 1700000000 && event.pubkey == user
+                event.verify()?
+            }
+        }
+        provide { Window.Signing(user, "changed") } {
+            provide { Signer } {
+                assert (try nostr.Signer.sign(hello())) is .Err(e) && e == .BadResponse
+            }
+        }
+        for reply in [r#"{"result":"signed"}"#, r#"{"result":{}}"#] {
+            provide { Window.Always(reply.clone()) } {
+                provide { Signer } {
+                    assert (try nostr.Signer.sign(hello())) is .Err(e) && e == .BadResponse
+                }
+            }
+        }
+    }
+}
+
+test "an event signed by another account is refused" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        let other = nostr.Keys.generate()?
+        defer other.wipe()
+        // The user switched accounts: what is signed now is not by the key the program was given.
+        provide { Window.Signing(other.public_key(), "") } {
+            provide { Signer } {
+                assert (try nostr.Signer.sign(hello())) is .Err(e) && e == .BadResponse
+            }
+        }
+    }
+}
+
+/// Runs one encryption operation through a `window.nostr` that expects it.
+priv fn ciphered(cipher: nostr.Cipher, encrypting: bool, peer: nostr.PublicKey, reply: str) -> str needs { std.sys.Clock } {
+    let space: str = match cipher { .Nip04 => "nip04", .Nip44 => "nip44" }
+    let operation: str = if encrypting { "encrypt" } else { "decrypt" }
+    let request = "{\"method\":\"$space.$operation\",\"args\":[\"$peer\",\"a \\\"b\\\"\\n\"]}"
+    provide { Window.Fixed(move request, reply.clone()) } {
+        provide { Signer } {
+            let done: Result<str, nostr.Signer.Error> = if encrypting {
+                try nostr.Signer.encrypt(peer, "a \"b\"\n", cipher)
+            } else {
+                try nostr.Signer.decrypt(peer, "a \"b\"\n", cipher)
+            }
+            match done {
+                .Ok(result) => result.clone()
+                .Err(e) => "$e"
+            }
+        }
+    }
+}
+
+test "encryption requests name the scheme, the function and the arguments" {
+    provide { std.sys.Clock.Test } {
+        let peer = author()?
+        let ciphers: [nostr.Cipher; 2] = [.Nip04, .Nip44]
+        for cipher in ciphers {
+            assert ciphered(cipher, true, peer, r#"{"result":"done"}"#) == "done"
+            assert ciphered(cipher, false, peer, r#"{"result":"done"}"#) == "done"
+        }
+        assert ciphered(.Nip44, true, peer, r#"{"missing":"nip44.encrypt"}"#) == "${nostr.Signer.Error.Unsupported { cipher: .Nip44 }}"
+    }
+}

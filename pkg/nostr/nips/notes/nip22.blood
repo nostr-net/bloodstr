@@ -1,0 +1,179 @@
+/// NIP-22: comments.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/22.md>
+namespace nostr.nip22
+
+/// What a comment points at: the root of its thread or what it answers. A tag holds one relay, so
+/// only the first of a pointer is written.
+@derive(Eq, Show)
+pub enum Target {
+    /// `e`. A missing kind writes no `k` tag, though NIP-22 asks for one.
+    Event(nostr.nip19.Event)
+    /// `a`: the latest event at an address.
+    Address(nostr.nip19.Address)
+    /// `i`: something outside of Nostr (NIP-73).
+    External { id: nostr.nip73.ExternalId, hint: Option<nostr.Url> = .None }
+}
+
+/// The address of a replaceable or addressable event, any other event by its ID.
+pub fn Target.from_event(event: nostr.Event, relay: Option<nostr.RelayUrl> = .None) -> Target {
+    let relays: Vec<nostr.RelayUrl> = []
+    if relay is .Some(hint) { relays.push(hint.clone()) }
+    match move event.address() {
+        .Some(address) => .Address(nostr.nip19.Address { address, relays })
+        .None => .Event(nostr.nip19.Event { id: event.id, author: .Some(event.pubkey), kind: .Some(event.kind), relays })
+    }
+}
+
+/// A comment (kind 1111).
+@derive(Eq, Show)
+pub struct Comment {
+    pub content: str
+    pub root: Target
+    /// The comment or event answered; absent for a comment on `root` itself.
+    pub parent: Option<Target> = .None
+}
+
+pub fn Comment.to_draft(c: Comment) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Comment, content: c.content.clone() }
+    push_targets(mut draft.tags, c.root, c.parent)
+    draft
+}
+
+pub fn Comment.parse(event: nostr.Event) -> Comment fails { nostr.Error } {
+    if event.kind != .Comment { fail nostr.Error.WrongKind { expected: .Comment, found: event.kind } }
+    let (root, parent) = parse_targets(event.tags)?
+    Comment { content: event.content.clone(), root, parent }
+}
+
+/// Appends the tags of a NIP-22 thread: uppercase ones for the root, then lowercase ones for the
+/// parent, which is the root itself when absent. For the other events threaded this way.
+pub fn push_targets(mut tags: nostr.Tags, root: Target, parent: Option<Target>) {
+    push_target(mut tags, root, ROOT)
+    match parent {
+        .Some(answered) => push_target(mut tags, answered, PARENT)
+        .None => push_target(mut tags, root, PARENT)
+    }
+}
+
+/// The root and, unless it is the root itself, the parent that the tags name. Of `a`, `e` and `i`
+/// tags, the first that applies counts, in that order: a comment on an address may name the version
+/// it saw with an `e` tag. An address or external content needs a matching `k` tag. An event without
+/// lowercase tags answers its root.
+pub fn parse_targets(tags: nostr.Tags) -> (Target, Option<Target>) fails { nostr.Error } {
+    let .Some(root) = target_of(tags, ROOT)? else { fail nostr.Error.MissingTag { name: "E" } }
+    let parent = target_of(tags, PARENT)?
+    if parent is .Some(answered) && answered == root { return (root, .None) }
+    (root, parent)
+}
+
+/// The tag names of one of the two places a thread points at.
+priv struct Names {
+    address: str
+    event: str
+    external: str
+    kind: str
+    author: str
+}
+
+priv const ROOT: Names = Names { address: "A", event: "E", external: "I", kind: "K", author: "P" }
+priv const PARENT: Names = Names { address: "a", event: "e", external: "i", kind: "k", author: "p" }
+
+priv fn push_target(mut tags: nostr.Tags, target: Target, names: Names) {
+    match target {
+        .Event(event) => {
+            let id = event.id.to_hex()
+            let author = match event.author { .Some(pubkey) => pubkey.to_hex(), .None => "" }
+            let relay: view str = if event.relays.is_empty() { "" } else { event.relays[0].as_str() }
+            nostr.internal.push_trimmed(mut tags, [names.event, id, relay, author])
+            if event.author is .Some(_) { nostr.internal.push_trimmed(mut tags, [names.author, author, relay]) }
+            if event.kind is .Some(kind) {
+                let number = "$kind"
+                tags.push_row([names.kind, number])
+            }
+        }
+        .Address(at) => {
+            let address = "${at.address}"
+            let author = at.address.pubkey.to_hex()
+            let number = "${at.address.kind}"
+            let relay: view str = if at.relays.is_empty() { "" } else { at.relays[0].as_str() }
+            nostr.internal.push_trimmed(mut tags, [names.address, address, relay])
+            nostr.internal.push_trimmed(mut tags, [names.author, author, relay])
+            tags.push_row([names.kind, number])
+        }
+        .External { id, hint } => {
+            let text = "$id"
+            let url: view str = match hint { .Some(at) => at.as_str(), .None => "" }
+            let kind = "${id.kind()}"
+            nostr.internal.push_trimmed(mut tags, [names.external, text, url])
+            tags.push_row([names.kind, kind])
+        }
+    }
+}
+
+/// `.None` when no tag of this place is there; fails when those there name nothing.
+priv fn target_of(tags: nostr.Tags, names: Names) -> Option<Target> fails { nostr.Error } {
+    let address: Option<nostr.nip19.Address> = .None
+    let event: Option<nostr.nip19.Event> = .None
+    let external: Option<(nostr.nip73.ExternalId, Option<nostr.Url>)> = .None
+    let kind: Option<nostr.Kind> = .None
+    let class: Option<nostr.nip73.Kind> = .None
+    let broken: Option<str> = .None
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        let name = tag.name()
+        if name == names.address {
+            let parsed = try nostr.internal.address_pointer(tag)
+            match move parsed {
+                .Ok(found) => { if address.is_none() { address = .Some(found) } }
+                .Err(_) => broken = .Some(names.address.clone())
+            }
+        } else if name == names.event {
+            let parsed = try nostr.internal.event_pointer(tag, 3)
+            match move parsed {
+                .Ok(found) => { if event.is_none() { event = .Some(found) } }
+                .Err(_) => broken = .Some(names.event.clone())
+            }
+        } else if name == names.external {
+            let parsed = try nostr.nip73.ExternalId.parse(tag.value() ?? "")
+            match move parsed {
+                .Ok(id) => {
+                    if external.is_none() {
+                        let hint: Option<nostr.Url> = match tag.optional(2) {
+                            .Some(url) => (try nostr.Url.parse(url)).ok()
+                            .None => .None
+                        }
+                        external = .Some((id, hint))
+                    }
+                }
+                .Err(_) => broken = .Some(names.external.clone())
+            }
+        } else if name == names.kind {
+            let value: view str = tag.value() ?? ""
+            match try nostr.Kind.parse(value) {
+                .Ok(number) => { if kind.is_none() { kind = .Some(number) } }
+                .Err(_) => {
+                    let parsed = try nostr.nip73.Kind.parse(value)
+                    if move parsed is .Ok(found) && class.is_none() { class = .Some(found) }
+                }
+            }
+        }
+    }
+    if move address is .Some(at) {
+        if kind != .Some(at.address.kind) { fail nostr.Error.InvalidTag { name: names.kind.clone() } }
+        return .Some(.Address(at))
+    }
+    if move event is .Some(found) {
+        found.kind = kind
+        return .Some(.Event(found))
+    }
+    if move external is .Some(found) {
+        let (id, hint) = found
+        if class != .Some(id.kind()) { fail nostr.Error.InvalidTag { name: names.kind.clone() } }
+        return .Some(.External { id, hint })
+    }
+    match broken {
+        .Some(name) => fail nostr.Error.InvalidTag { name: name.clone() }
+        .None => .None
+    }
+}

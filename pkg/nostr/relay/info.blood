@@ -1,0 +1,72 @@
+/// What the relay answers over HTTP: the upgrade to WebSocket, and its NIP-11 document.
+namespace nostr.relay
+
+priv const CORS: str = "access-control-allow-origin: *\r\naccess-control-allow-headers: *\r\naccess-control-allow-methods: GET, OPTIONS\r\n"
+
+priv const PREFLIGHT: str = "HTTP/1.1 204 No Content\r\nconnection: close\r\n"
+
+/// The NIPs a relay implements by itself.
+priv const SUPPORTED_NIPS: [u16; 10] = [1, 9, 11, 40, 42, 45, 50, 62, 70, 77]
+
+/// The answer to what has arrived of a request.
+priv enum Answer {
+    Incomplete
+    Send { response: str, after: After }
+    Refuse { why: str }
+}
+
+/// `seen` is how much of `input` an earlier call found incomplete.
+///
+priv fn answer_of(hub: Hub, input: [u8], seen: u64) -> Answer {
+    let head: wsocket.RequestHead = match try wsocket.RequestHead.read(input, seen) {
+        .Ok(read) => match read {
+            .Some(head) => head.clone()
+            .None => return .Incomplete
+        }
+        .Err(e) => return .Refuse { why: "$e" }
+    }
+    if head.header("upgrade") is .None {
+        if head.method == "OPTIONS" { return .Send { response: "$PREFLIGHT$CORS\r\n", after: .Close } }
+        if head.method == "GET" && wants_document(head) { return .Send { response: hub.info.clone(), after: .Close } }
+    }
+    match try wsocket.upgrade_response(input, 0) {
+        .Ok(response) => match response {
+            .Some(response) => .Send { response: response.clone(), after: .Upgrade }
+            .None => .Incomplete
+        }
+        .Err(e) => .Refuse { why: "$e" }
+    }
+}
+
+priv fn wants_document(head: wsocket.RequestHead) -> bool {
+    let .Some(accept) = head.header("accept") else { return false }
+    std.text.ascii_lower_str(accept).contains(nostr.nip11.MEDIA_TYPE)
+}
+
+priv fn to_u32_capped(n: u64) -> u32 { std.num.min(n, std.u32.MAX.to_u64()).to_u32() }
+
+/// The configured document, with the relay's own NIPs and limits where it names none.
+priv fn document(config: Config) -> nostr.nip11.Document {
+    let info = config.info.clone()
+    if info.supported_nips is .None { info.supported_nips = .Some([nip for nip in SUPPORTED_NIPS]) }
+    if info.limitation is .None {
+        let limits = config.limits
+        info.limitation = .Some(nostr.nip11.Limitation {
+            max_message_length: .Some(to_u32_capped(limits.max_message_bytes)),
+            max_subscriptions: .Some(to_u32_capped(limits.max_subscriptions)),
+            max_limit: .Some(to_u32_capped(limits.max_results)),
+            default_limit: .Some(to_u32_capped(limits.max_results)),
+            max_subid_length: .Some(to_u32_capped(limits.max_subscription_id_bytes)),
+            min_pow_difficulty: config.min_difficulty,
+            auth_required: .Some(config.auth is .ReadAndWrite),
+            restricted_writes: .Some(config.owner is .Some(_)),
+        })
+    }
+    info
+}
+
+/// The whole response that serves the document.
+priv fn document_response(config: Config) -> str {
+    let body = std.json.encode(document(config))
+    "HTTP/1.1 200 OK\r\ncontent-type: ${nostr.nip11.MEDIA_TYPE}\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n$CORS\r\n$body"
+}

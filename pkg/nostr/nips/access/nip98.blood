@@ -1,0 +1,124 @@
+/// NIP-98: HTTP authorization by a signed event in the `Authorization` header.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/98.md>
+namespace nostr.nip98
+
+priv const SCHEME: str = "Nostr"
+/// The events are small; this bounds what a server decodes.
+pub const MAX_EVENT_SIZE: u64 = 65_536
+priv const MAX_ENCODED_EVENT_SIZE: u64 = 87_384
+
+@derive(Eq)
+pub enum Error {
+    /// Not `Nostr <base64>`.
+    MalformedHeader
+    TooLarge
+    /// The decoded bytes are no event.
+    InvalidEvent { cause: std.json.Bad }
+    WrongKind { found: nostr.Kind }
+    /// The `u` tag is missing or names another URL.
+    UrlMismatch
+    /// The `method` tag is missing or names another method.
+    MethodMismatch
+    /// `created_at` is more than 60 seconds old or more than 30 seconds ahead.
+    Stale { created_at: nostr.Timestamp }
+    /// A body was received but the `payload` tag is missing or has another hash.
+    PayloadMismatch
+    /// The ID or the signature is wrong.
+    Unverified { cause: nostr.Error }
+    /// The event could not be signed.
+    Signer { cause: nostr.Signer.Error }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .MalformedHeader => s.push("not a `Nostr` authorization header")
+            .TooLarge => s.push("the authorization event is too large")
+            .InvalidEvent { cause } => s.push("invalid authorization event: $cause")
+            .WrongKind { found } => s.push("an authorization event has kind 27235, not $found")
+            .UrlMismatch => s.push("the authorization is for another URL")
+            .MethodMismatch => s.push("the authorization is for another method")
+            .Stale { created_at } => s.push("the authorization of time $created_at is not current")
+            .PayloadMismatch => s.push("the authorization is for another request body")
+            .Unverified { cause } => s.push("$cause")
+            .Signer { cause } => s.push("$cause")
+        }
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Method { Get, Head, Post, Put, Patch, Delete }
+
+/// The upper-case name, as in the request line.
+pub fn Method.as_str(m: Method) -> view str {
+    match m { .Get => "GET", .Head => "HEAD", .Post => "POST", .Put => "PUT", .Patch => "PATCH", .Delete => "DELETE" }
+}
+
+impl Show for Method { fn show(x: Method, mut s: str) { s.push(x.as_str()) } }
+
+/// The HTTP request an authorization is for.
+@derive(Eq, Show)
+pub struct Request {
+    /// The absolute URL, query included.
+    pub url: nostr.Url
+    pub method: Method
+    /// SHA-256 of the body.
+    pub payload: Option<nostr.Sha256Hash> = .None
+}
+
+/// The event (kind 27235) that authorizes the request.
+pub fn Request.to_draft(r: Request) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["u", r.url.as_str()])
+    tags.push_row(["method", r.method.as_str()])
+    if r.payload is .Some(hash) {
+        let hex = hash.to_hex()
+        tags.push_row(["payload", hex])
+    }
+    nostr.Draft { kind: .HttpAuth, tags }
+}
+
+/// The value of the `Authorization` header, signed by the ambient signer.
+pub fn Request.authorization(r: Request) -> str needs { nostr.Signer } fails { Error } {
+    let event = nostr.Signer.sign(r.to_draft()) catch { e => fail Error.Signer { cause: e } }
+    let json = std.json.encode(event)
+    let encoded = std.enc.base64_str(std.bytes.of_str(json), .Standard)
+    "$SCHEME $encoded"
+}
+
+/// Checks the header a server received with `r` at `now` and returns who signed it. Give
+/// `r.payload` to require the hash of the received body.
+pub fn Request.verify(r: Request, header: str, now: nostr.Timestamp) -> nostr.PublicKey fails { Error } {
+    let event = decode_header(header)?
+    if event.kind != .HttpAuth { fail .WrongKind { found: event.kind } }
+
+    let url = event.tags.value("u") ?? fail Error.UrlMismatch
+    if (try nostr.Url.parse(url.to_owned())) is .Ok(named) && named == r.url {} else { fail .UrlMismatch }
+    if (event.tags.value("method") ?? "") != r.method.as_str() { fail .MethodMismatch }
+
+    let created_at = event.created_at.secs
+    let stale = if now.secs > created_at { now.secs - created_at > 60 } else { created_at - now.secs > 30 }
+    if stale { fail .Stale { created_at: event.created_at } }
+
+    if r.payload is .Some(expected) {
+        let hex = event.tags.value("payload") ?? fail Error.PayloadMismatch
+        if (try nostr.Sha256Hash.from_hex(hex.to_owned())) is .Ok(named) && named == expected {} else { fail .PayloadMismatch }
+    }
+
+    event.verify() catch { e => fail Error.Unverified { cause: e } }
+    event.pubkey
+}
+
+priv fn decode_header(header: str) -> nostr.Event fails { Error } {
+    let space = header.find(" ") catch { _ => fail Error.MalformedHeader }
+    let encoded: view str = header[space + 1..]
+    if header[..space] != SCHEME || encoded.is_empty() { fail .MalformedHeader }
+    // Bound what the sender controls before Base64 allocates its buffer.
+    if encoded.len() > MAX_ENCODED_EVENT_SIZE { fail .TooLarge }
+    let decoded = std.enc.base64_decode_vec_with(encoded, .Standard, .Strict) catch {
+        std.Malformed { at: _ } => fail Error.MalformedHeader
+    }
+    if decoded.len() > MAX_EVENT_SIZE { fail .TooLarge }
+    std.json.decode_bytes<nostr.Event>(decoded) catch { bad => fail Error.InvalidEvent { cause: bad } }
+}

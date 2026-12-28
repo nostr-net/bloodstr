@@ -1,0 +1,121 @@
+/// Exercises package `nostr`; lines of fixed inputs must be equal on every target.
+namespace wasm_check
+
+priv const SECRET: str = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99"
+priv const OTHER: str = "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e"
+priv const TEXT: str = "gm #nostr https://example.com nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet"
+priv const ROUNDS: u64 = 200
+
+priv fn line(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(": ")
+    out.push(value)
+    out.push("\n")
+}
+
+/// The note of the report, signed without randomness so that every target writes the same bytes.
+priv fn fixed_event(keys: nostr.Keys) -> nostr.Event needs { std.sys.Clock } fails { nostr.Error, bip340.Error } {
+    let draft = nostr.Draft {
+        kind: .TextNote, content: TEXT, tags: nostr.Tags.from_rows([["t", "nostr"]])?,
+        created_at: .Some(nostr.Timestamp { secs: 1700000000 }),
+    }
+    let rumor = draft.to_rumor(keys.public_key())
+    let pair = bip340.Keypair.from_bytes(keys.expose_secret())?
+    defer pair.wipe()
+    let sig = nostr.Signature { bytes: pair.sign(rumor.id.bytes, [0; 32]) }
+    nostr.Event {
+        id: rumor.id, pubkey: rumor.pubkey, created_at: rumor.created_at, kind: rumor.kind,
+        tags: rumor.tags.clone(), content: rumor.content.clone(), sig,
+    }
+}
+
+/// Everything with fixed inputs.
+priv fn fixed(mut out: str, keys: nostr.Keys, other: nostr.Keys)
+    needs { std.sys.Clock }
+    fails { nostr.Error, bip340.Error, nostr.nip44.Error, std.json.Bad } {
+    line(mut out, "public key", "${keys.public_key()}")
+    line(mut out, "npub", keys.public_key().to_bech32())
+
+    let event = fixed_event(keys)?
+    event.verify()?
+    line(mut out, "event", std.json.encode(event))
+    line(mut out, "nevent", nostr.nip19.Event { id: event.id }.to_bech32()?)
+    let parsed = std.json.decode<nostr.Event>(std.json.encode(event))?
+    line(mut out, "reparsed", if parsed == event { "equal" } else { "different" })
+
+    line(mut out, "metadata", std.json.encode(nostr.Metadata { name: .Some("alice"), about: .Some("wasm") }))
+    let filter = nostr.Filter { kinds: .Some([.TextNote]), authors: .Some([keys.public_key()]), limit: .Some(3) }
+    line(mut out, "filter", std.json.encode(filter))
+
+    let key = nostr.nip44.ConversationKey.derive(keys, other.public_key())?
+    defer key.wipe()
+    let payload = std.enc.base64_str(key.seal(TEXT, [7; 32])?.view_of(), .Standard)
+    line(mut out, "nip44", payload)
+    line(mut out, "nip44 opened", nostr.nip44.decrypt(other, keys.public_key(), payload)?)
+
+    let tokens: u64 = 0
+    let it = nostr.tokenize(TEXT)
+    while it.next() is .Some(_) { tokens += 1 }
+    line(mut out, "tokens", "$tokens")
+}
+
+priv fn password() -> std.crypto.Secret<Vec<u8>> { std.crypto.Secret.new(std.bytes.of_str("password")) }
+
+/// What needs randomness and the clock.
+priv fn live(mut out: str)
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.nip04.Error, nostr.nip44.Error, nostr.nip49.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let other = nostr.Keys.generate()?
+    defer other.wipe()
+    let event = nostr.Draft { kind: .TextNote, content: TEXT }.sign(keys)?
+    event.verify()?
+    line(mut out, "random keys", "signed and verified")
+    line(mut out, "clock", if event.created_at.secs > 1700000000 { "after 2023" } else { "wrong: ${event.created_at.secs}" })
+
+    let sealed = nostr.nip44.encrypt(keys, other.public_key(), TEXT)?
+    let opened = nostr.nip44.decrypt(other, keys.public_key(), sealed)?
+    line(mut out, "nip44 round trip", if opened == TEXT { "ok" } else { "differs" })
+    let sealed4 = nostr.nip04.encrypt(keys, other.public_key(), TEXT)?
+    let opened4 = nostr.nip04.decrypt(other, keys.public_key(), sealed4)?
+    line(mut out, "nip04 round trip", if opened4 == TEXT { "ok" } else { "differs" })
+
+    let phrase = password()
+    defer phrase.wipe()
+    let encrypted = nostr.nip49.encrypt(keys, phrase, 12)?
+    let secret = encrypted.decrypt(phrase)?
+    defer secret.wipe()
+    line(mut out, "nip49 round trip", if secret.public_key() == keys.public_key() { "ok" } else { "differs" })
+
+    let id = event.id.bytes
+    let signature = event.sig
+    let start = std.sys.Clock.now()
+    for _ in 0..ROUNDS { signature = keys.sign(id)? }
+    let signed = std.sys.Clock.now()
+    let valid: u64 = 0
+    for _ in 0..ROUNDS { if bip340.verify(keys.public_key().bytes, id, signature.bytes) { valid += 1 } }
+    let verified = std.sys.Clock.now()
+    line(mut out, "verified", "$valid")
+    line(mut out, "time sign ns", "${(signed - start) / ROUNDS}")
+    line(mut out, "time verify ns", "${(verified - signed) / ROUNDS}")
+}
+
+priv fn write_report(mut out: str)
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, bip340.Error, nostr.nip04.Error, nostr.nip44.Error, nostr.nip49.Error, std.json.Bad } {
+    let keys = nostr.Keys.parse(SECRET)?
+    defer keys.wipe()
+    let other = nostr.Keys.parse(OTHER)?
+    defer other.wipe()
+    fixed(mut out, keys, other)?
+    live(mut out)?
+}
+
+/// The whole report; a failure ends it with an `error:` line.
+pub fn report() -> str needs { std.sys.Clock, std.sys.Random } {
+    let out = ""
+    let written: Option<()> = try write_report(mut out)
+    if written.is_none() { line(mut out, "error", "a step failed") }
+    out
+}

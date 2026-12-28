@@ -1,0 +1,38 @@
+/// NIP-A0: voice messages. Their content is the URL of a short audio file.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/A0.md>
+namespace nostr.nipa0
+
+/// A voice message (kind 1222).
+@derive(Eq, Show)
+pub struct Message {
+    pub url: nostr.Url
+}
+
+pub fn Message.to_draft(m: Message) -> nostr.Draft { nostr.Draft { kind: .VoiceMessage, content: m.url.as_str().to_owned() } }
+
+pub fn Message.parse(event: nostr.Event) -> Message fails { nostr.Error } {
+    if event.kind != .VoiceMessage { fail nostr.Error.WrongKind { expected: .VoiceMessage, found: event.kind } }
+    Message { url: nostr.Url.parse(event.content)? }
+}
+
+/// A voice message in reply (kind 1244), threaded as a NIP-22 comment is.
+@derive(Eq, Show)
+pub struct Reply {
+    pub url: nostr.Url
+    pub root: nostr.nip22.Target
+    /// What is answered; absent for a reply to `root` itself.
+    pub parent: Option<nostr.nip22.Target> = .None
+}
+
+pub fn Reply.to_draft(r: Reply) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .VoiceMessageReply, content: r.url.as_str().to_owned() }
+    nostr.nip22.push_targets(mut draft.tags, r.root, r.parent)
+    draft
+}
+
+pub fn Reply.parse(event: nostr.Event) -> Reply fails { nostr.Error } {
+    if event.kind != .VoiceMessageReply { fail nostr.Error.WrongKind { expected: .VoiceMessageReply, found: event.kind } }
+    let (root, parent) = nostr.nip22.parse_targets(event.tags)?
+    Reply { url: nostr.Url.parse(event.content)?, root, parent }
+}

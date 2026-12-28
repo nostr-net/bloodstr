@@ -1,0 +1,38 @@
+/// Failures of the relay.
+namespace nostr.relay
+
+pub enum Error {
+    /// The address cannot be listened on.
+    Listen { address: std.sys.SocketAddr, cause: std.sys.IoError }
+    /// The event queue of a connection task could not be set up, or could not watch a socket.
+    Events { cause: std.sys.IoError }
+    /// The listening address makes no relay URL.
+    InvalidUrl { cause: nostr.Error }
+    /// An event to publish is not correctly signed.
+    InvalidEvent { cause: nostr.Error }
+    Store { cause: nostr.Store.Error }
+    Random { errno: std.os.Errno }
+    WebSocket { cause: wsocket.Error }
+    TooManyConnections
+    /// A connection sent messages faster than [[Rates.messages]].
+    RateLimited
+    /// The relay is shut down.
+    Closed
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Listen { address, cause } => s.push("cannot listen on ${address.text()}: $cause")
+            .Events { cause } => s.push("cannot watch sockets: $cause")
+            .InvalidUrl { cause } => s.push("no relay URL for the listening address: $cause")
+            .InvalidEvent { cause } => s.push("invalid event: $cause")
+            .Store { cause } => s.push("$cause")
+            .Random { errno } => s.push("no random bytes: $errno")
+            .WebSocket { cause } => s.push("$cause")
+            .TooManyConnections => s.push("too many connections")
+            .RateLimited => s.push("too many client messages")
+            .Closed => s.push("the relay is shut down")
+        }
+    }
+}

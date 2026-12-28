@@ -1,0 +1,54 @@
+/// NIP-C7: chats.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/C7.md>
+namespace nostr.nipc7
+
+/// A chat message (kind 9).
+@derive(Eq, Show)
+pub struct Message {
+    pub content: str
+    /// The message answered. It is quoted with a `q` tag, and its `nostr:` URI is put in front of a
+    /// content that does not name it. The kind of the pointer plays no part.
+    pub reply_to: Option<nostr.nip19.Event> = .None
+}
+
+/// Fails when a relay of `reply_to` is too long for the URI.
+pub fn Message.to_draft(m: Message) -> nostr.Draft fails { nostr.Error } {
+    let draft = nostr.Draft { kind: .ChatMessage, content: m.content.clone() }
+    let .Some(parent) = m.reply_to else { return draft }
+    let relays: Vec<nostr.RelayUrl> = []
+    if nostr.internal.first_relay(parent.relays) is .Some(relay) { relays.push(relay.clone()) }
+    if !names(m.content, parent.id) {
+        let uri = nostr.nip21.format(.Event(nostr.nip19.Event { id: parent.id, relays: relays.clone() }))?
+        draft.content = "$uri\n${m.content}"
+    }
+    draft.tags.push(nostr.nip18.Quote.Event(nostr.nip19.Event { id: parent.id, author: parent.author, relays }))
+    draft
+}
+
+/// Whether a `nostr:` URI in `content` points at the event `id`.
+priv fn names(content: str, id: nostr.EventId) -> bool {
+    let tokens = nostr.tokenize(content, nostr.Tokens.Options { urls: false, hashtags: false, plain: false })
+    while tokens.next() is .Some(token) {
+        match token {
+            .Nostr(.EventId(named)) => { if named == id { return true } }
+            .Nostr(.Event(pointer)) => { if pointer.id == id { return true } }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// The message answered is the first event a `q` tag cites.
+pub fn Message.parse(event: nostr.Event) -> Message fails { nostr.Error } {
+    if event.kind != .ChatMessage { fail nostr.Error.WrongKind { expected: .ChatMessage, found: event.kind } }
+    let reply_to: Option<nostr.nip19.Event> = .None
+    for i in 0..event.tags.len() {
+        let parsed = try nostr.nip18.Quote.parse(event.tags.at(i))
+        if move parsed is .Ok(.Event(quoted)) {
+            reply_to = .Some(quoted)
+            break
+        }
+    }
+    Message { content: event.content.clone(), reply_to }
+}

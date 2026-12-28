@@ -1,0 +1,144 @@
+namespace nostr.nip47
+
+/// Why a wallet connection, or a message of it, was refused. Events that fail their checks raise
+/// `nostr.Error`, content of the wrong shape `std.json.Bad`.
+@derive(Eq)
+pub enum Error {
+    /// Not a `nostr+walletconnect://` URI.
+    WrongScheme
+    InvalidWalletKey
+    /// A query that is not `key=value` fields.
+    MalformedQuery
+    /// The `secret` parameter is missing or no secret key.
+    InvalidSecret
+    /// No `relay` parameter holds a relay URL.
+    NoRelay
+    /// An event that the wallet of the connection did not author.
+    WrongAuthor
+    UnsupportedMethod { method: str }
+    UnsupportedEncryption { scheme: str }
+    /// The wallet answered with an error.
+    Refused(Refusal)
+    /// A response to another method than the one asked for.
+    WrongResultType { expected: Method, found: Method }
+    /// A response with neither a result nor an error.
+    MissingResult
+    Nip04 { cause: nostr.nip04.Error }
+    Nip44 { cause: nostr.nip44.Error }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .WrongScheme => s.push("not a `$SCHEME` URI")
+            .InvalidWalletKey => s.push("the URI names no wallet public key")
+            .MalformedQuery => s.push("the URI has a malformed query")
+            .InvalidSecret => s.push("the URI has no valid secret")
+            .NoRelay => s.push("the URI names no relay")
+            .WrongAuthor => s.push("the event is not from the wallet")
+            .UnsupportedMethod { method } => s.push("unsupported method `$method`")
+            .UnsupportedEncryption { scheme } => s.push("unsupported encryption `$scheme`")
+            .Refused(refusal) => s.push("the wallet refused: $refusal")
+            .WrongResultType { expected, found } => s.push("a result of `$found` instead of `$expected`")
+            .MissingResult => s.push("the response has neither a result nor an error")
+            .Nip04 { cause } => s.push("$cause")
+            .Nip44 { cause } => s.push("$cause")
+        }
+    }
+}
+
+/// The error object of a response.
+@derive(Eq, std.Json)
+pub struct Refusal {
+    pub code: ErrorCode
+    /// Meant for people.
+    pub message: str
+}
+
+impl Show for Refusal { fn show(x: Refusal, mut s: str) { s.push("${x.code}: ${x.message}") } }
+
+/// The `code` of a [[Refusal]].
+@derive(Eq)
+pub enum ErrorCode {
+    /// Commands are sent too fast; retry in a few seconds.
+    RateLimited
+    NotImplemented
+    /// Too little for the amount and the fee reserve.
+    InsufficientBalance
+    PaymentFailed
+    NotFound
+    /// The spending quota is used up.
+    QuotaExceeded
+    /// This public key may not do this.
+    Restricted
+    /// This public key has no wallet.
+    Unauthorized
+    Internal
+    UnsupportedEncryption
+    BadRequest
+    UnsupportedPaymentInstruction
+    /// The payment instruction is for another Bitcoin network.
+    UnsupportedNetwork
+    /// No route fits `max_fee`; nothing was paid.
+    FeeLimitExceeded
+    Other
+    /// A code an extension added.
+    Unknown(str)
+}
+
+/// The name on the wire.
+pub fn ErrorCode.as_str(c: ErrorCode) -> view str {
+    match c {
+        .RateLimited => "RATE_LIMITED"
+        .NotImplemented => "NOT_IMPLEMENTED"
+        .InsufficientBalance => "INSUFFICIENT_BALANCE"
+        .PaymentFailed => "PAYMENT_FAILED"
+        .NotFound => "NOT_FOUND"
+        .QuotaExceeded => "QUOTA_EXCEEDED"
+        .Restricted => "RESTRICTED"
+        .Unauthorized => "UNAUTHORIZED"
+        .Internal => "INTERNAL"
+        .UnsupportedEncryption => "UNSUPPORTED_ENCRYPTION"
+        .BadRequest => "BAD_REQUEST"
+        .UnsupportedPaymentInstruction => "UNSUPPORTED_PAYMENT_INSTRUCTION"
+        .UnsupportedNetwork => "UNSUPPORTED_NETWORK"
+        .FeeLimitExceeded => "FEE_LIMIT_EXCEEDED"
+        .Other => "OTHER"
+        .Unknown(code) => code
+    }
+}
+
+/// Every text is a code; unrecognized ones are kept.
+pub fn ErrorCode.parse(code: str) -> ErrorCode {
+    match code {
+        "RATE_LIMITED" => .RateLimited
+        "NOT_IMPLEMENTED" => .NotImplemented
+        "INSUFFICIENT_BALANCE" => .InsufficientBalance
+        "PAYMENT_FAILED" => .PaymentFailed
+        "NOT_FOUND" => .NotFound
+        "QUOTA_EXCEEDED" => .QuotaExceeded
+        "RESTRICTED" => .Restricted
+        "UNAUTHORIZED" => .Unauthorized
+        "INTERNAL" => .Internal
+        "UNSUPPORTED_ENCRYPTION" => .UnsupportedEncryption
+        "BAD_REQUEST" => .BadRequest
+        "UNSUPPORTED_PAYMENT_INSTRUCTION" => .UnsupportedPaymentInstruction
+        "UNSUPPORTED_NETWORK" => .UnsupportedNetwork
+        "FEE_LIMIT_EXCEEDED" => .FeeLimitExceeded
+        "OTHER" => .Other
+        _ => .Unknown(code.clone())
+    }
+}
+
+impl Show for ErrorCode { fn show(x: ErrorCode, mut s: str) { s.push(x.as_str()) } }
+
+impl std.Json for ErrorCode {
+    fn to_json(x: ErrorCode, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.as_str()) }
+    fn from_json(bytes: [u8], mut at: u64) -> ErrorCode fails { std.json.Bad } { ErrorCode.parse(std.json.get_str(bytes, mut at)?) }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ErrorCode fails { std.json.Bad } {
+        ErrorCode.parse(std.json.get_str(bytes, mut at)?)
+    }
+    fn absent() -> ErrorCode fails { std.json.Bad } {
+        fail std.json.Bad { at: 0, field: .Some("code"), expected: "an error code", found: .Missing }
+    }
+}

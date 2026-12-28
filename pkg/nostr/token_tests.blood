@@ -1,0 +1,529 @@
+namespace nostr
+
+priv fn tokens(text: str, options: Tokens.Options = Tokens.Options {}) -> Vec<Token> from { text } {
+    let it = tokenize(text, options)
+    let out: Vec<Token> = []
+    while it.next() is .Some(token) { out.push(token) }
+    out
+}
+priv fn u(url: str) -> Token fails { Error } { .Url(Url.parse(url)?) }
+priv fn n(uri: str) -> Token fails { Error } { .Nostr(nostr.nip21.parse(uri)?) }
+
+test "forbidden hashtag characters" {
+    for c in "!@#$%^&*(".chars() { assert is_forbidden_hashtag_char(c) }
+}
+
+test "allowed URL bytes" {
+    for b in b"aA09._~:/" { assert is_allowed_url_byte(b) }
+}
+
+test "parses links" {
+    let cases: [view str] = [
+        "https://example.com",
+        "http://test.org",
+        "ftp://files.example.com",
+        "https://example.com/path",
+        "https://example.com/path/to/resource",
+        "https://example.com/path/to/resource.html",
+        "https://example.com/api/v1/users",
+        "https://example.com/path_with_underscores",
+        "https://example.com/path-with-hyphens",
+        "https://example.com?param=value",
+        "https://example.com?param1=value1&param2=value2",
+        "https://example.com/path?query=test&sort=asc",
+        "https://example.com?empty=&filled=value",
+        "https://example.com?special=%20%21%40%23",
+        "https://search.com?q=rust+programming",
+        "https://example.com#section",
+        "https://example.com/page#top",
+        "https://example.com/docs#installation",
+        "https://example.com?param=value#fragment",
+        "http://localhost:8080",
+        "https://example.com:443",
+        "http://192.168.1.1:3000",
+        "https://api.example.com:8443/v1",
+        "https://user:pass@example.com",
+        "ftp://username@files.example.com",
+        "https://api_key@api.example.com/data",
+    ]
+    for text in cases {
+        let expected: Vec<Token> = [u(text)?]
+        assert tokens(text) == expected
+    }
+}
+
+test "URLs with trailing punctuation, case 1" {
+    let text = "Check this out: https://example.com."
+    let expected: Vec<Token> = [.Text("Check this out:"), .Whitespace, u("https://example.com")?, .Text(".")]
+    assert tokens(text) == expected
+}
+
+test "URLs with trailing punctuation, case 2" {
+    let text = "Visit https://example.com!"
+    let expected: Vec<Token> = [.Text("Visit"), .Whitespace, u("https://example.com")?, .Text("!")]
+    assert tokens(text) == expected
+}
+
+test "URLs with trailing punctuation, case 3" {
+    let text = "See https://example.com?"
+    let expected: Vec<Token> = [.Text("See"), .Whitespace, u("https://example.com")?, .Text("?")]
+    assert tokens(text) == expected
+}
+
+test "URLs with trailing punctuation, case 4" {
+    let text = "Go to https://example.com;"
+    let expected: Vec<Token> = [.Text("Go to"), .Whitespace, u("https://example.com")?, .Text(";")]
+    assert tokens(text) == expected
+}
+
+test "URLs with trailing punctuation, case 5" {
+    let text = "Link: https://example.com,"
+    let expected: Vec<Token> = [.Text("Link:"), .Whitespace, u("https://example.com")?, .Text(",")]
+    assert tokens(text) == expected
+}
+
+test "URLs with trailing punctuation, case 6" {
+    let text = "URL https://example.com:"
+    let expected: Vec<Token> = [.Text("URL"), .Whitespace, u("https://example.com")?, .Text(":")]
+    assert tokens(text) == expected
+}
+
+test "URLs with parentheses, case 1" {
+    let text = "Check (https://example.com/path)"
+    let expected: Vec<Token> = [.Text("Check ("), u("https://example.com/path")?, .Text(")")]
+    assert tokens(text) == expected
+}
+
+test "URLs with parentheses, case 2" {
+    let text = "See https://example.com)"
+    let expected: Vec<Token> = [.Text("See"), .Whitespace, u("https://example.com")?, .Text(")")]
+    assert tokens(text) == expected
+}
+
+test "URLs with parentheses, case 3" {
+    let text = "Visit https://example.com/page)"
+    let expected: Vec<Token> = [.Text("Visit"), .Whitespace, u("https://example.com/page")?, .Text(")")]
+    assert tokens(text) == expected
+}
+
+test "URLs with parentheses, case 4" {
+    let text = "URL https://example.com))"
+    let expected: Vec<Token> = [.Text("URL"), .Whitespace, u("https://example.com")?, .Text("))")]
+    assert tokens(text) == expected
+}
+
+test "URLs with brackets, case 1" {
+    let text = "Check [https://example.com]"
+    let expected: Vec<Token> = [.Text("Check ["), u("https://example.com")?, .Text("]")]
+    assert tokens(text) == expected
+}
+
+test "URLs with brackets, case 2" {
+    let text = "Link [https://example.com/page]"
+    let expected: Vec<Token> = [.Text("Link ["), u("https://example.com/page")?, .Text("]")]
+    assert tokens(text) == expected
+}
+
+test "URLs with brackets, case 3" {
+    let text = "See https://example.com]"
+    let expected: Vec<Token> = [.Text("See"), .Whitespace, u("https://example.com")?, .Text("]")]
+    assert tokens(text) == expected
+}
+
+test "URLs with angle brackets, case 1" {
+    let text = "Check <https://example.com>"
+    let expected: Vec<Token> = [.Text("Check <"), u("https://example.com")?, .Text(">")]
+    assert tokens(text) == expected
+}
+
+test "URLs with angle brackets, case 2" {
+    let text = "Link <https://example.com/page>"
+    let expected: Vec<Token> = [.Text("Link <"), u("https://example.com/page")?, .Text(">")]
+    assert tokens(text) == expected
+}
+
+test "URLs with angle brackets, case 3" {
+    let text = "See https://example.com>"
+    let expected: Vec<Token> = [.Text("See"), .Whitespace, u("https://example.com")?, .Text(">")]
+    assert tokens(text) == expected
+}
+
+test "a link with only a scheme" {
+    let expected: Vec<Token> = [.Text("https://")]
+    assert tokens("https://") == expected
+}
+
+test "a list of links" {
+    let expected: Vec<Token> = [
+        u("https://example.com#title-1")?,
+        .Text(","),
+        .Whitespace,
+        u("https://rust-nostr.org/donate")?,
+        .Text(","),
+        .Whitespace,
+        u("https://duckduckgo.com")?,
+        .Text("."),
+    ]
+    assert tokens("https://example.com#title-1, https://rust-nostr.org/donate, https://duckduckgo.com.") == expected
+}
+
+test "URLs in text" {
+    let expected: Vec<Token> = [
+        .Text("Visit"),
+        .Whitespace,
+        u("https://example.com")?,
+        .Whitespace,
+        .Text("for more info about"),
+        .Whitespace,
+        u("https://rust-lang.org")?,
+        .Whitespace,
+        .Text("programming."),
+    ]
+    assert tokens("Visit https://example.com for more info about https://rust-lang.org programming.") == expected
+}
+
+test "ASCII hashtags" {
+    let one: Vec<Token> = [.Hashtag("bitcoin")]
+    assert tokens("#bitcoin") == one
+    let two: Vec<Token> = [.Hashtag("bitcoin"), .Whitespace, .Hashtag("lightning")]
+    assert tokens("#bitcoin #lightning") == two
+}
+
+test "unicode hashtags, case 1" {
+    let text = "#🚀"
+    let expected: Vec<Token> = [.Hashtag("🚀")]
+    assert tokens(text) == expected
+}
+
+test "unicode hashtags, case 2" {
+    let text = "#₿"
+    let expected: Vec<Token> = [.Hashtag("₿")]
+    assert tokens(text) == expected
+}
+
+test "unicode hashtags, case 3" {
+    let text = "#東京"
+    let expected: Vec<Token> = [.Hashtag("東京")]
+    assert tokens(text) == expected
+}
+
+test "unicode hashtags, case 4" {
+    let text = "#中文"
+    let expected: Vec<Token> = [.Hashtag("中文")]
+    assert tokens(text) == expected
+}
+
+test "unicode hashtags, case 5" {
+    let text = "#москва"
+    let expected: Vec<Token> = [.Hashtag("москва")]
+    assert tokens(text) == expected
+}
+
+test "unicode hashtags, case 6" {
+    let text = "#العربية"
+    let expected: Vec<Token> = [.Hashtag("العربية")]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 1" {
+    let text = "bob#alice"
+    let expected: Vec<Token> = [.Text("bob#alice")]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 2" {
+    let text = "#"
+    let expected: Vec<Token> = [.Text("#")]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 3" {
+    let text = "# "
+    let expected: Vec<Token> = [.Text("#"), .Whitespace]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 4" {
+    let text = "#\n"
+    let expected: Vec<Token> = [.Text("#"), .LineBreak]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 5" {
+    let text = "#$$"
+    let expected: Vec<Token> = [.Text("#$$")]
+    assert tokens(text) == expected
+}
+
+test "invalid hashtags, case 6" {
+    let text = "#$$"
+    let expected: Vec<Token> = [.Text("#$$")]
+    assert tokens(text) == expected
+}
+
+test "nostr URI with brackets, case 1" {
+    let text = "Check [nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet]"
+    let expected: Vec<Token> = [.Text("Check ["), n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?, .Text("]")]
+    assert tokens(text) == expected
+}
+
+test "nostr URI with brackets, case 2" {
+    let text = "See nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet]"
+    let expected: Vec<Token> = [.Text("See"), .Whitespace, n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?, .Text("]")]
+    assert tokens(text) == expected
+}
+
+test "simple text" {
+    let expected: Vec<Token> = [.Text("Simple text.")]
+    assert tokens("Simple text.") == expected
+}
+
+test "empty text" {
+    assert tokens("").is_empty()
+}
+
+test "complex text, case 1" {
+    let text = "Hello nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet, take a look at https://example.com/foo/bar.html. Thanks!"
+    let expected: Vec<Token> = [
+        .Text("Hello"),
+        .Whitespace,
+        n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?,
+        .Text(", take a look at"),
+        .Whitespace,
+        u("https://example.com/foo/bar.html")?,
+        .Text(". Thanks!"),
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 2" {
+    let text = "I have never been very active in discussions but working on rust-nostr (at the time called nostr-rs-sdk) since September 2022 🦀 \n\nIf I remember correctly there were also nostr:nprofile1qqsqfyvdlsmvj0nakmxq6c8n0c2j9uwrddjd8a95ynzn9479jhlth3gpvemhxue69uhkv6tvw3jhytnwdaehgu3wwa5kuef0dec82c33w94xwcmdd3cxketedsux6ertwecrgues0pk8xdrew33h27pkd4unvvpkw3nkv7pe0p68gat58ycrw6ps0fenwdnvva48w0mzwfhkzerrv9ehg0t5wf6k2qgnwaehxw309ac82unsd3jhqct89ejhxtcpz4mhxue69uhhyetvv9ujuerpd46hxtnfduhsh8njvk and nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40"
+    let expected: Vec<Token> = [
+        .Text("I have never been very active in discussions but working on rust-nostr (at the time called nostr-rs-sdk) since September 2022 🦀"),
+        .Whitespace,
+        .LineBreak,
+        .LineBreak,
+        .Text("If I remember correctly there were also"),
+        .Whitespace,
+        n("nostr:nprofile1qqsqfyvdlsmvj0nakmxq6c8n0c2j9uwrddjd8a95ynzn9479jhlth3gpvemhxue69uhkv6tvw3jhytnwdaehgu3wwa5kuef0dec82c33w94xwcmdd3cxketedsux6ertwecrgues0pk8xdrew33h27pkd4unvvpkw3nkv7pe0p68gat58ycrw6ps0fenwdnvva48w0mzwfhkzerrv9ehg0t5wf6k2qgnwaehxw309ac82unsd3jhqct89ejhxtcpz4mhxue69uhhyetvv9ujuerpd46hxtnfduhsh8njvk")?,
+        .Whitespace,
+        .Text("and"),
+        .Whitespace,
+        n("nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40")?,
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 3" {
+    let text = "nostr:nprofile1qqs8a474cw4lqmapcq8hr7res4nknar2ey34fsffk0k42cjsdyn7yqqpz9mhxue69uhkummnw3ezuamfdejj7qgwwaehxw309ahx7uewd3hkctcpzemhxue69uhk2er9dchxummnw3ezumrpdejz73pa0sl or anyone else who knows rust for that matter do you know if any good rust resources other than the rust book?"
+    let expected: Vec<Token> = [
+        n("nostr:nprofile1qqs8a474cw4lqmapcq8hr7res4nknar2ey34fsffk0k42cjsdyn7yqqpz9mhxue69uhkummnw3ezuamfdejj7qgwwaehxw309ahx7uewd3hkctcpzemhxue69uhk2er9dchxummnw3ezumrpdejz73pa0sl")?,
+        .Whitespace,
+        .Text("or anyone else who knows rust for that matter do you know if any good rust resources other than the rust book?"),
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 4" {
+    let text = "I've uses both the book and rustlings: https://github.com/rust-lang/rustlings/\n\nThere is also the \"Rust by example\" book: https://doc.rust-lang.org/rust-by-example/\n\nWhile you read the book, try to make projects from scratch (not just simple ones). At the end, writing code is the best way to learn it."
+    let expected: Vec<Token> = [
+        .Text("I've uses both the book and rustlings:"),
+        .Whitespace,
+        u("https://github.com/rust-lang/rustlings/")?,
+        .LineBreak,
+        .LineBreak,
+        .Text("There is also the \"Rust by example\" book:"),
+        .Whitespace,
+        u("https://doc.rust-lang.org/rust-by-example/")?,
+        .LineBreak,
+        .LineBreak,
+        .Text("While you read the book, try to make projects from scratch (not just simple ones). At the end, writing code is the best way to learn it."),
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 5" {
+    let text = "nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet"
+    let expected: Vec<Token> = [n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 6" {
+    let text = "Hey nostr:nprofile1qqsx3kq3vkgczq9hmfplc28h687py42yvms3zkyxh8nmkvn0vhkyyuspz4mhxue69uhkummnw3ezummcw3ezuer9wchsz9thwden5te0wfjkccte9ejxzmt4wvhxjme0qy88wumn8ghj7mn0wvhxcmmv9u0uehfp  and #rust-nostr fans, can you enlighten me please:\nWhen I am calculating my Web of Trust I do the following:\n0. Create client with outbox model enabled\n1. Get my follows, mutes, reports in one fetch call\n2. Get follows, mutes, reports of my follows in another fetch call, using an authors filter that has all follows in it\n3. Calculate scores with my weights locally\n\nQuestion:\nWhy did step 2. take hours to complete?\n\nIt seems like it's trying to connect to loads of relays.\nMy guess is either I am doing sth horribly wrong or there is no smart relay set calculation for filters in the pool.\n\nIn ndk this calculation takes under 10 seconds to complete, even without any caching. It will first look at the filters and calculate a relay set that has all authors in it then does the fetching.\n\n#asknostr #rust"
+    let expected: Vec<Token> = [
+        .Text("Hey"),
+        .Whitespace,
+        n("nostr:nprofile1qqsx3kq3vkgczq9hmfplc28h687py42yvms3zkyxh8nmkvn0vhkyyuspz4mhxue69uhkummnw3ezummcw3ezuer9wchsz9thwden5te0wfjkccte9ejxzmt4wvhxjme0qy88wumn8ghj7mn0wvhxcmmv9u0uehfp")?,
+        .Whitespace,
+        .Whitespace,
+        .Text("and"),
+        .Whitespace,
+        .Hashtag("rust-nostr"),
+        .Whitespace,
+        .Text("fans, can you enlighten me please:"),
+        .LineBreak,
+        .Text("When I am calculating my Web of Trust I do the following:"),
+        .LineBreak,
+        .Text("0. Create client with outbox model enabled"),
+        .LineBreak,
+        .Text("1. Get my follows, mutes, reports in one fetch call"),
+        .LineBreak,
+        .Text("2. Get follows, mutes, reports of my follows in another fetch call, using an authors filter that has all follows in it"),
+        .LineBreak,
+        .Text("3. Calculate scores with my weights locally"),
+        .LineBreak,
+        .LineBreak,
+        .Text("Question:"),
+        .LineBreak,
+        .Text("Why did step 2. take hours to complete?"),
+        .LineBreak,
+        .LineBreak,
+        .Text("It seems like it's trying to connect to loads of relays."),
+        .LineBreak,
+        .Text("My guess is either I am doing sth horribly wrong or there is no smart relay set calculation for filters in the pool."),
+        .LineBreak,
+        .LineBreak,
+        .Text("In ndk this calculation takes under 10 seconds to complete, even without any caching. It will first look at the filters and calculate a relay set that has all authors in it then does the fetching."),
+        .LineBreak,
+        .LineBreak,
+        .Hashtag("asknostr"),
+        .Whitespace,
+        .Hashtag("rust"),
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 7" {
+    let text = "Try this FTP server: ftp://example.com"
+    let expected: Vec<Token> = [.Text("Try this FTP server:"), .Whitespace, u("ftp://example.com")?]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 8" {
+    let text = "My relays are: wss://relay.damus.io, wss://nos.lol and wss://example.com"
+    let expected: Vec<Token> = [
+        .Text("My relays are:"),
+        .Whitespace,
+        u("wss://relay.damus.io")?,
+        .Text(","),
+        .Whitespace,
+        u("wss://nos.lol")?,
+        .Whitespace,
+        .Text("and"),
+        .Whitespace,
+        u("wss://example.com")?,
+    ]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 9" {
+    let text = "#alice #bob\n#carol"
+    let expected: Vec<Token> = [.Hashtag("alice"), .Whitespace, .Hashtag("bob"), .LineBreak, .Hashtag("carol")]
+    assert tokens(text) == expected
+}
+
+test "complex text, case 10" {
+    let text = "#hashtag "
+    let expected: Vec<Token> = [.Hashtag("hashtag"), .Whitespace]
+    assert tokens(text) == expected
+}
+
+test "only nostr URIs, case 1" {
+    let expected: Vec<Token> = [
+        n("nostr:nevent1qqsz8xjlh82ykfr3swjk5fw0l3v33pcsaq4z6f7q0zy2dxrfm7x2yeqpz4mhxue69uhkummnw3ezummcw3ezuer9wchsygrgmqgktyvpqzma5slu9rmarlqj24zxdcg3tzrtneamxfhktmzzwgpsgqqqqqqsmxphku")?,
+    ]
+    assert tokens("#rustnostr #nostr #kotlin #jvm\n\nnostr:nevent1qqsz8xjlh82ykfr3swjk5fw0l3v33pcsaq4z6f7q0zy2dxrfm7x2yeqpz4mhxue69uhkummnw3ezummcw3ezuer9wchsygrgmqgktyvpqzma5slu9rmarlqj24zxdcg3tzrtneamxfhktmzzwgpsgqqqqqqsmxphku", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 2" {
+    let expected: Vec<Token> = [
+        n("nostr:nprofile1qqsqfyvdlsmvj0nakmxq6c8n0c2j9uwrddjd8a95ynzn9479jhlth3gpvemhxue69uhkv6tvw3jhytnwdaehgu3wwa5kuef0dec82c33w94xwcmdd3cxketedsux6ertwecrgues0pk8xdrew33h27pkd4unvvpkw3nkv7pe0p68gat58ycrw6ps0fenwdnvva48w0mzwfhkzerrv9ehg0t5wf6k2qgnwaehxw309ac82unsd3jhqct89ejhxtcpz4mhxue69uhhyetvv9ujuerpd46hxtnfduhsh8njvk")?,
+        n("nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40")?,
+    ]
+    assert tokens("I have never been very active in discussions but working on rust-nostr (at the time called nostr-rs-sdk) since September 2022 🦀 \n\nIf I remember correctly there were also nostr:nprofile1qqsqfyvdlsmvj0nakmxq6c8n0c2j9uwrddjd8a95ynzn9479jhlth3gpvemhxue69uhkv6tvw3jhytnwdaehgu3wwa5kuef0dec82c33w94xwcmdd3cxketedsux6ertwecrgues0pk8xdrew33h27pkd4unvvpkw3nkv7pe0p68gat58ycrw6ps0fenwdnvva48w0mzwfhkzerrv9ehg0t5wf6k2qgnwaehxw309ac82unsd3jhqct89ejhxtcpz4mhxue69uhhyetvv9ujuerpd46hxtnfduhsh8njvk and nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 3" {
+    let expected: Vec<Token> = [n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?]
+    assert tokens("Test ending with full stop: nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet.", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 4" {
+    let expected: Vec<Token> = [n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?]
+    assert tokens("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 5" {
+    let expected: Vec<Token> = []
+    assert tokens("Public key without prefix npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 6" {
+    let expected: Vec<Token> = [n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?]
+    assert tokens("Public key `nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet+.", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 7" {
+    let expected: Vec<Token> = [
+        n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?,
+        n("nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet")?,
+    ]
+    assert tokens("Duplicated npub: nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet, nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 8" {
+    let expected: Vec<Token> = []
+    assert tokens("Uppercase nostr:npub1DRVpZev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eSEET", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 9" {
+    let expected: Vec<Token> = [
+        n("nostr:npub1acg6thl5psv62405rljzkj8spesceyfz2c32udakc2ak0dmvfeyse9p35c")?,
+        n("nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40")?,
+    ]
+    assert tokens("Npub and nprofile that point to the same public key: nostr:npub1acg6thl5psv62405rljzkj8spesceyfz2c32udakc2ak0dmvfeyse9p35c and nostr:nprofile1qqswuyd9ml6qcxd92h6pleptfrcqucvvjy39vg4wx7mv9wm8kakyujgpypmhxue69uhkx6r0wf6hxtndd94k2erfd3nk2u3wvdhk6w35xs6z7qgwwaehxw309ahx7uewd3hkctcpypmhxue69uhkummnw3ezuetfde6kuer6wasku7nfvuh8xurpvdjj7a0nq40", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs, case 10" {
+    let expected: Vec<Token> = []
+    assert tokens("content without nostr URIs", urls: false, hashtags: false, plain: false) == expected
+}
+
+test "only nostr URIs in a text without any" {
+    let text = "I follow #bitcoin hashtag and #lightning.\nWhat do you follow?"
+    assert tokens(text, urls: false, hashtags: false, plain: false).is_empty()
+}
+
+test "only URLs" {
+    let text = "My relays are: wss://relay.damus.io, wss://nos.lol and wss://example.com"
+    let expected: Vec<Token> = [u("wss://relay.damus.io")?, u("wss://nos.lol")?, u("wss://example.com")?]
+    assert tokens(text, nostr_uris: false, hashtags: false, plain: false) == expected
+}
+
+test "only hashtags" {
+    let expected: Vec<Token> = [.Hashtag("bitcoin"), .Hashtag("lightning")]
+    assert tokens("I follow #bitcoin hashtag and #lightning.", nostr_uris: false, urls: false, plain: false) == expected
+}
+
+test "only text" {
+    let text = "I follow #bitcoin hashtag and #lightning.\nWhat do you follow?"
+    let expected: Vec<Token> = [.Text("I follow #bitcoin hashtag and #lightning."), .LineBreak, .Text("What do you follow?")]
+    assert tokens(text, nostr_uris: false, urls: false, hashtags: false) == expected
+}
+
+test "invalid URLs and URIs are text, or nothing without text" {
+    let text = "a nostr:npub1qqqq b://[ c"
+    assert tokens(text, plain: false).is_empty()
+    let expected: Vec<Token> = [.Text("a"), .Whitespace, .Text("nostr:npub1qqqq"), .Whitespace, .Text("b://["), .Whitespace, .Text("c")]
+    assert tokens(text) == expected
+}
+
+test "a long scheme without a body is scanned once" {
+    // Quadratic scanning of this input would take minutes.
+    let text = "a".repeat(1_000_000)
+    text.push("://")
+    let it = tokenize(text)
+    let count: u64 = 0
+    while it.next() is .Some(_) { count += 1 }
+    assert count == 1
+}

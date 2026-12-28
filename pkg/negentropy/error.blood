@@ -1,0 +1,36 @@
+namespace negentropy
+
+/// Why a session could not be set up, or a message of the peer was refused.
+@derive(Copy, Eq)
+pub enum Error {
+    /// A frame limit below [[MIN_FRAME_LIMIT]].
+    FrameLimitTooSmall { limit: u64 }
+    /// The message ends inside a field.
+    Truncated
+    /// The first byte is no negentropy version.
+    InvalidVersion { byte: u8 }
+    /// The responder speaks another version of the protocol.
+    UnsupportedVersion { byte: u8 }
+    UnknownMode { mode: u64 }
+    /// An id prefix of more than 32 bytes.
+    IdTooLong { len: u64 }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .FrameLimitTooSmall { limit } => out.push("frame limit of ${limit} bytes, under ${MIN_FRAME_LIMIT}")
+            .Truncated => out.push("message ends inside a field")
+            .InvalidVersion { byte } => {
+                out.push("invalid protocol version byte 0x")
+                std.text.push_hex_u64(mut out, byte.to_u64(), 2)
+            }
+            .UnsupportedVersion { byte } => {
+                out.push("unsupported protocol version byte 0x")
+                std.text.push_hex_u64(mut out, byte.to_u64(), 2)
+            }
+            .UnknownMode { mode } => out.push("unknown range mode ${mode}")
+            .IdTooLong { len } => out.push("id prefix of ${len} bytes, over ${ID_LEN}")
+        }
+    }
+}

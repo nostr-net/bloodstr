@@ -1,0 +1,563 @@
+namespace nostr
+
+/// Event kind.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/01.md>
+///
+/// Two kinds are equal when their numbers are: `Kind.Custom(1) == Kind.TextNote`.
+@derive(Copy)
+pub enum Kind {
+    /// Metadata (kind: 0) <https://github.com/nostr-protocol/nips/blob/master/01.md> and <https://github.com/nostr-protocol/nips/blob/master/05.md>
+    Metadata
+    /// Short Text Note (kind: 1) <https://github.com/nostr-protocol/nips/blob/master/32.md>
+    TextNote
+    /// Recommend Relay (deprecated) (kind: 2)
+    RecommendRelay
+    /// Contacts (kind: 3) <https://github.com/nostr-protocol/nips/blob/master/02.md>
+    FollowList
+    /// OpenTimestamps Attestations (kind: 1040) <https://github.com/nostr-protocol/nips/blob/master/03.md>
+    OpenTimestamps
+    /// Encrypted Direct Messages (kind: 4) <https://github.com/nostr-protocol/nips/blob/master/04.md>
+    EncryptedDirectMessage
+    /// Event Deletion (kind: 5) <https://github.com/nostr-protocol/nips/blob/master/09.md>
+    Deletion
+    /// Repos (kind: 6) <https://github.com/nostr-protocol/nips/blob/master/18.md>
+    Repost
+    /// Generic Repos (kind: 16) <https://github.com/nostr-protocol/nips/blob/master/18.md>
+    GenericRepost
+    /// Comment (kind: 1111) <https://github.com/nostr-protocol/nips/blob/master/22.md>
+    Comment
+    /// Reaction (kind: 7) <https://github.com/nostr-protocol/nips/blob/master/25.md>
+    Reaction
+    /// Badge Award (kind: 8) <https://github.com/nostr-protocol/nips/blob/master/58.md>
+    BadgeAward
+    /// Channel Creation (kind: 40) <https://github.com/nostr-protocol/nips/blob/master/28.md>
+    ChannelCreation
+    /// Channel Metadata (kind: 41) <https://github.com/nostr-protocol/nips/blob/master/28.md>
+    ChannelMetadata
+    /// Channel Message (kind: 42) <https://github.com/nostr-protocol/nips/blob/master/28.md>
+    ChannelMessage
+    /// Channel Hide Message (kind: 43) <https://github.com/nostr-protocol/nips/blob/master/28.md>
+    ChannelHideMessage
+    /// Channel Mute User (kind: 44) <https://github.com/nostr-protocol/nips/blob/master/28.md>
+    ChannelMuteUser
+    /// MLS Key Package (kind: 443) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    MlsKeyPackage
+    /// MLS Welcome (kind: 444) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    MlsWelcome
+    /// MLS Group Message (kind: 445) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    MlsGroupMessage
+    /// Repository state announcements (kind: 30618) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    RepoState
+    /// Git Patch (kind: 1617) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitPatch
+    /// Git Pull Request (kind: 1618) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitPullRequest
+    /// Git Pull Request Update (kind: 1619) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitPullRequestUpdate
+    /// Git Issue (kind: 1621) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitIssue
+    /// Git Reply (kind: 1622) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitReply
+    /// Open Status of Git Patch or Issue (kind: 1630) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitStatusOpen
+    /// Applied / Merged Status of Git Patch or Resolved Status of Git Issue (kind: 1631) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitStatusApplied
+    /// Closed Status of Git Patch or Issue (kind: 1632) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitStatusClosed
+    /// Draft Status of Git Patch or Issue (kind: 1633) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitStatusDraft
+    /// Wallet Service Info (kind: 13194) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    WalletConnectInfo
+    /// Reporting (kind: 1984) <https://github.com/nostr-protocol/nips/blob/master/56.md>
+    Reporting
+    /// Label (kind: 1985) <https://github.com/nostr-protocol/nips/blob/master/32.md>
+    Label
+    /// Put User (kind: 9000) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupPutUser
+    /// Remove User (kind: 9001) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupRemoveUser
+    /// Edit Metadata (kind: 9002) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupEditMetadata
+    /// Delete Event (kind: 9005) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupDeleteEvent
+    /// Create Group (kind: 9007) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupCreateGroup
+    /// Delete Group (kind: 9008) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupDeleteGroup
+    /// Create Invite (kind: 9009) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupCreateInvite
+    /// Join Request (kind: 9021) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupJoinRequest
+    /// Leave Request (kind: 9022) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupLeaveRequest
+    /// Group Metadata (kind: 39000) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupMetadata
+    /// Group Admins (kind: 39001) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupAdmins
+    /// Group Members (kind: 39002) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupMembers
+    /// Group Roles (kind: 39003) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupRoles
+    /// Livekit Participants (kind: 39004) <https://github.com/nostr-protocol/nips/blob/master/29.md>
+    GroupLivekitParticipants
+    /// Zap Private Message (kind: 9733) <https://github.com/nostr-protocol/nips/blob/master/57.md>
+    ZapPrivateMessage
+    /// Zap Request (kind: 9734) <https://github.com/nostr-protocol/nips/blob/master/57.md>
+    ZapRequest
+    /// Zap Receipt (kind: 9735) <https://github.com/nostr-protocol/nips/blob/master/57.md>
+    ZapReceipt
+    /// Highlights (kind: 9802) <https://github.com/nostr-protocol/nips/blob/master/84.md>
+    Highlight
+    /// Mute List (kind: 10000) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    MuteList
+    /// Pin List (kind: 10001) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    PinList
+    /// Relay List Metadata (kind: 10002) <https://github.com/nostr-protocol/nips/blob/master/65.md>
+    RelayList
+    /// Bookmarks (kind: 10003) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    Bookmarks
+    /// Communities (kind: 10004) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    Communities
+    /// Public Chats (kind: 10005) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    PublicChats
+    /// Blocked Relays (kind: 10006) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    BlockedRelays
+    /// Search Relays (kind: 10007) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    SearchRelays
+    /// Simple Groups (kind: 10009) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    SimpleGroups
+    /// Interests (kind: 10015) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    Interests
+    /// Emojis (kind: 10030) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    Emojis
+    /// Inbox Relays (kind: 10050) <https://github.com/nostr-protocol/nips/blob/master/17.md>
+    InboxRelays
+    /// MLS Key Package Relays (kind: 10051) <https://github.com/nostr-protocol/nips/blob/master/104.md>
+    MlsKeyPackageRelays
+    /// Blossom Server List (kind: 10063) <https://github.com/nostr-protocol/nips/blob/master/B7.md>
+    BlossomServerList
+    /// Client Authentication (kind: 22242) <https://github.com/nostr-protocol/nips/blob/master/42.md>
+    Authentication
+    /// Wallet Connect Request (kind: 23194) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    WalletConnectRequest
+    /// Wallet Connect Response (kind: 23195) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    WalletConnectResponse
+    /// Wallet Connect Notification (kind: 23196) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    WalletConnectNotification
+    /// Wallet Connect Notification encrypted using nip44_v2 (kind: 23197) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    WalletConnectNotificationNip44V2
+    /// Nostr Connect (kind: 24133) <https://github.com/nostr-protocol/nips/blob/master/47.md>
+    NostrConnect
+    /// Live Event (kind: 30311) <https://github.com/nostr-protocol/nips/blob/master/53.md>
+    LiveEvent
+    /// Live Event Message (kind: 1311) <https://github.com/nostr-protocol/nips/blob/master/53.md>
+    LiveEventMessage
+    /// Profile Badges (kind: 10008) <https://github.com/nostr-protocol/nips/blob/master/58.md>
+    ProfileBadges
+    /// Badge Set (kind: 30008) <https://github.com/nostr-protocol/nips/blob/master/58.md>
+    BadgeSet
+    /// Badge Definition (kind: 30009) <https://github.com/nostr-protocol/nips/blob/master/58.md>
+    BadgeDefinition
+    /// Seal (kind: 13) <https://github.com/nostr-protocol/nips/blob/master/59.md>
+    Seal
+    /// Gift Wrap (kind: 1059) <https://github.com/nostr-protocol/nips/blob/master/59.md>
+    GiftWrap
+    /// Ephemeral Gift Wrap (kind: 21059) <https://github.com/nostr-protocol/nips/blob/master/59.md>
+    GiftWrapEphemeral
+    /// Private Direct message (kind: 14) <https://github.com/nostr-protocol/nips/blob/master/17.md>
+    PrivateDirectMessage
+    /// Set stall (kind: 30017) <https://github.com/nostr-protocol/nips/blob/master/15.md>
+    Stall
+    /// Set product (kind: 30018) <https://github.com/nostr-protocol/nips/blob/master/15.md>
+    Product
+    /// Job Feedback (kind: 7000) <https://github.com/nostr-protocol/nips/blob/master/90.md>
+    JobFeedback
+    /// Follow Set (kind: 30000) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    FollowSet
+    /// Relay Set (kind: 30002) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    RelaySet
+    /// Bookmark Set (kind: 30003) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    BookmarkSet
+    /// Articles Curation Set (kind: 30004) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    ArticlesCurationSet
+    /// Videos Curation Set (kind: 30005) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    VideosCurationSet
+    /// Interest Set (kind: 30015) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    InterestSet
+    /// Emoji Set (kind: 30030) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    EmojiSet
+    /// Release Artifact Set (kind: 30063) <https://github.com/nostr-protocol/nips/blob/master/51.md>
+    ReleaseArtifactSet
+    /// Long-form Text Note (kind: 30023) <https://github.com/nostr-protocol/nips/blob/master/23.md>
+    LongFormTextNote
+    /// Git Repository Announcement (kind: 30617) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitRepoAnnouncement
+    /// File Metadata (kind: 1063) <https://github.com/nostr-protocol/nips/blob/master/94.md>
+    FileMetadata
+    /// Blossom Authorization (kind: 24242) <https://github.com/hzrd149/blossom/blob/master/buds/01.md>
+    BlossomAuth
+    /// HTTP Auth (kind: 27235) <https://github.com/nostr-protocol/nips/blob/master/98.md>
+    HttpAuth
+    /// Application-specific Data (kind: 30078) <https://github.com/nostr-protocol/nips/blob/master/78.md>
+    ApplicationSpecificData
+    /// Torrent (kind: 2003) <https://github.com/nostr-protocol/nips/blob/master/35.md>
+    Torrent
+    /// Torrent Comment (kind: 2004) <https://github.com/nostr-protocol/nips/blob/master/35.md>
+    TorrentComment
+    /// Peer-to-peer Order events (kind: 38383) <https://github.com/nostr-protocol/nips/blob/master/69.md>
+    PeerToPeerOrder
+    /// Request to Vanish (kind: 62) <https://github.com/nostr-protocol/nips/blob/master/62.md>
+    RequestToVanish
+    /// User Status (kind: 30315) <https://github.com/nostr-protocol/nips/blob/master/38.md>
+    UserStatus
+    /// Voice Message (kind: 1222) <https://github.com/nostr-protocol/nips/blob/master/A0.md>
+    VoiceMessage
+    /// Voice Message Reply (kind: 1244) <https://github.com/nostr-protocol/nips/blob/master/A0.md>
+    VoiceMessageReply
+    /// Cashu Wallet (kind: 17375) <https://github.com/nostr-protocol/nips/blob/master/60.md>
+    CashuWallet
+    /// Cashu Wallet Unspent Proof (kind: 7375) <https://github.com/nostr-protocol/nips/blob/master/60.md>
+    CashuWalletUnspentProof
+    /// Cashu Wallet Spending History (kind: 7376) <https://github.com/nostr-protocol/nips/blob/master/60.md>
+    CashuWalletSpendingHistory
+    /// Cashu Wallet Redeeming a quote (kind: 7374) <https://github.com/nostr-protocol/nips/blob/master/60.md>
+    CashuWalletQuote
+    /// Cashu Nut Zap informational event (kind: 10019) <https://github.com/nostr-protocol/nips/blob/master/61.md>
+    CashuNutZapInfo
+    /// User Grasp List (kind: 10317) <https://github.com/nostr-protocol/nips/blob/master/34.md>
+    GitUserGraspList
+    /// Cashu Nut Zap (kind: 9321) <https://github.com/nostr-protocol/nips/blob/master/61.md>
+    CashuNutZap
+    /// Code Snippets (kind: 1337) <https://github.com/nostr-protocol/nips/blob/master/C0.md>
+    CodeSnippet
+    /// Poll (kind: 1068) <https://github.com/nostr-protocol/nips/blob/master/88.md>
+    Poll
+    /// Poll response (kind: 1018) <https://github.com/nostr-protocol/nips/blob/master/88.md>
+    PollResponse
+    /// Chat Message (kind: 9) <https://github.com/nostr-protocol/nips/blob/master/C7.md>
+    ChatMessage
+    /// Thread (kind: 11) <https://github.com/nostr-protocol/nips/blob/master/7D.md>
+    Thread
+    /// Web Bookmark (kind: 39701) <https://github.com/nostr-protocol/nips/blob/master/B0.md>
+    WebBookmark
+    /// Relay Monitor (kind: 10166) <https://github.com/nostr-protocol/nips/blob/master/66.md>
+    RelayMonitor
+    /// Relay Discovery (kind: 30166) <https://github.com/nostr-protocol/nips/blob/master/66.md>
+    RelayDiscovery
+    /// Any other kind.
+    Custom(u16)
+}
+
+/// The kind with this number.
+pub fn Kind.from_u16(kind: u16) -> Kind {
+    match kind {
+        0 => .Metadata
+        1 => .TextNote
+        2 => .RecommendRelay
+        3 => .FollowList
+        1040 => .OpenTimestamps
+        4 => .EncryptedDirectMessage
+        5 => .Deletion
+        6 => .Repost
+        16 => .GenericRepost
+        1111 => .Comment
+        7 => .Reaction
+        8 => .BadgeAward
+        40 => .ChannelCreation
+        41 => .ChannelMetadata
+        42 => .ChannelMessage
+        43 => .ChannelHideMessage
+        44 => .ChannelMuteUser
+        443 => .MlsKeyPackage
+        444 => .MlsWelcome
+        445 => .MlsGroupMessage
+        30618 => .RepoState
+        1617 => .GitPatch
+        1618 => .GitPullRequest
+        1619 => .GitPullRequestUpdate
+        1621 => .GitIssue
+        1622 => .GitReply
+        1630 => .GitStatusOpen
+        1631 => .GitStatusApplied
+        1632 => .GitStatusClosed
+        1633 => .GitStatusDraft
+        13194 => .WalletConnectInfo
+        1984 => .Reporting
+        1985 => .Label
+        9000 => .GroupPutUser
+        9001 => .GroupRemoveUser
+        9002 => .GroupEditMetadata
+        9005 => .GroupDeleteEvent
+        9007 => .GroupCreateGroup
+        9008 => .GroupDeleteGroup
+        9009 => .GroupCreateInvite
+        9021 => .GroupJoinRequest
+        9022 => .GroupLeaveRequest
+        39000 => .GroupMetadata
+        39001 => .GroupAdmins
+        39002 => .GroupMembers
+        39003 => .GroupRoles
+        39004 => .GroupLivekitParticipants
+        9733 => .ZapPrivateMessage
+        9734 => .ZapRequest
+        9735 => .ZapReceipt
+        9802 => .Highlight
+        10000 => .MuteList
+        10001 => .PinList
+        10002 => .RelayList
+        10003 => .Bookmarks
+        10004 => .Communities
+        10005 => .PublicChats
+        10006 => .BlockedRelays
+        10007 => .SearchRelays
+        10009 => .SimpleGroups
+        10015 => .Interests
+        10030 => .Emojis
+        10050 => .InboxRelays
+        10051 => .MlsKeyPackageRelays
+        10063 => .BlossomServerList
+        22242 => .Authentication
+        23194 => .WalletConnectRequest
+        23195 => .WalletConnectResponse
+        23196 => .WalletConnectNotification
+        23197 => .WalletConnectNotificationNip44V2
+        24133 => .NostrConnect
+        30311 => .LiveEvent
+        1311 => .LiveEventMessage
+        10008 => .ProfileBadges
+        30008 => .BadgeSet
+        30009 => .BadgeDefinition
+        13 => .Seal
+        1059 => .GiftWrap
+        21059 => .GiftWrapEphemeral
+        14 => .PrivateDirectMessage
+        30017 => .Stall
+        30018 => .Product
+        7000 => .JobFeedback
+        30000 => .FollowSet
+        30002 => .RelaySet
+        30003 => .BookmarkSet
+        30004 => .ArticlesCurationSet
+        30005 => .VideosCurationSet
+        30015 => .InterestSet
+        30030 => .EmojiSet
+        30063 => .ReleaseArtifactSet
+        30023 => .LongFormTextNote
+        30617 => .GitRepoAnnouncement
+        1063 => .FileMetadata
+        24242 => .BlossomAuth
+        27235 => .HttpAuth
+        30078 => .ApplicationSpecificData
+        2003 => .Torrent
+        2004 => .TorrentComment
+        38383 => .PeerToPeerOrder
+        62 => .RequestToVanish
+        30315 => .UserStatus
+        1222 => .VoiceMessage
+        1244 => .VoiceMessageReply
+        17375 => .CashuWallet
+        7375 => .CashuWalletUnspentProof
+        7376 => .CashuWalletSpendingHistory
+        7374 => .CashuWalletQuote
+        10019 => .CashuNutZapInfo
+        10317 => .GitUserGraspList
+        9321 => .CashuNutZap
+        1337 => .CodeSnippet
+        1068 => .Poll
+        1018 => .PollResponse
+        9 => .ChatMessage
+        11 => .Thread
+        39701 => .WebBookmark
+        10166 => .RelayMonitor
+        30166 => .RelayDiscovery
+        other => .Custom(other)
+    }
+}
+
+/// The number of this kind.
+pub fn Kind.to_u16(kind: Kind) -> u16 {
+    match kind {
+        .Metadata => 0
+        .TextNote => 1
+        .RecommendRelay => 2
+        .FollowList => 3
+        .OpenTimestamps => 1040
+        .EncryptedDirectMessage => 4
+        .Deletion => 5
+        .Repost => 6
+        .GenericRepost => 16
+        .Comment => 1111
+        .Reaction => 7
+        .BadgeAward => 8
+        .ChannelCreation => 40
+        .ChannelMetadata => 41
+        .ChannelMessage => 42
+        .ChannelHideMessage => 43
+        .ChannelMuteUser => 44
+        .MlsKeyPackage => 443
+        .MlsWelcome => 444
+        .MlsGroupMessage => 445
+        .RepoState => 30618
+        .GitPatch => 1617
+        .GitPullRequest => 1618
+        .GitPullRequestUpdate => 1619
+        .GitIssue => 1621
+        .GitReply => 1622
+        .GitStatusOpen => 1630
+        .GitStatusApplied => 1631
+        .GitStatusClosed => 1632
+        .GitStatusDraft => 1633
+        .WalletConnectInfo => 13194
+        .Reporting => 1984
+        .Label => 1985
+        .GroupPutUser => 9000
+        .GroupRemoveUser => 9001
+        .GroupEditMetadata => 9002
+        .GroupDeleteEvent => 9005
+        .GroupCreateGroup => 9007
+        .GroupDeleteGroup => 9008
+        .GroupCreateInvite => 9009
+        .GroupJoinRequest => 9021
+        .GroupLeaveRequest => 9022
+        .GroupMetadata => 39000
+        .GroupAdmins => 39001
+        .GroupMembers => 39002
+        .GroupRoles => 39003
+        .GroupLivekitParticipants => 39004
+        .ZapPrivateMessage => 9733
+        .ZapRequest => 9734
+        .ZapReceipt => 9735
+        .Highlight => 9802
+        .MuteList => 10000
+        .PinList => 10001
+        .RelayList => 10002
+        .Bookmarks => 10003
+        .Communities => 10004
+        .PublicChats => 10005
+        .BlockedRelays => 10006
+        .SearchRelays => 10007
+        .SimpleGroups => 10009
+        .Interests => 10015
+        .Emojis => 10030
+        .InboxRelays => 10050
+        .MlsKeyPackageRelays => 10051
+        .BlossomServerList => 10063
+        .Authentication => 22242
+        .WalletConnectRequest => 23194
+        .WalletConnectResponse => 23195
+        .WalletConnectNotification => 23196
+        .WalletConnectNotificationNip44V2 => 23197
+        .NostrConnect => 24133
+        .LiveEvent => 30311
+        .LiveEventMessage => 1311
+        .ProfileBadges => 10008
+        .BadgeSet => 30008
+        .BadgeDefinition => 30009
+        .Seal => 13
+        .GiftWrap => 1059
+        .GiftWrapEphemeral => 21059
+        .PrivateDirectMessage => 14
+        .Stall => 30017
+        .Product => 30018
+        .JobFeedback => 7000
+        .FollowSet => 30000
+        .RelaySet => 30002
+        .BookmarkSet => 30003
+        .ArticlesCurationSet => 30004
+        .VideosCurationSet => 30005
+        .InterestSet => 30015
+        .EmojiSet => 30030
+        .ReleaseArtifactSet => 30063
+        .LongFormTextNote => 30023
+        .GitRepoAnnouncement => 30617
+        .FileMetadata => 1063
+        .BlossomAuth => 24242
+        .HttpAuth => 27235
+        .ApplicationSpecificData => 30078
+        .Torrent => 2003
+        .TorrentComment => 2004
+        .PeerToPeerOrder => 38383
+        .RequestToVanish => 62
+        .UserStatus => 30315
+        .VoiceMessage => 1222
+        .VoiceMessageReply => 1244
+        .CashuWallet => 17375
+        .CashuWalletUnspentProof => 7375
+        .CashuWalletSpendingHistory => 7376
+        .CashuWalletQuote => 7374
+        .CashuNutZapInfo => 10019
+        .GitUserGraspList => 10317
+        .CashuNutZap => 9321
+        .CodeSnippet => 1337
+        .Poll => 1068
+        .PollResponse => 1018
+        .ChatMessage => 9
+        .Thread => 11
+        .WebBookmark => 39701
+        .RelayMonitor => 10166
+        .RelayDiscovery => 30166
+        .Custom(number) => number
+    }
+}
+
+/// Whether relays are expected to store every event of this kind.
+pub fn Kind.is_regular(kind: Kind) -> bool {
+    let number = kind.to_u16()
+    number <= 10_000 && ((number >= 1_000 && number < 10_000) || !kind.is_replaceable())
+}
+
+/// Whether only the latest event per author and kind is kept.
+pub fn Kind.is_replaceable(kind: Kind) -> bool {
+    let number = kind.to_u16()
+    number == 0 || number == 3 || (number >= 10_000 && number < 20_000)
+}
+
+/// Whether relays are not expected to store events of this kind.
+pub fn Kind.is_ephemeral(kind: Kind) -> bool {
+    let number = kind.to_u16()
+    number >= 20_000 && number < 30_000
+}
+
+/// Whether only the latest event per author, kind and `d` tag is kept.
+pub fn Kind.is_addressable(kind: Kind) -> bool {
+    let number = kind.to_u16()
+    number >= 30_000 && number < 40_000
+}
+
+/// Whether this is `GiftWrap` or `GiftWrapEphemeral`.
+pub fn Kind.is_gift_wrap(kind: Kind) -> bool { kind == .GiftWrap || kind == .GiftWrapEphemeral }
+
+/// Parses a decimal kind number.
+pub fn Kind.parse(text: str) -> Kind fails { Error } {
+    Kind.from_u16(parse_number(text, std.u16.MAX.to_u64())?.to_u16())
+}
+
+impl Eq for Kind {
+    @inline
+    fn eq(a: Kind, b: Kind) -> bool { a.to_u16() == b.to_u16() }
+}
+
+impl Ord for Kind {
+    @inline
+    fn cmp(a: Kind, b: Kind) -> Ordering { a.to_u16().cmp(b.to_u16()) }
+    fn unordered(_v: Kind) -> bool { false }
+}
+
+impl Hash for Kind {
+    fn hash(v: Kind) -> u64 { Hash.hash(v.to_u16()) }
+}
+
+impl Show for Kind {
+    fn show(x: Kind, mut s: str) { s.push_u64(x.to_u16().to_u64()) }
+}
+
+impl std.Json for Kind {
+    fn to_json(x: Kind, mut out: [u8], mut at: u64) { put_u64(mut out, mut at, x.to_u16().to_u64()) }
+    fn from_json(bytes: [u8], mut at: u64) -> Kind fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Kind fails { std.json.Bad } {
+        let number: u16 = std.Json.from_json_at(bytes, mut at, depth)?
+        Kind.from_u16(number)
+    }
+    fn absent() -> Kind fails { std.json.Bad } { fail json_missing("a kind") }
+}

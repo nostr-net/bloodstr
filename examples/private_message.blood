@@ -1,0 +1,21 @@
+/// Sends a private message (NIP-17): sealed for one reader and wrapped so that nobody else sees who wrote it.
+namespace examples.private_message
+
+pub fn main() fails { nostr.Error, nostr.nip59.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let bob = nostr.Keys.generate()?
+        defer bob.wipe()
+        let alice = nostr.Keys.generate()?
+        defer alice.wipe()
+        let reader = bob.public_key()
+
+        let message = nostr.nip17.Message { receivers: [reader], content: "Meet me at the usual place" }
+        let rumor = message.to_draft().to_rumor(alice.public_key())
+        let wrapped = provide { nostr.Signer.Local(alice.duplicate()) } { nostr.nip59.wrap(rumor, reader)? }
+        std.sys.Stdio.write_out("on the relay: ${std.json.encode(wrapped)}\n")?
+
+        let gift = provide { nostr.Signer.Local(bob.duplicate()) } { nostr.nip59.unwrap(wrapped)? }
+        let received = nostr.nip17.Message.parse(gift.rumor)?
+        std.sys.Stdio.write_out("${gift.sender} wrote: ${received.content}\n")?
+    }
+}

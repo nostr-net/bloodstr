@@ -1,0 +1,56 @@
+/// NIP-65: the relays a user writes to and reads from.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/65.md>
+namespace nostr.nip65
+
+/// What a user does on a relay: the marker of an `r` tag, `.Both` without one.
+@derive(Copy, Eq, Show)
+pub enum Usage { Read, Write, Both }
+
+pub fn Usage.reads(u: Usage) -> bool { u != .Write }
+pub fn Usage.writes(u: Usage) -> bool { u != .Read }
+
+@derive(Eq, Show)
+pub struct Relay {
+    pub url: nostr.RelayUrl
+    pub usage: Usage = .Both
+}
+
+/// A relay list (kind 10002).
+@derive(Eq, Show)
+pub struct RelayList {
+    pub relays: Vec<Relay>
+}
+
+pub fn RelayList.to_draft(list: RelayList) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for relay in list.relays {
+        let url: view str = relay.url.as_str()
+        match relay.usage {
+            .Read => tags.push_row(["r", url, "read"])
+            .Write => tags.push_row(["r", url, "write"])
+            .Both => tags.push_row(["r", url])
+        }
+    }
+    nostr.Draft { kind: .RelayList, tags }
+}
+
+/// The valid `r` tags of the list; a tag with another URL or marker is skipped.
+pub fn RelayList.parse(event: nostr.Event) -> RelayList fails { nostr.Error } {
+    if event.kind != .RelayList { fail nostr.Error.WrongKind { expected: .RelayList, found: event.kind } }
+    let relays: Vec<Relay> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "r" { continue }
+        let .Some(value) = tag.value() else { continue }
+        let usage: Usage = match tag.get(2) {
+            .None => .Both
+            .Some("read") => .Read
+            .Some("write") => .Write
+            .Some(_) => continue
+        }
+        let parsed = try nostr.RelayUrl.parse(value)
+        if move parsed is .Ok(url) { relays.push(Relay { url, usage }) }
+    }
+    RelayList { relays }
+}

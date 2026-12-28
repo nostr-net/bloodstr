@@ -1,0 +1,120 @@
+namespace nostr
+
+priv fn sample_rows() -> Vec<Vec<str>> {
+    [
+        ["d", "1737226417:my-beautiful-event"],
+        ["e", "378f145897eea948952674269945e88612420db35791784abf0616b4fed56ef7", "wss://relay.damus.io"],
+        ["p", "13adc511de7e1cfcf1c6b7f6365fb5a03442d7bcacf565ea57fa7770912c023d", "wss://nostr.oxtr.dev"],
+        ["a", "30023:a695f6b60119d9521934a691347d9f78e8770b56da16bb255ee286ddf9fda919:ipsum"],
+        ["t", "nostr"],
+        ["t", "bitcoin"],
+        ["expiration", "1728728536"],
+        ["r", "wss://relay.damus.io", ""],
+        ["content-warning", "reason"],
+        ["subject", "A beautiful subject"],
+    ]
+}
+
+test "tags round trip through rows" {
+    let rows = sample_rows()
+    let tags = Tags.from_rows(rows.view_of())?
+    assert tags.len() == rows.len()
+    for i in 0..tags.len() { assert tags.at(i).to_vec() == rows[i] }
+    assert tags.get(rows.len()).is_none()
+    let repacked = Tags.new()
+    for i in 0..tags.len() { repacked.push(tags.at(i)) }
+    assert repacked == tags
+}
+
+test "tags round trip through JSON" {
+    let tags = Tags.from_rows(sample_rows().view_of())?
+    let json = std.json.encode(tags)
+    let back: Tags = std.json.decode(json)?
+    assert back == tags
+    assert std.json.encode(back) == json
+    let empty: Tags = std.json.decode("[]")?
+    assert empty.is_empty()
+    assert std.json.encode(Tags.new()) == "[]"
+}
+
+test "escaped fields survive a round trip" {
+    let tags = Tags.new()
+    tags.push_row(["t", "a\"b\n雪"])
+    assert std.json.encode(tags) == "[[\"t\",\"a\\\"b\\n雪\"]]"
+    assert std.json.decode<Tags>(std.json.encode(tags))? == tags
+    assert "${tags.at(0)}" == "[\"t\",\"a\\\"b\\n雪\"]"
+}
+
+test "an empty tag is refused" {
+    let rows: Vec<Vec<str>> = [["d", "id"], []]
+    assert (try Tags.from_rows(rows.view_of())) is .Err(.EmptyTag)
+    assert (try std.json.decode<Tags>("[[]]")) is .Err(_)
+    let tags = Tags.new()
+    tags.push_row([])
+    assert tags.is_empty()
+}
+
+test "lookups by name" {
+    let tags = Tags.from_rows(sample_rows().view_of())?
+    assert tags.identifier() == .Some("1737226417:my-beautiful-event")
+    assert tags.value("subject") == .Some("A beautiful subject")
+    assert tags.value("missing") == .None
+    assert tags.find("r") is .Some(r) && r.len() == 3
+    assert tags.hashtags() == ["nostr", "bitcoin"]
+    assert tags.expiration() == .Some(Timestamp.from_secs(1728728536))
+    assert tags.public_keys().len() == 1
+    assert tags.event_ids().len() == 1
+    assert tags.addresses().len() == 1
+}
+
+test "raw and typed tags can be mixed" {
+    let tags = Tags.new()
+    tags.push_row(["d", "id"])
+    tags.push_row(["t", "nostr"])
+    tags.push(PublicKey.from_hex("13adc511de7e1cfcf1c6b7f6365fb5a03442d7bcacf565ea57fa7770912c023d")?)
+    tags.push(EventId { bytes: [1; 32] })
+    assert tags.len() == 4
+    assert tags.public_keys().len() == 1
+    assert tags.at(3).name() == "e"
+    tags.clear()
+    assert tags == Tags.new()
+    tags.push_row(["t", "bitcoin"])
+    assert tags.len() == 1 && tags.hashtags() == ["bitcoin"]
+}
+
+test "push and pop" {
+    let tags = Tags.new()
+    tags.push_row(["t", "nostrdevkit"])
+    assert std.json.encode(tags) == r#"[["t","nostrdevkit"]]"#
+    tags.push_row(["t", "rust"])
+    assert std.json.encode(tags) == r#"[["t","nostrdevkit"],["t","rust"]]"#
+    tags.pop()
+    assert std.json.encode(tags) == r#"[["t","nostrdevkit"]]"#
+    tags.pop()
+    tags.pop()
+    assert tags == Tags.new()
+}
+
+test "typed fields of a tag" {
+    let rows: Vec<Vec<str>> = [["x", "", "12", "not a key"]]
+    let tags = Tags.from_rows(rows.view_of())?
+    let tag = tags.at(0)
+    assert tag.number(2)? == 12
+    assert tag.optional(1) == .None
+    assert tag.optional_public_key(1)? == .None
+    assert (try tag.field(4)) is .Err(e) && e == .MissingField { tag: "x", index: 4 }
+    assert (try tag.public_key(3)) is .Err(.InvalidPublicKey)
+    assert (try tag.optional_public_key(3)) is .Err(.InvalidPublicKey)
+    assert (try tag.event_id(3)) is .Err(.InvalidEventId)
+    assert (try tag.number(3)) is .Err(.InvalidNumber)
+}
+
+// A list is three blocks: the text, the field ends and the tag ends.
+test "allocations of a tag list" {
+    let tags = Tags.new()
+    for i in 0..3 { tags.push(EventId { bytes: [i.to_u8(); 32] }) }
+    let before = std.perf.heap_allocs()
+    let copy = tags.clone()
+    assert std.perf.heap_allocs() - before == 3
+    assert copy == tags
+}

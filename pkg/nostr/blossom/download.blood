@@ -1,0 +1,129 @@
+// Downloads (BUD-01), as a stream or whole.
+namespace nostr.blossom
+
+priv const MAX_REDIRECTS: u64 = 10
+
+/// A blob being received. The hash of a whole blob can only be checked at its end: no chunk is
+/// verified before [[Download.next]] has returned the last one.
+pub linear struct Download {
+    priv body: http.BodyHandle
+    priv hasher: std.crypto.Sha256
+    /// Absent for a part of the blob, which cannot be checked.
+    priv sha256: Option<nostr.Sha256Hash>
+    priv ended: bool
+}
+
+/// Requests a blob. Redirects are followed, at most 10, if their path keeps the hash.
+/// `Authorization` and the payment go to the server's own HTTPS origin only, and never again once
+/// a redirect has left it.
+pub fn open(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{}) -> Download
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let path = "/${sha256.to_hex()}"
+    let req = request(.Get, server, path, options)?
+    if options.range is .Some(range) { set_header(mut req, "Range", range)? }
+    add_payment(mut req, options.payment)?
+    let _ = authorize(mut req, .Get, "Blossom get authorization", [sha256], [], options)?
+
+    let origin = server.parts.origin()
+    let trusted = true
+    let followed: u64 = 0
+    loop {
+        let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+        if status == 200 || status == 206 {
+            let part = status == 206 && options.range.is_some()
+            return Download {
+                body: move body,
+                hasher: std.crypto.Sha256.new(),
+                sha256: if part { .None } else { .Some(sha256) },
+                ended: false,
+            }
+        }
+        http.Client.close_body_quiet(move body)
+        if status < 300 || status >= 400 { fail refusal(status, headers) }
+        if followed == MAX_REDIRECTS { fail .TooManyRedirects }
+        followed += 1
+        let next = redirect_target(req.url, headers)?
+        if find_hash(next.path) != .Some(sha256) { fail .RedirectWithoutHash { url: next.href() } }
+        if !(trusted && next.scheme == "https" && next.origin() == origin) {
+            trusted = false
+            req.headers.remove("Authorization")
+            if options.payment is .Some(payment) {
+                let name = "X-${payment.method}"
+                req.headers.remove(name)
+            }
+        }
+        req.url = next.href()
+    }
+}
+
+/// The next bytes of the blob; `.None` at its end. Bytes that do not have the hash fail with
+/// `.HashMismatch` instead of the last chunk.
+pub fn Download.next(mut d: Download) -> Option<Vec<u8>> needs { http.Client } fails { Error } {
+    loop {
+        if d.ended {
+            d.check()?
+            return .None
+        }
+        let http.ClientBodyChunk { data, done } = read_chunk(mut d.body)?
+        d.hasher.update(data.view_of())
+        d.ended = done
+        if !data.is_empty() {
+            if done { d.check()? }
+            return .Some(data)
+        }
+    }
+}
+
+/// Ends the download, whether or not the whole blob was read.
+pub fn Download.close(move d: Download) needs { http.Client } {
+    let Download { body, hasher: _, sha256: _, ended: _ } = move d
+    http.Client.close_body_quiet(move body)
+}
+
+priv fn Download.check(d: Download) fails { Error } {
+    let .Some(expected) = d.sha256 else { return }
+    let digest: [u8; 32] = [0; 32]
+    d.hasher.finish_into(mut digest)
+    if digest != expected.bytes { fail .HashMismatch { expected } }
+}
+
+/// A whole blob (BUD-01), checked against its hash unless it is a requested part. [[open]] streams it.
+pub fn download(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{}) -> Vec<u8>
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let blob = open(server, sha256, options)?
+    defer Download.close(move blob)
+    let data: Vec<u8> = []
+    loop {
+        let .Some(chunk) = blob.next()? else { return data }
+        data.append_move(move chunk)
+    }
+}
+
+/// The `Location` of a redirect, resolved against the URL that answered.
+priv fn redirect_target(current: str, headers: http.ClientHeaders) -> std.url.Url fails { Error } {
+    let .Some(location) = headers.get_bytes("Location") else { fail .InvalidRedirect }
+    let .Some(reference) = header_text(location) else { fail .InvalidRedirect }
+    std.url.resolve(current, reference) catch { std.Malformed { .. } => fail .InvalidRedirect }
+}
+
+/// The hash a URL names: its last run of 64 hexadecimal characters (BUD-03). With the author's
+/// servers (`nostr.nipb7.servers`), a blob behind a dead link can be found again.
+pub fn find_hash(url: str) -> Option<nostr.Sha256Hash> {
+    let run: u64 = 0
+    let at = url.len()
+    while at > 0 {
+        at -= 1
+        if !std.text.is_ascii_hexdigit(url.byte(at)) {
+            run = 0
+            continue
+        }
+        run += 1
+        if run == 64 {
+            return match try nostr.Sha256Hash.from_hex(url[at..at + 64]) {
+                .Ok(hash) => .Some(hash)
+                .Err(_) => .None
+            }
+        }
+    }
+    .None
+}

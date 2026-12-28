@@ -1,0 +1,155 @@
+/// Grouped commits, and writes and reads from several tasks.
+namespace nostr.lmdb
+
+priv fn numbered(keys: nostr.Keys, count: u64) -> Vec<nostr.Event> needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let out: Vec<nostr.Event> = []
+    for i in 0..count { out.push(note(keys, "event $i")?) }
+    out
+}
+
+test "conformance: concurrent saves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_concurrent_store()? } }?
+    }
+}
+
+/// 1 stored, 2 a duplicate, 3 refused as unsupported, 0 anything else.
+priv fn code(event: nostr.Event) -> u8 needs { nostr.Store } {
+    let outcome: Result<nostr.Store.Outcome, nostr.Store.Error> = try nostr.Store.save(event)
+    match outcome {
+        .Ok(.Stored) => 1
+        .Ok(.Rejected(.Duplicate)) => 2
+        .Ok(.Rejected(_)) => 0
+        .Err(e) => if e.kind == .Unsupported { 3 } else { 0 }
+    }
+}
+
+/// Reads while the others write: every snapshot holds whole events only.
+priv fn readable() -> u8 needs { nostr.Store } {
+    let found: Result<Vec<nostr.Event>, nostr.Store.Error> = try nostr.Store.query(nostr.Filter { kinds: .Some([.TextNote]) })
+    if found is .Ok(_) { 1 } else { 0 }
+}
+
+priv fn parallel_writes() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let events = numbered(keys, 200)?
+    assert nostr.Store.save(events[0])? == .Stored
+    let codes: Vec<u8> = std.tasks.par_map(events.view_of()) { event => code(event) }
+    assert codes[0] == 2
+    for i in 1..codes.len() { assert codes[i] == 1 }
+    let reads: Vec<u8> = std.tasks.par_map(events.view_of()[..20]) { event => if code(event) == 2 { readable() } else { 0 } }
+    for read in reads { assert read == 1 }
+    assert nostr.Store.count(nostr.Filter {})? == 200
+}
+
+test "saves from many tasks are committed once each" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path =>
+            provide { nostr.lmdb.OpenWith(path, map_size: 10485760, max_readers: 64) } { parallel_writes()? }
+        }?
+    }
+}
+
+priv fn mixed() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let others = nostr.Keys.generate()?
+    defer others.wipe()
+    for event in numbered(keys, 10)? { assert nostr.Store.save(event)? == .Stored }
+    assert nostr.Store.delete(nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(5) })? == 5
+    for event in numbered(others, 2)? { assert nostr.Store.save(event)? == .Stored }
+    assert nostr.Store.count(nostr.Filter {})? == 7
+}
+
+test "mixed saves and deletions" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { mixed()? } }? }
+}
+
+priv fn large(keys: nostr.Keys) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let content = std.bytes.Bytes.new()
+    content.resize(200000, 'a')
+    note(keys, content.into_str_lossy())?
+}
+
+priv fn too_large() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    assert nostr.Store.save(note(keys, "small")?)? == .Stored
+    let big = large(keys)?
+    let failed: Result<nostr.Store.Outcome, nostr.Store.Error> = try nostr.Store.save(big)
+    match failed {
+        .Ok(_) => assert false
+        .Err(e) => assert e.kind == .Backend && e.detail == "the map size is exhausted"
+    }
+    // Nothing of the failed transaction stays, and the store keeps working.
+    assert nostr.Store.status(big.id)? == .Unknown
+    assert nostr.Store.count(nostr.Filter {})? == 1
+    assert nostr.Store.save(note(keys, "after")?)? == .Stored
+}
+
+test "a write that does not fit fails without a trace" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.OpenWith(path, map_size: 131072) } { too_large()? } }? }
+}
+
+/// A deletion of an address of its own author whose identifier no LMDB key can hold.
+priv fn oversized_deletion(keys: nostr.Keys) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let identifier = std.bytes.Bytes.new()
+    identifier.resize(477, 'a')
+    deletion_of(keys, [], ["30023:${keys.public_key().to_hex()}:${identifier.into_str_lossy()}"])?
+}
+
+priv fn with_unsupported() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let others = nostr.Keys.generate()?
+    defer others.wipe()
+    let events = numbered(keys, 64)?
+    events.push(oversized_deletion(keys)?)
+    for event in numbered(others, 64)? { events.push(event.clone()) }
+    let codes: Vec<u8> = std.tasks.par_map(events.view_of()) { event => code(event) }
+    for i in 0..codes.len() { assert codes[i] == if i == 64 { 3 } else { 1 } }
+    assert nostr.Store.count(nostr.Filter {})? == 128
+}
+
+test "a deletion that cannot be recorded is refused alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path => provide { nostr.lmdb.Open(path) } { with_unsupported()? } }?
+    }
+}
+
+priv fn saved(done: Done) -> bool {
+    if done is .Saved(outcome) { outcome is .Stored } else { false }
+}
+
+priv fn one_too_big(store: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { nostr.Error, lmdb.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let now = nostr.Timestamp.now()
+    let ops: Vec<Op> = [
+        .Save { event: note(keys, "before")?, now }
+        .Save { event: large(keys)?, now }
+        .Save { event: note(keys, "after")?, now }
+    ]
+    let done = commit(store, ops.view_of())
+    assert saved(done[0])
+    assert done[1] is .Failed(_)
+    assert saved(done[2])
+    assert store.env.read { t => count_of(t, store.dbs, nostr.Filter {})? }? == 2
+}
+
+test "an operation that cannot be written fails alone in its group" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            let store = open(path, Options { map_size: 131072 })?
+            defer close(move store)
+            one_too_big(store)?
+        }?
+    }
+}

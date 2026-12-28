@@ -1,0 +1,91 @@
+namespace nostr
+
+/// The profile of a user: the content of a kind 0 event.
+@derive(Eq, Show)
+pub struct Metadata {
+    pub name: Option<str> = .None
+    pub display_name: Option<str> = .None
+    pub about: Option<str> = .None
+    pub website: Option<str> = .None
+    pub picture: Option<str> = .None
+    pub banner: Option<str> = .None
+    pub nip05: Option<str> = .None
+    /// LNURL.
+    pub lud06: Option<str> = .None
+    /// Lightning Address.
+    pub lud16: Option<str> = .None
+    /// Every other field, by name.
+    pub custom: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new()
+}
+
+/// The profile in a kind 0 event.
+pub fn Metadata.parse(event: Event) -> Metadata fails { Error, std.json.Bad } {
+    if event.kind != .Metadata { fail Error.WrongKind { expected: .Metadata, found: event.kind } }
+    std.json.decode(event.content)?
+}
+
+/// The kind 0 event that publishes the profile.
+pub fn Metadata.to_draft(m: Metadata) -> Draft { Draft { kind: .Metadata, content: std.json.encode(m) } }
+
+priv fn put_member(mut out: [u8], mut at: u64, name: str, value: Option<str>, mut first: bool) {
+    if value is .Some(text) {
+        put_key(mut out, mut at, name, mut first)
+        std.json.put_str(mut out, mut at, text)
+    }
+}
+
+priv fn read_member(mut pull: std.json.Pull, name: str, mut slot: Option<str>, mut seen: u32, bit: u32) fails { std.json.Bad } {
+    if (seen & (1 << bit)) != 0 { fail json_duplicate(pull.offset(), name) }
+    seen |= 1 << bit
+    slot = pull.decode<Option<str>>()?
+}
+
+/// Custom fields are written sorted by name.
+impl std.Json for Metadata {
+    fn to_json(x: Metadata, mut out: [u8], mut at: u64) {
+        let first = true
+        put_bytes(mut out, mut at, b"{")
+        put_member(mut out, mut at, "name", x.name, mut first)
+        put_member(mut out, mut at, "display_name", x.display_name, mut first)
+        put_member(mut out, mut at, "about", x.about, mut first)
+        put_member(mut out, mut at, "website", x.website, mut first)
+        put_member(mut out, mut at, "picture", x.picture, mut first)
+        put_member(mut out, mut at, "banner", x.banner, mut first)
+        put_member(mut out, mut at, "nip05", x.nip05, mut first)
+        put_member(mut out, mut at, "lud06", x.lud06, mut first)
+        put_member(mut out, mut at, "lud16", x.lud16, mut first)
+        x.custom.for_each { name, value =>
+            put_key(mut out, mut at, name, mut first)
+            std.Json.to_json(value, mut out, mut at)
+        }
+        put_bytes(mut out, mut at, b"}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Metadata fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Metadata fails { std.json.Bad } {
+        let m = Metadata {}
+        let seen: u32 = 0
+        let pull = json_pull(bytes[at..])
+        pull.enter_object()?
+        while pull.next_field_key()? is .Some(raw) {
+            let key = std.json.key_str(raw)?
+            match key {
+                "name" => read_member(mut pull, key, mut m.name, mut seen, 0)?
+                "display_name" => read_member(mut pull, key, mut m.display_name, mut seen, 1)?
+                "about" => read_member(mut pull, key, mut m.about, mut seen, 2)?
+                "website" => read_member(mut pull, key, mut m.website, mut seen, 3)?
+                "picture" => read_member(mut pull, key, mut m.picture, mut seen, 4)?
+                "banner" => read_member(mut pull, key, mut m.banner, mut seen, 5)?
+                "nip05" => read_member(mut pull, key, mut m.nip05, mut seen, 6)?
+                "lud06" => read_member(mut pull, key, mut m.lud06, mut seen, 7)?
+                "lud16" => read_member(mut pull, key, mut m.lud16, mut seen, 8)?
+                _ => {
+                    let value: std.json.Value = pull.decode()?
+                    m.custom.insert(key, move value)
+                }
+            }
+        }
+        at += pull.offset()
+        m
+    }
+    fn absent() -> Metadata fails { std.json.Bad } { fail json_missing("a profile") }
+}

@@ -1,0 +1,76 @@
+namespace lmdb
+
+/// Why an operation failed.
+pub enum Error {
+    /// The data or lock file is not an LMDB file.
+    NotLmdb
+    /// The file has another data or lock format than LMDB 0.9 on 64-bit little-endian Linux.
+    UnsupportedVersion
+    /// A page or record of the data file is damaged.
+    Corrupted
+    /// A `put` that must add found the key, or in a multi-database the pair, already there.
+    KeyExists
+    /// An appending `put` was given a pair that does not sort after every other.
+    OutOfOrder
+    DatabaseNotFound
+    /// The database keeps one value per key and was asked for as a multi-database, or the reverse.
+    WrongDatabaseKind
+    /// The name is a key of the main database that holds plain data.
+    NotDatabase
+    /// The key of the main database names a database and cannot be written or removed as data.
+    ReservedKey
+    /// The handle's database was removed, or was created by a transaction that did not commit.
+    StaleDatabase
+    DatabaseLimit { max: u64 }
+    ReaderLimit { max: u64 }
+    /// The write does not fit under the map size.
+    MapFull
+    /// The database has grown past the map size; `used` is its size in bytes.
+    MapTooSmall { used: u64 }
+    EmptyKey
+    KeyTooLong { len: u64 }
+    ValueTooLong { len: u64, max: u64 }
+    /// Every value of a fixed-width multi-database has the same length.
+    ValueWidth { len: u64, width: u64 }
+    /// An integer key is 4 or 8 bytes long.
+    IntegerKeyLength { len: u64 }
+    /// An earlier failure left the transaction fit only for `abort`.
+    TxnFailed
+    ReadOnly
+    /// A process using C LMDB has the environment open, so writing is not safe.
+    Busy
+    /// The cursor is not on a pair.
+    Unpositioned
+    Io(std.sys.IoError)
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotLmdb => s.push("not an LMDB file"),
+            .UnsupportedVersion => s.push("unsupported LMDB file format"),
+            .Corrupted => s.push("the data file is corrupted"),
+            .KeyExists => s.push("the key or pair already exists"),
+            .OutOfOrder => s.push("the appended pair does not sort last"),
+            .DatabaseNotFound => s.push("no database of that name"),
+            .WrongDatabaseKind => s.push("the database is of the other kind, single or multi"),
+            .NotDatabase => s.push("the name holds plain data, not a database"),
+            .ReservedKey => s.push("the key names a database"),
+            .StaleDatabase => s.push("the database handle no longer names a database"),
+            .DatabaseLimit { max } => s.push("more than $max named databases"),
+            .ReaderLimit { max } => s.push("all $max reader slots are taken"),
+            .MapFull => s.push("the map size is exhausted"),
+            .MapTooSmall { used } => s.push("the database has grown to $used bytes, past the map size"),
+            .EmptyKey => s.push("an empty key"),
+            .KeyTooLong { len } => s.push("a key of $len bytes, longer than $MAX_KEY_LEN"),
+            .ValueTooLong { len, max } => s.push("a value of $len bytes, longer than $max"),
+            .ValueWidth { len, width } => s.push("a value of $len bytes where every value has $width"),
+            .IntegerKeyLength { len } => s.push("an integer key of $len bytes instead of 4 or 8"),
+            .TxnFailed => s.push("the transaction failed earlier and can only be aborted"),
+            .ReadOnly => s.push("the environment is read-only"),
+            .Busy => s.push("a C LMDB process has the environment open"),
+            .Unpositioned => s.push("the cursor is not on a pair"),
+            .Io(e) => s.push("I/O failed: $e"),
+        }
+    }
+}

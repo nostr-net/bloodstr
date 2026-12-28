@@ -1,0 +1,86 @@
+// Events and random values for the tests of this folder.
+namespace nostr.internal
+
+pub const ALICE: str = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+/// The bytes of [[ALICE]].
+pub const ALICE_KEY: [u8; 32] = [
+    0x79, 0xbe, 0x66, 0x7e, 0xf9, 0xdc, 0xbb, 0xac, 0x55, 0xa0, 0x62, 0x95, 0xce, 0x87, 0x0b, 0x07, 0x02, 0x9b, 0xfc, 0xdb, 0x2d, 0xce, 0x28, 0xd9, 0x59, 0xf2, 0x81, 0x5b, 0x16, 0xf8, 0x17, 0x98,
+]
+pub const BOB: str = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4"
+pub const ZERO: str = "0000000000000000000000000000000000000000000000000000000000000000"
+pub const ONES: str = "1111111111111111111111111111111111111111111111111111111111111111"
+pub const RELAY: str = "wss://relay.example.com"
+
+/// `draft` as Alice's event. Reading events does not check signatures, so it has none.
+pub fn event_of(draft: nostr.Draft) -> nostr.Event {
+    let pubkey = nostr.PublicKey { bytes: ALICE_KEY }
+    let created_at = nostr.Timestamp.from_secs(1700000000)
+    nostr.Event {
+        id: nostr.EventId.compute(pubkey, created_at, draft.kind, draft.tags, draft.content),
+        pubkey,
+        created_at,
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+/// Whether writing `tag` gives exactly the fields `row`.
+pub fn writes<T: nostr.ToTag>(tag: T, row: [view str]) -> bool {
+    let got = nostr.Tags.new()
+    got.push(tag)
+    let want = nostr.Tags.new()
+    want.push_row(row)
+    got == want
+}
+
+/// The only tag of the row `fields`.
+pub fn row(fields: [view str]) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    tags.push_row(fields)
+    tags
+}
+
+pub fn draw_bytes32(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = t.pick(256).to_u8() }
+    out
+}
+
+pub fn draw_id(mut t: std.Tape) -> nostr.EventId { nostr.EventId { bytes: draw_bytes32(mut t) } }
+
+pub fn draw_pubkey(mut t: std.Tape) -> nostr.PublicKey { nostr.PublicKey { bytes: draw_bytes32(mut t) } }
+
+pub fn draw_relay(mut t: std.Tape) -> Option<nostr.RelayUrl> {
+    let text = match t.pick(4) { 0 => return .None, 1 => RELAY, 2 => "ws://localhost:7777", _ => "wss://relay.example.com/path/" }
+    (try nostr.RelayUrl.parse(text)).ok()
+}
+
+pub fn draw_relays(mut t: std.Tape) -> Vec<nostr.RelayUrl> {
+    let out: Vec<nostr.RelayUrl> = []
+    if draw_relay(mut t) is .Some(relay) { out.push(relay.clone()) }
+    out
+}
+
+/// Text that is not empty.
+pub fn draw_text(mut t: std.Tape) -> str {
+    let text = t.utf8(24)
+    text.push("x")
+    text
+}
+
+pub fn draw_optional_text(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(draw_text(mut t)) } else { .None }
+}
+
+pub fn draw_time(mut t: std.Tape) -> nostr.Timestamp { nostr.Timestamp.from_secs(t.uint_span(0, 1 << 40)) }
+
+pub fn draw_address(mut t: std.Tape) -> nostr.Address {
+    nostr.Address { kind: .LongFormTextNote, pubkey: draw_pubkey(mut t), identifier: draw_text(mut t) }
+}
+
+pub fn draw_url(mut t: std.Tape) -> nostr.Url fails { nostr.Error } {
+    let path = t.pick(1000)
+    nostr.Url.parse("https://example.com/$path.ogg")?
+}

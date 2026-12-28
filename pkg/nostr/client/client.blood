@@ -1,0 +1,601 @@
+/// The client: its relays, and the scope that runs their connections.
+namespace nostr.client
+
+/// The relays of one program. [[run]] makes it and lends it to its body; [[Live]] turns it into
+/// `nostr.Relays`.
+pub struct Client {
+    priv hub: std.sync.Shared<Hub>
+}
+
+/// What the handle, the layers and the relay tasks work on.
+priv struct Hub {
+    priv settings: Settings
+    priv proxy: Proxy
+    priv max_relays: u64
+    priv subscription_buffer: u64
+    priv outbox: OutboxUse
+    /// The transport is hosted: relays are stepped by the calls that wait.
+    priv hosted: bool
+    priv table: std.sync.Mutex<Vec<Entry>>
+    /// The mailboxes of the requests that run.
+    priv post: std.sync.Mutex<Post>
+    priv ids: std.sync.Atomic<u64>
+    /// Tasks for the supervisor to start and to join.
+    priv starts: std.sync.Channel<Birth>
+    /// Relays that wait for their task.
+    priv unborn: std.sync.Mutex<Vec<std.sync.Shared<Link>>>
+    /// Removed relays of a hosted client, stepped until their connection is closed.
+    priv leaving: std.sync.Mutex<Vec<std.sync.Shared<Link>>>
+    priv watchers: std.sync.Mutex<Vec<Ticket>>
+    priv subscriptions: std.sync.Mutex<Vec<Consumer>>
+    priv verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>
+    priv tracked: std.sync.Mutex<Tracked>
+    /// One refresh of relay lists at a time.
+    priv refreshing: std.sync.Semaphore
+    priv stopping: std.sync.WaitFlag
+}
+
+/// What one relay's connection shares with the handle. Made when the relay is added, and gone
+/// when the handle and the task have let go of it.
+priv struct Link {
+    key: u64
+    url: nostr.RelayUrl
+    proxy: Proxy
+    commands: std.sync.Channel<Command>
+    /// Wakes the relay's task.
+    waker: std.sync.Mutex<Vec<std.sync.InboxSignal>>
+    /// What the dialer was asked for: the connection's epoch and the time it has.
+    dialing: std.sync.Mutex<(u64, Option<u64>)>
+    /// What the signer was asked for: the connection's epoch and the challenge.
+    signing: std.sync.Mutex<(u64, str)>
+    /// The flags that tell a dialer or signer to give up, by number, until it takes its own.
+    stops: std.sync.Mutex<Vec<Stop>>
+    /// The connection of a hosted relay; empty while it is being stepped.
+    endpoint: std.sync.Mutex<Vec<Endpoint>>
+}
+
+priv struct Stop {
+    number: u64
+    flag: std.sync.Shared<std.sync.WaitFlag>
+}
+
+/// A relay as the handle knows it.
+priv struct Entry {
+    url: nostr.RelayUrl
+    key: u64
+    roles: Roles
+    status: Status
+    stats: Stats
+    /// Why the last attempt to connect failed; empty since it succeeded.
+    failure: str = ""
+    link: std.sync.Shared<Link>
+}
+
+/// What the supervisor is told.
+@derive(Copy)
+priv enum Birth {
+    /// The relay with this key waits for its task.
+    Start(u64)
+    /// The task of the relay with this key is about to end.
+    Done(u64)
+}
+
+priv fn new_link(key: u64, url: nostr.RelayUrl, proxy: Proxy) -> std.sync.Shared<Link> {
+    std.sync.Shared.new(Link {
+        key,
+        url: url.clone(),
+        proxy,
+        commands: std.sync.Channel.unbounded(),
+        waker: std.sync.Mutex.new(Vec.new_linear()),
+        dialing: std.sync.Mutex.new((0, .None)),
+        signing: std.sync.Mutex.new((0, "")),
+        stops: std.sync.Mutex.new(Vec.new_linear()),
+        endpoint: std.sync.Mutex.new(Vec.new_linear()),
+    })
+}
+
+priv fn release_link(move link: std.sync.Shared<Link>) needs { std.sys.Net, std.sys.Poll } {
+    link.release_with { move l => drop_link(move l) }
+}
+
+priv fn drop_link(move link: Link) needs { std.sys.Net, std.sys.Poll } {
+    let Link { key: _, url: _, proxy: _, commands, waker, dialing, signing, stops, endpoint } = move link
+    commands.release()
+    waker.into_inner().drain_with { move s => s.release() }
+    let _ = dialing.into_inner()
+    let _ = signing.into_inner()
+    stops.into_inner().drain_with { move stop => drop_stop(move stop) }
+    endpoint.into_inner().drain_with { move e => drop_endpoint(move e) }
+}
+
+priv fn release_flag(move flag: std.sync.Shared<std.sync.WaitFlag>) {
+    flag.release_with { move f => f.close() }
+}
+
+priv fn drop_stop(move stop: Stop) {
+    let Stop { number: _, flag } = move stop
+    release_flag(move flag)
+}
+
+priv fn drop_entry(move entry: Entry) needs { std.sys.Net, std.sys.Poll } {
+    let Entry { url: _, key: _, roles: _, status: _, stats: _, failure: _, link } = move entry
+    release_link(move link)
+}
+
+priv fn open_hub(move config: Config, hosted: bool) -> Hub {
+    let max_relays = std.num.min(config.max_relays, MAX_RELAYS)
+    Hub {
+        settings: settings_of(config, hosted),
+        proxy: config.proxy,
+        max_relays,
+        subscription_buffer: std.num.max(config.subscription_buffer, 1),
+        outbox: config.outbox,
+        hosted,
+        table: std.sync.Mutex.new(Vec.new_linear()),
+        post: new_post(),
+        ids: std.sync.Atomic.new(0),
+        starts: std.sync.Channel.unbounded(),
+        unborn: std.sync.Mutex.new(Vec.new_linear()),
+        leaving: std.sync.Mutex.new(Vec.new_linear()),
+        watchers: std.sync.Mutex.new([]),
+        subscriptions: std.sync.Mutex.new([]),
+        verified: new_verified(),
+        tracked: std.sync.Mutex.new(Tracked {}),
+        refreshing: std.sync.Semaphore.new(1),
+        stopping: std.sync.WaitFlag.new(),
+    }
+}
+
+priv fn close_client(move client: Client) needs { std.sys.Net, std.sys.Poll } {
+    let Client { hub } = move client
+    release_hub(move hub)
+}
+
+/// The last handle on the hub releases it.
+priv fn release_hub(move hub: std.sync.Shared<Hub>) needs { std.sys.Net, std.sys.Poll } {
+    hub.release_with { move h => close_hub(move h) }
+}
+
+priv fn close_hub(move hub: Hub) needs { std.sys.Net, std.sys.Poll } {
+    let Hub {
+        settings: _, proxy: _, max_relays: _, subscription_buffer: _, outbox: _, hosted: _, table, post, ids: _, starts,
+        unborn, leaving, watchers, subscriptions, verified, tracked, refreshing: _, stopping,
+    } = move hub
+    table.into_inner().drain_with { move entry => drop_entry(move entry) }
+    drop_post(move post)
+    starts.release()
+    unborn.into_inner().drain_with { move link => release_link(move link) }
+    leaving.into_inner().drain_with { move link => release_link(move link) }
+    let _ = watchers.into_inner()
+    let _ = subscriptions.into_inner()
+    let _ = verified.into_inner()
+    let _ = tracked.into_inner()
+    stopping.close()
+}
+
+priv fn configured_urls(relays: [str]) -> Vec<nostr.RelayUrl> fails { Error } {
+    let urls: Vec<nostr.RelayUrl> = []
+    for text in relays {
+        urls.push(nostr.RelayUrl.parse(text) catch { _ => fail Error.InvalidUrl { url: text.clone() } })
+    }
+    urls
+}
+
+/// Adds and connects `config.relays`, runs `body` with the client, then closes every connection
+/// and joins every task.
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks, nostr.client.Defaults } {
+///     nostr.client.run(relays: ["wss://nos.lol"]) { client =>
+///         provide { nostr.client.Live(client) } {
+///             let _ = nostr.Relays.publish(note.sign(keys)?)?
+///         }
+///     }?
+/// }
+/// ```
+@inline
+pub fn run<R>(move config: Config = Config {}, body: Client -> R fails E) -> R
+    needs { Services, std.tasks.Tasks }
+    fails { Error, E } {
+    let urls = configured_urls(config.relays)?
+    let client = Client { hub: std.sync.Shared.new(open_hub(move config, Transport.is_hosted())) }
+    defer close_client(move client)
+    scope {
+        let supervisor = fork { client.hub.with { h => supervise(h) } }
+        let refresher = fork { client.hub.with { h => refresh_in_background(h) } }
+        // Runs first on the way out, also when the body fails.
+        defer shut_down(client, move supervisor, move refresher)
+        let added: Result<(), Error> = client.hub.with { h => try add_configured(h, urls.view_of()) }
+        added?
+        body(client)?
+    }
+}
+
+priv fn add_configured(c: Hub, urls: [nostr.RelayUrl]) needs { Admission, std.Log, std.sys.Net, std.sys.Poll } fails { Error } {
+    for url in urls {
+        try { let _ = add_relay(c, url, RelayOptions {})? } catch {
+            Error.Refused { url } => log_relay(.Warn, url, "Admission refuses a configured relay.")
+            e => fail e
+        }
+    }
+}
+
+priv linear struct Running {
+    key: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+priv fn join_running(move r: Running) needs { std.tasks.Tasks } {
+    let Running { key: _, task } = move r
+    task.join_ok()
+}
+
+priv fn next_birth(client: Hub) -> Option<Birth> {
+    match move try client.starts.recv() {
+        .Ok(birth) => .Some(birth)
+        .Err(_) => .None
+    }
+}
+
+/// Starts the task of every relay that is added, and joins those that are done.
+priv fn supervise(client: Hub) needs { std.tasks.Tasks, Services } {
+    if client.hosted { return }
+    scope {
+        let running: Vec<Running> = Vec.new_linear()
+        while next_birth(client) is .Some(birth) {
+            match birth {
+                .Start(key) => running.push_linear(Running { key, task: fork { relay_task(client, key) } })
+                .Done(key) => {
+                    for i in 0..running.len() {
+                        if running[i].key != key { continue }
+                        if (try running.remove(i)) is .Ok(done) { join_running(move done) }
+                        break
+                    }
+                }
+            }
+        }
+        running.drain_with { move r => join_running(move r) }
+    }
+}
+
+priv fn shut_down(client: Client, move supervisor: std.tasks.Task<(), std.tasks.NoError>,
+    move refresher: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks, Services } {
+    client.hub.with { h => h.stopping.notify_all() }
+    // Removing the relays ends what the refresher waits for.
+    client.hub.with { h => remove_all(h) }
+    refresher.join_ok()
+    supervisor.join_ok()
+}
+
+/// Removes every relay, which ends their tasks, and the supervisor's queue.
+priv fn remove_all(c: Hub) needs { Services } {
+    let gone: Vec<Entry> = c.table.with { mut table => std.mem.replace(mut table, Vec.new_linear()) }
+    gone.drain_with { move entry => let_go(c, move entry) }
+    if c.hosted {
+        while step_all(c).progressed {}
+        // Hands the closing frames to the host.
+        Transport.turn(std.time.nanos(0))
+    }
+    c.starts.close()
+}
+
+/// Tells the connection of a relay that left the table to end, and lets go of it.
+priv fn let_go(c: Hub, move entry: Entry) needs { std.sys.Net, std.sys.Poll } {
+    let Entry { url: _, key: _, roles: _, status: _, stats: _, failure: _, link } = move entry
+    let _ = tell_shared(link, .Remove)
+    if !c.hosted {
+        release_link(move link)
+        return
+    }
+    // Stepped by the calls that wait until its connection is closed.
+    let held: Option<std.sync.Shared<Link>> = .Some(move link)
+    c.leaving.with { mut leaving =>
+        if move std.mem.replace(mut held, .None) is .Some(one) { leaving.push_linear(move one) }
+    }
+    if move held is .Some(unused) { release_link(move unused) }
+}
+
+/// Queues a command for a connection and wakes it. Only what creates work is refused, when too
+/// much of it waits: what ends or changes something always gets through.
+priv fn tell(link: Link, move command: Command) -> bool {
+    let creates = command is .Publish { .. } | .Open { .. } | .TryConnect { .. } | .Send { .. } | .Reissue { .. }
+    if creates && link.commands.len() >= MAX_QUEUE { return false }
+    if link.commands.try_send(move command) is .Err(_) { return false }
+    link.waker.with { mut wakers =>
+        for i in 0..wakers.len() { let _ = wakers[i].signal() }
+    }
+    true
+}
+
+/// [[tell]] through the handle on a connection.
+priv fn tell_shared(link: std.sync.Shared<Link>, move command: Command) -> bool {
+    let held: Option<Command> = .Some(move command)
+    link.with { l =>
+        match move std.mem.replace(mut held, .None) {
+            .Some(one) => tell(l, move one)
+            .None => false
+        }
+    }
+}
+
+/// Queues a command for the relay `key`, unless it was removed. Under the table's lock, so that
+/// nothing follows the relay's `Remove`.
+priv fn send_to(c: Hub, key: u64, move command: Command) -> bool {
+    let held: Option<Command> = .Some(move command)
+    c.table.with { mut table =>
+        for entry in table {
+            if entry.key != key { continue }
+            let .Some(one) = move std.mem.replace(mut held, .None) else { return false }
+            return tell_shared(entry.link, move one)
+        }
+        false
+    }
+}
+
+priv fn index_of(table: [Entry], url: nostr.RelayUrl) -> Option<u64> {
+    for i in 0..table.len() {
+        if table[i].url == url { return .Some(i) }
+    }
+    .None
+}
+
+/// Changes a relay that is there and tells its connection what follows, in one step under the
+/// table's lock. `false` when there is no such relay.
+priv fn change(client: Hub, url: nostr.RelayUrl, f: (mut Entry) -> Option<Command>) -> bool {
+    client.table.with { mut table =>
+        let .Some(i) = index_of(table.view_of(), url) else { return false }
+        let next: Option<Command> = f(mut table[i])
+        if move next is .Some(command) { let _ = tell_shared(table[i].link, move command) }
+        true
+    }
+}
+
+/// The status a connect request leads to, so that the handle shows it before the task ran.
+priv fn requested(status: Status) -> Status {
+    match status {
+        .Initialized | .Stopped | .Sleeping => .Connecting
+        .Connecting | .Connected | .Disconnected | .Banned | .Removed => status
+    }
+}
+
+priv fn add_relay(c: Hub, url: nostr.RelayUrl, options: RelayOptions) -> bool
+    needs { Admission, std.sys.Net, std.sys.Poll }
+    fails { Error } {
+    if add_to_existing(c, url, options) { return false }
+    if !Admission.add(url) { fail Error.Refused { url: url.clone() } }
+    match insert_relay(c, url, options) {
+        .None => true
+        // Added by someone else meanwhile.
+        .Some(.UnknownRelay { .. }) => {
+            let _ = add_to_existing(c, url, options)
+            false
+        }
+        .Some(e) => fail e.clone()
+    }
+}
+
+priv fn add_to_existing(c: Hub, url: nostr.RelayUrl, options: RelayOptions) -> bool {
+    change(c, url) { mut entry =>
+        entry.roles = entry.roles.with(options.roles)
+        if !options.connect { return .None }
+        entry.status = requested(entry.status)
+        .Some(.Connect)
+    }
+}
+
+/// Adds a relay under the table's lock. `.Some(.UnknownRelay)` when it turned out to be there.
+priv fn insert_relay(c: Hub, url: nostr.RelayUrl, options: RelayOptions) -> Option<Error> needs { std.sys.Net, std.sys.Poll } {
+    c.table.with { mut table =>
+        if index_of(table.view_of(), url) is .Some(_) { return .Some(Error.UnknownRelay { url: url.clone() }) }
+        if table.len() >= c.max_relays { return .Some(Error.TooManyRelays { max: c.max_relays }) }
+        let key = next_id(c)
+        let link = new_link(key, url, options.proxy ?? c.proxy)
+        let status: Status = if options.connect { .Connecting } else { .Initialized }
+        if options.connect { let _ = tell_shared(link, .Connect) }
+        if c.hosted {
+            host_link(c, link)
+        } else {
+            bear(c, link.share(), key)
+        }
+        table.push_linear(Entry { url: url.clone(), key, roles: options.roles, status, stats: Stats {}, link: move link })
+        .None
+    }
+}
+
+/// Hands a new relay to the supervisor.
+priv fn bear(c: Hub, move link: std.sync.Shared<Link>, key: u64) needs { std.sys.Net, std.sys.Poll } {
+    let held: Option<std.sync.Shared<Link>> = .Some(move link)
+    c.unborn.with { mut unborn =>
+        if move std.mem.replace(mut held, .None) is .Some(one) { unborn.push_linear(move one) }
+    }
+    if move held is .Some(unused) { release_link(move unused) }
+    let _ = c.starts.try_send(.Start(key))
+}
+
+priv fn host_link(c: Hub, link: std.sync.Shared<Link>) {
+    link.with { l => l.endpoint.with { mut held => held.push_linear(new_endpoint(c, l)) } }
+}
+
+priv fn find_entry(c: Hub, url: nostr.RelayUrl) -> Option<Target> {
+    c.table.with { mut table =>
+        match index_of(table.view_of(), url) {
+            .Some(i) => Option<Target>.Some(target_of(table[i]))
+            .None => Option<Target>.None
+        }
+    }
+}
+
+priv fn remove_relay(c: Hub, url: nostr.RelayUrl) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    // The entry found is the one removed, and nothing reaches its connection afterwards.
+    let gone: Vec<Entry> = Vec.new_linear()
+    c.table.with { mut table =>
+        if index_of(table.view_of(), url) is .Some(i) {
+            if (try table.remove(i)) is .Ok(entry) { gone.push_linear(move entry) }
+        }
+    }
+    let found = gone.len() > 0
+    gone.drain_with { move entry => let_go(c, move entry) }
+    if !found { fail Error.UnknownRelay { url: url.clone() } }
+}
+
+priv fn ban_relay(c: Hub, url: nostr.RelayUrl) fails { Error } {
+    let found = change(c, url) { mut entry =>
+        entry.status = .Banned
+        .Some(.Ban)
+    }
+    if !found { fail Error.UnknownRelay { url: url.clone() } }
+}
+
+priv fn connect_relay(c: Hub, url: nostr.RelayUrl) fails { Error } {
+    let found = change(c, url) { mut entry =>
+        entry.status = requested(entry.status)
+        .Some(.Connect)
+    }
+    if !found { fail Error.UnknownRelay { url: url.clone() } }
+}
+
+priv fn disconnect_relay(c: Hub, url: nostr.RelayUrl) fails { Error } {
+    let found = change(c, url) { mut entry =>
+        if entry.status != .Banned { entry.status = .Stopped }
+        .Some(.Disconnect)
+    }
+    if !found { fail Error.UnknownRelay { url: url.clone() } }
+}
+
+priv fn connect_once(c: Hub, url: nostr.RelayUrl, timeout: std.time.Duration) needs { Services } fails { Error } {
+    let .Some(info) = find_entry(c, url) else { fail Error.UnknownRelay { url: url.clone() } }
+    let ticket = open_box(c)?
+    defer release_box(c, ticket)
+    let deadline = std.sys.Clock.now().saturating_add(nanoseconds(timeout))
+    let _ = change(c, url) { mut entry =>
+        entry.status = requested(entry.status)
+        .None
+    }
+    if !send_to(c, info.key, .TryConnect { ticket, deadline }) { fail Error.Busy }
+    loop {
+        match move await_reply(c, ticket, .Some(deadline)) {
+            .Some(.Connection { failure, .. }) => {
+                let .Some(detail) = failure else { return }
+                match detail {
+                    "banned" => fail Error.Banned { url: url.clone() }
+                    _ => fail Error.Unreachable { url: url.clone(), detail: detail.clone() }
+                }
+            }
+            .Some(_) => {}
+            .None => fail Error.TimedOut
+        }
+    }
+}
+
+/// How many relays are connected, and how many are still on the way.
+priv fn count_connected(c: Hub) -> (u64, u64) {
+    c.table.with { mut table =>
+        let connected: u64 = 0
+        let pending: u64 = 0
+        for entry in table {
+            match entry.status {
+                .Connected => connected += 1
+                .Connecting | .Disconnected => pending += 1
+                .Initialized | .Sleeping | .Stopped | .Banned | .Removed => {}
+            }
+        }
+        (connected, pending)
+    }
+}
+
+priv fn info_of(entry: Entry) -> RelayInfo {
+    RelayInfo { url: entry.url.clone(), roles: entry.roles, status: entry.status, stats: entry.stats }
+}
+
+priv fn relay_info(c: Hub, url: nostr.RelayUrl) -> Option<RelayInfo> {
+    c.table.with { mut table =>
+        match index_of(table.view_of(), url) {
+            .Some(i) => Option<RelayInfo>.Some(info_of(table[i]))
+            .None => Option<RelayInfo>.None
+        }
+    }
+}
+
+/// Makes the relay part of the client. `true` if it is new; a relay that is there gains the
+/// roles, and connects if asked to.
+pub fn Client.add_relay(c: Client, url: nostr.RelayUrl, options: RelayOptions = RelayOptions {}) -> bool
+    needs { Admission, std.sys.Net, std.sys.Poll }
+    fails { Error } {
+    let added: Result<bool, Error> = c.hub.with { h => try add_relay(h, url, options) }
+    added?
+}
+
+/// Closes the connection and forgets the relay.
+pub fn Client.remove_relay(c: Client, url: nostr.RelayUrl) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let done: Result<(), Error> = c.hub.with { h => try remove_relay(h, url) }
+    done?
+}
+
+/// Closes the connection for good: a banned relay is never connected again.
+pub fn Client.ban(c: Client, url: nostr.RelayUrl) fails { Error } {
+    let done: Result<(), Error> = c.hub.with { h => try ban_relay(h, url) }
+    done?
+}
+
+/// Connects a relay that was added without connecting or was disconnected. Failed attempts are
+/// retried.
+pub fn Client.connect(c: Client, url: nostr.RelayUrl) fails { Error } {
+    let done: Result<(), Error> = c.hub.with { h => try connect_relay(h, url) }
+    done?
+}
+
+/// Closes the connection and retries nothing until [[Client.connect]]. Subscriptions stay.
+pub fn Client.disconnect(c: Client, url: nostr.RelayUrl) fails { Error } {
+    let done: Result<(), Error> = c.hub.with { h => try disconnect_relay(h, url) }
+    done?
+}
+
+/// Connects once, or returns at once when connected. An attempt this call starts is not retried
+/// and ends at `timeout`; an attempt already under way is waited for.
+pub fn Client.try_connect(c: Client, url: nostr.RelayUrl, timeout: std.time.Duration = std.time.seconds(15))
+    needs { Services }
+    fails { Error } {
+    let done: Result<(), Error> = c.hub.with { h => try connect_once(h, url, timeout) }
+    done?
+}
+
+/// Waits until no relay is connecting or about to retry, at most `timeout`; answers how many are
+/// connected.
+pub fn Client.wait_connected(c: Client, timeout: std.time.Duration) -> u64 needs { Services } fails { Error } {
+    let changes = c.status_changes()?
+    defer changes.close()
+    let deadline = std.sys.Clock.now().saturating_add(nanoseconds(timeout))
+    loop {
+        let (connected, pending) = c.hub.with { h => count_connected(h) }
+        if pending == 0 || changes.next(.Some(deadline)) is .None { return connected }
+    }
+}
+
+/// Every relay, in the order they were added, as it is now.
+pub fn Client.relays(c: Client) -> Vec<RelayInfo> {
+    c.hub.with { h => h.table.with { mut table => [info_of(entry) for entry in table] } }
+}
+
+/// One relay as it is now.
+pub fn Client.relay(c: Client, url: nostr.RelayUrl) -> Option<RelayInfo> {
+    c.hub.with { h => relay_info(h, url) }
+}
+
+/// The status changes from now on. Close the stream when done.
+pub fn Client.status_changes(c: Client) -> StatusStream fails { Error } {
+    let ticket: Result<Ticket, Error> = c.hub.with { h => try watch(h) }
+    StatusStream { hub: share_hub(c), ticket: ticket? }
+}
+
+priv fn share_hub(c: Client) -> std.sync.Shared<Hub> { c.hub.share() }
+
+priv fn watch(c: Hub) -> Ticket fails { Error } {
+    let ticket = open_box(c)?
+    c.watchers.with { mut watchers => watchers.push(ticket) }
+    ticket
+}
+
+priv fn unwatch(c: Hub, ticket: Ticket) {
+    c.watchers.with { mut watchers => watchers.retain { t => t.id != ticket.id } }
+    release_box(c, ticket)
+}

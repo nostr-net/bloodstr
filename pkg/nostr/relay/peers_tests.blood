@@ -1,0 +1,31 @@
+/// `getpeername` against the host's sockets.
+namespace nostr.relay
+
+priv fn check_peers(listen_on: std.sys.SocketAddr) needs { std.sys.Net, nostr.relay.Peers, std.test.Asserts } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(listen_on, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let server_addr = listen_on.with_port(std.sys.Net.local_port(listener)?)
+    let dialed = std.sys.Net.connect(server_addr, .None)?
+    defer std.sys.Net.close_quiet(move dialed)
+    assert Peers.peer(dialed.borrow())? == server_addr
+    let accepted = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move accepted)
+    assert Peers.peer(accepted.borrow())? == listen_on.with_port(std.sys.Net.local_port(dialed)?)
+}
+
+@tag("live")
+test "the peer of an IPv4 or IPv6 socket is its other end" {
+    provide { std.sys.Host, HostPeers } {
+        check_peers(std.sys.SocketAddr.localhost(0))?
+        check_peers(std.sys.SocketAddr.localhost_v6(0))?
+    }
+}
+
+@tag("live")
+test "an unconnected socket has no peer" {
+    provide { std.sys.Host, HostPeers } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        assert (try Peers.peer(listener.borrow())) is .Err(_)
+    }
+}

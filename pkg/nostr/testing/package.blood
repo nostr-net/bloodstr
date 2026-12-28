@@ -1,0 +1,7 @@
+/// `nostr.testing`: the checks every store and outbox layer passes, for `test_deps`.
+Package {
+    name: "nostr.testing"
+    version: "0.1.0"
+    caps: [.Clock, .Random, .Scheduler]
+    deps: [Dep { name: "nostr", caps: [.Clock, .Random] }]
+}

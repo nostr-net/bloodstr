@@ -1,0 +1,211 @@
+/// The databases of the environment, their index entries and deletion records, and the upgrades
+/// of older files. The layout is part of the file format; this is schema version 3.
+namespace nostr.lmdb
+
+priv const DB_VERSION: u64 = 3
+priv const DB_VERSION_KEY: [u8; 10] = b"db_version"
+/// The named databases.
+priv const NAMED_DBS: u32 = 12
+
+/// The main database (events by ID, and the records of the named databases) and the named ones.
+priv struct Dbs {
+    events: lmdb.Db
+    ci: lmdb.Db
+    tc: lmdb.Db
+    ac: lmdb.Db
+    akc: lmdb.Db
+    atc: lmdb.Db
+    kc: lmdb.Db
+    ktc: lmdb.Db
+    deleted_ids: lmdb.Db
+    deleted_ids_by_author: lmdb.Db
+    deleted_addresses: lmdb.Db
+    vanished: lmdb.Db
+    metadata: lmdb.Db
+}
+
+/// Opens every database, creating the missing ones.
+priv fn open_dbs(mut w: lmdb.WriteTxn) -> Dbs fails { lmdb.Error } {
+    Dbs {
+        events: w.as_read().main_db()
+        ci: w.create_db("ci")?
+        tc: w.create_db("tci")?
+        ac: w.create_db("aci")?
+        akc: w.create_db("akci")?
+        atc: w.create_db("atci")?
+        kc: w.create_db("kci")?
+        ktc: w.create_db("ktci")?
+        deleted_ids: w.create_db("deleted-ids")?
+        deleted_ids_by_author: w.create_db("deleted-ids-by-author")?
+        deleted_addresses: w.create_db("deleted-coordinates")?
+        vanished: w.create_db("vanished-public-keys")?
+        metadata: w.create_db("metadata")?
+    }
+}
+
+/// Opens the databases and brings them to [[DB_VERSION]]; `.Err` holds the version of files a
+/// newer version wrote.
+priv fn prepare(mut w: lmdb.WriteTxn) -> Result<Dbs, u64> fails { lmdb.Error } {
+    let dbs = open_dbs(mut w)?
+    let version = stored_version(w.as_read(), dbs)?
+    if version > DB_VERSION { return .Err(version) }
+    if version == DB_VERSION { return .Ok(dbs) }
+    // Version 2 added the kind index, version 3 the deletion records of unknown events.
+    if version < 2 { index_kinds(mut w, dbs)? }
+    if version < 3 { backfill_deletions(mut w, dbs)? }
+    put_version(mut w, dbs, DB_VERSION)?
+    .Ok(dbs)
+}
+
+priv fn stored_version(t: lmdb.ReadTxn, dbs: Dbs) -> u64 fails { lmdb.Error } {
+    let .Some(value) = t.get(dbs.metadata, DB_VERSION_KEY)? else { return 0 }
+    if value.len() != 8 { fail lmdb.Error.Corrupted }
+    std.bytes.load_u64_le(value, 0)
+}
+
+priv fn put_version(mut w: lmdb.WriteTxn, dbs: Dbs, version: u64) fails { lmdb.Error } {
+    let value = std.bytes.Bytes.with_capacity(8)
+    value.push_u64_le(version)
+    w.put(dbs.metadata, DB_VERSION_KEY, value.view_of())?
+}
+
+/// Copies the next record of the main database into `bytes`.
+priv fn next_record(t: lmdb.ReadTxn, mut cursor: lmdb.Cursor, mut bytes: std.bytes.Bytes) -> bool fails { lmdb.Error } {
+    let .Some(entry) = cursor.next(t)? else { return false }
+    bytes.clear()
+    bytes.push_bytes(entry.value)
+    true
+}
+
+/// Adds every stored event to the kind index. The records of the named databases decode as no
+/// event.
+priv fn index_kinds(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
+    let cursor = w.as_read().cursor(dbs.events)
+    defer cursor.close()
+    let bytes = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    while next_record(w.as_read(), mut cursor, mut bytes)? {
+        let .Ok(e) = try decode_event(bytes.view_of()) else { continue }
+        set_index(mut w, dbs.kc, .Kind(e.kind), e, mut key, false)?
+    }
+}
+
+/// Records the unknown targets of the deletion requests kept, for their authors.
+priv fn backfill_deletions(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
+    let cursor = w.as_read().cursor(dbs.events)
+    defer cursor.close()
+    let bytes = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    while next_record(w.as_read(), mut cursor, mut bytes)? {
+        let .Ok(e) = try decode_event(bytes.view_of()) else { continue }
+        if e.kind != nostr.Kind.Deletion.to_u16() { continue }
+        let author = nostr.PublicKey { bytes: array_32(pubkey_of(e)) }
+        for i in 0..tag_count(e) {
+            let .Some(f) = tag_at(e, i) else { continue }
+            if f.len < 2 || !std.bytes.eq(field_at(f, 0), b"e") { continue }
+            let .Ok(text) = try std.text.from_utf8_slice(field_at(f, 1)) else { continue }
+            let .Ok(id) = try nostr.EventId.from_hex(text) else { continue }
+            if is_deleted(w.as_read(), dbs, id)? { continue }
+            mark_deleted_by_author(mut w, dbs, id, author, mut key)?
+        }
+    }
+}
+
+/// Removes every event, index entry and record.
+priv fn clear_all(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
+    // Clearing the main database removes every named one with it.
+    w.clear(dbs.events)?
+    let created = open_dbs(mut w)?
+    put_version(mut w, created, DB_VERSION)?
+}
+
+priv fn set_entry(mut w: lmdb.WriteTxn, db: lmdb.Db, key: [u8], id: [u8], remove: bool) fails { lmdb.Error } {
+    if remove {
+        let _ = w.delete(db, key)?
+    } else {
+        w.put(db, key, id)?
+    }
+}
+
+/// Adds or removes the entry of `db` for `e`.
+priv fn set_index(mut w: lmdb.WriteTxn, db: lmdb.Db, prefix: Prefix, e: EventView, mut key: std.bytes.Bytes, remove: bool)
+    fails { lmdb.Error }
+{
+    start_key(mut key, prefix, e.created_at)
+    key.push_bytes(id_of(e))
+    set_entry(mut w, db, key.view_of(), id_of(e), remove)?
+}
+
+/// Adds or removes every index entry of `e`.
+priv fn index_event(mut w: lmdb.WriteTxn, dbs: Dbs, e: EventView, mut key: std.bytes.Bytes, remove: bool)
+    fails { lmdb.Error }
+{
+    set_index(mut w, dbs.ci, .Time, e, mut key, remove)?
+    set_index(mut w, dbs.akc, .AuthorKind(pubkey_of(e), e.kind), e, mut key, remove)?
+    set_index(mut w, dbs.ac, .Author(pubkey_of(e)), e, mut key, remove)?
+    set_index(mut w, dbs.kc, .Kind(e.kind), e, mut key, remove)?
+    for i in 0..tag_count(e) {
+        let .Some(f) = tag_at(e, i) else { continue }
+        if f.len < 2 { continue }
+        let .Some(letter) = tag_letter(field_at(f, 0)) else { continue }
+        let value: [u8] = field_at(f, 1)
+        set_index(mut w, dbs.atc, .AuthorTag(pubkey_of(e), letter, value), e, mut key, remove)?
+        set_index(mut w, dbs.ktc, .KindTag(e.kind, letter, value), e, mut key, remove)?
+        set_index(mut w, dbs.tc, .Tag(letter, value), e, mut key, remove)?
+    }
+}
+
+// ---------------------------------------------------------------- deletion and vanish records
+
+priv fn is_deleted(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId) -> bool fails { lmdb.Error } {
+    t.get(dbs.deleted_ids, id.bytes)?.is_some()
+}
+
+priv fn mark_deleted(mut w: lmdb.WriteTxn, dbs: Dbs, id: nostr.EventId) fails { lmdb.Error } {
+    w.put(dbs.deleted_ids, id.bytes, "")?
+}
+
+priv fn is_deleted_by_author(t: lmdb.ReadTxn, dbs: Dbs, id: nostr.EventId, author: nostr.PublicKey, mut key: std.bytes.Bytes)
+    -> bool
+    fails { lmdb.Error }
+{
+    author_deletion_key(mut key, id.bytes, author.bytes)
+    t.get(dbs.deleted_ids_by_author, key.view_of())?.is_some()
+}
+
+priv fn mark_deleted_by_author(mut w: lmdb.WriteTxn, dbs: Dbs, id: nostr.EventId, author: nostr.PublicKey, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    author_deletion_key(mut key, id.bytes, author.bytes)
+    w.put(dbs.deleted_ids_by_author, key.view_of(), "")?
+}
+
+/// Up to which time the versions of an address are deleted.
+priv fn address_deleted_at(t: lmdb.ReadTxn, dbs: Dbs, address: nostr.Address, mut key: std.bytes.Bytes) -> Option<u64>
+    fails { lmdb.Error }
+{
+    // A longer identifier has no key, so no deletion of it is recorded.
+    if address.identifier.len() > MAX_IDENTIFIER_LEN { return .None }
+    coordinate_key(mut key, address.kind.to_u16(), address.pubkey.bytes, address.identifier)
+    let .Some(value) = t.get(dbs.deleted_addresses, key.view_of())? else { return .None }
+    if value.len() != 8 { fail lmdb.Error.Corrupted }
+    .Some(std.bytes.load_u64_le(value, 0))
+}
+
+priv fn mark_address_deleted(mut w: lmdb.WriteTxn, dbs: Dbs, address: nostr.Address, until: u64, mut key: std.bytes.Bytes)
+    fails { lmdb.Error }
+{
+    // Deletions arrive in any order: the latest date stays.
+    if address_deleted_at(w.as_read(), dbs, address, mut key)? is .Some(at) && at >= until { return }
+    let value = std.bytes.Bytes.with_capacity(8)
+    value.push_u64_le(until)
+    w.put(dbs.deleted_addresses, key.view_of(), value.view_of())?
+}
+
+priv fn is_vanished(t: lmdb.ReadTxn, dbs: Dbs, author: nostr.PublicKey) -> bool fails { lmdb.Error } {
+    t.get(dbs.vanished, author.bytes)?.is_some()
+}
+
+priv fn mark_vanished(mut w: lmdb.WriteTxn, dbs: Dbs, author: nostr.PublicKey) fails { lmdb.Error } {
+    w.put(dbs.vanished, author.bytes, "")?
+}

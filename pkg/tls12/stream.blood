@@ -1,0 +1,256 @@
+/// A TLS 1.2 stream over a `std.sys.Net` socket, non-blocking underneath.
+namespace tls12
+
+priv const RECV_CHUNK: u64 = RECORD_HEADER + CIPHER_MAX
+/// Reads of the socket one `read` makes without producing data before it returns `Blocked`, so a
+/// server sending only empty records cannot hold the caller.
+priv const BARREN_READS: u64 = 16
+
+/// What one `read` did.
+@derive(Eq, Show, Copy)
+pub enum Flow {
+    /// `n` bytes of application data were appended.
+    Moved { n: u64 }
+    /// Nothing yet: wait for `fd` to be readable.
+    Blocked
+    /// The server sent `close_notify`.
+    Ended
+}
+
+/// What a connection asks for beyond the server's name.
+pub struct Config {
+    /// Protocol names offered with ALPN, most preferred first; each 1 to 255 bytes.
+    pub alpn: Vec<str> = [],
+    /// Bounds the handshake; `.None` waits for ever.
+    pub timeout: Option<std.time.Duration> = .Some(std.time.seconds(30)),
+}
+
+/// An established connection owning its socket.
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv client: Client
+    priv rx: std.bytes.Bytes
+    priv tx: std.bytes.Bytes
+    /// Application data opened and not yet read: what arrived with the server's Finished.
+    priv plain: std.bytes.Bytes
+}
+
+/// Runs the handshake on a connected socket, verifying that the server's certificate covers
+/// `server_name`, is valid now and chains to `roots`. A failure closes the socket, after a
+/// best-effort alert.
+pub fn connect(move fd: std.os.Fd, move server_name: tls.ServerName, roots: tls.TrustStore, config: Config = Config {}) -> Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(config.timeout)
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let client: Client = try {
+        new_client(move server_name, config.alpn, mut tx)?
+    } catch {
+        e => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+    start(move fd, move client, move tx, roots, deadline)?
+}
+
+/// Runs the handshake `client` began with the ClientHello in `tx`.
+priv fn start(move fd: std.os.Fd, move client: Client, move tx: std.bytes.Bytes, roots: tls.TrustStore, deadline: Option<u64>) -> Stream
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let s = Stream { fd, client, rx: std.bytes.Bytes.new(), tx, plain: std.bytes.Bytes.new() }
+    try {
+        s.establish(roots, deadline)?
+    } catch {
+        e => {
+            send_last(s.fd, mut s.tx)
+            s.discard()
+            fail e
+        }
+    }
+    s
+}
+
+priv fn new_client(move server_name: tls.ServerName, alpn: Vec<str>, mut tx: std.bytes.Bytes) -> Client
+    needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let random: std.bytes.Bytes = try {
+        std.bytes.Bytes.from_vec(std.sys.Random.bytes(32)?)
+    } catch { std.os.Errno { .. } => fail Error.Random }
+    let seed: [u8; 32] = tls.array32(random.view_of())
+    random.zeroize()
+    defer std.mem.volatile_zero(mut seed)
+    Client.new(move server_name, alpn, std.sys.Clock.wall(), seed, mut tx)?
+}
+
+/// The instant `timeout` from now on `std.sync.wait_clock_ns`, the clock waits are measured on.
+priv fn deadline_after(timeout: Option<std.time.Duration>) -> Option<u64> {
+    let .Some(limit) = timeout else { return .None }
+    let ns: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
+    .Some(std.sync.wait_clock_ns().saturating_add(ns))
+}
+
+priv fn Stream.establish(mut s: Stream, roots: tls.TrustStore, deadline: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    try { std.sys.Net.set_nonblocking(s.fd, true)? } catch { e => fail Error.Io { fault: e } }
+    loop {
+        s.send_all(deadline)?
+        if s.receive_more()? is .Some(n) {
+            if n == 0 { fail Error.Truncated }
+        } else {
+            wait_ready(s.fd, .Readable, deadline)?
+            continue
+        }
+        if s.client.handshake(roots, mut s.rx, mut s.tx)? { break }
+        if deadline is .Some(at) {
+            if std.sync.wait_clock_ns() >= at { fail Error.Timeout }
+        }
+    }
+    s.send_all(deadline)?
+    s.client.receive(mut s.rx, mut s.tx, mut s.plain)?
+}
+
+/// Reads once from the socket into `rx`: `None` when it would block, `Some(0)` at end of stream.
+priv fn Stream.receive_more(mut s: Stream) -> Option<u64> needs { std.sys.Net } fails { Error } {
+    try {
+        .Some(std.sys.Net.recv_upto(s.fd, mut s.rx, RECV_CHUNK)?)
+    } catch {
+        e => {
+            if e.kind is .WouldBlock { return .None }
+            fail Error.Io { fault: e }
+        }
+    }
+}
+
+/// Sends what the socket takes now; true when `tx` is empty.
+priv fn send_pending(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    while !tx.is_empty() {
+        let n: u64 = try {
+            std.sys.Net.send_from(fd, tx, 0)?
+        } catch {
+            e => {
+                if e.kind is .WouldBlock { return false }
+                fail e
+            }
+        }
+        if n == 0 { fail std.sys.io(.BrokenPipe, "tls12 socket write") }
+        tx.consume(n)
+    }
+    true
+}
+
+priv fn send_now(fd: std.os.Fd, mut tx: std.bytes.Bytes) -> bool needs { std.sys.Net } fails { Error } {
+    try {
+        send_pending(fd, mut tx)?
+    } catch { e => fail Error.Io { fault: e } }
+}
+
+/// A last alert: the connection is over whether or not the socket takes it.
+priv fn send_last(fd: std.os.Fd, mut tx: std.bytes.Bytes) needs { std.sys.Net } {
+    try { let _ = send_pending(fd, mut tx)? } catch { std.sys.IoError { .. } => return }
+}
+
+/// Blocks until `fd` is ready or `deadline` passes.
+priv fn wait_ready(fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Poll } fails { Error } {
+    let slot: std.sync.IoSlot = std.sync.IoSlot.new()
+    let waited: Result<(), Error> = try wait_in(mut slot, fd, flag, deadline)
+    // Closing drops the registration, and there is no one to tell if it fails.
+    match try slot.close() {
+        .Ok(_) | .Err(_) => (),
+    }
+    waited?
+}
+
+priv fn wait_in(mut slot: std.sync.IoSlot, fd: std.os.Fd, flag: std.sys.InterestFlag, deadline: Option<u64>)
+    needs { std.sys.Poll } fails { Error } {
+    try {
+        let source: std.sync.WaitSource = slot.io(fd.borrow(), std.sys.Interest.of(flag))?
+        if std.sync.wait_any(mut slot, [source], deadline)? is .None { fail Error.Timeout }
+    } catch {
+        std.tasks.Cancelled {} => fail Error.Cancelled,
+        std.sys.IoError { path, kind } => fail Error.Io { fault: std.sys.io(kind, path) },
+        e => fail e,
+    }
+}
+
+/// Appends application data to `out` without blocking. Fails `Error.Truncated` when the socket
+/// ends without `close_notify`.
+pub fn Stream.read(mut s: Stream, mut out: std.bytes.Bytes) -> Flow needs { std.sys.Net } fails { Error } {
+    if !s.plain.is_empty() {
+        let n: u64 = s.plain.len()
+        out.push_bytes(s.plain.view_of())
+        s.plain.clear()
+        return .Moved(n)
+    }
+    let mark: u64 = out.len()
+    for _ in 0..BARREN_READS {
+        if s.client.is_peer_closed() { return .Ended }
+        let _ = send_now(s.fd, mut s.tx)?
+        let .Some(n) = s.receive_more()? else { return .Blocked }
+        if n == 0 { fail Error.Truncated }
+        s.client.receive(mut s.rx, mut s.tx, mut out)?
+        if out.len() > mark { return .Moved(out.len() - mark) }
+    }
+    .Blocked
+}
+
+/// Seals `data` behind what is already queued and sends all of it, waiting for the socket at
+/// most `timeout`.
+pub fn Stream.write_all(mut s: Stream, data: [u8], timeout: Option<std.time.Duration> = .None)
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    s.queue(data)?
+    s.flush(timeout)?
+}
+
+/// Seals `data` behind what is already queued, without writing to the socket.
+pub fn Stream.queue(mut s: Stream, data: [u8]) fails { Error } {
+    if data.len > 0 { s.client.seal(data, mut s.tx)? }
+}
+
+/// Sends what the socket takes of the queued bytes, without waiting. True when nothing is left.
+pub fn Stream.try_flush(mut s: Stream) -> bool needs { std.sys.Net } fails { Error } {
+    send_now(s.fd, mut s.tx)?
+}
+
+/// Sends every queued byte, waiting for the socket at most `timeout`. After `Error.Timeout` the
+/// rest stays queued and a later flush resumes it.
+pub fn Stream.flush(mut s: Stream, timeout: Option<std.time.Duration> = .None)
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    s.send_all(deadline_after(timeout))?
+}
+
+priv fn Stream.send_all(mut s: Stream, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    while !send_now(s.fd, mut s.tx)? { wait_ready(s.fd, .Writable, deadline)? }
+}
+
+/// The socket, for readiness polling. Check [[Stream.buffered_read]] before waiting on it.
+pub fn Stream.borrow_fd(s: Stream) -> std.os.BorrowedFd from { s } { s.fd.borrow() }
+
+/// Application bytes `read` can return without the socket becoming readable.
+pub fn Stream.buffered_read(s: Stream) -> u64 { s.plain.len() }
+
+/// Whether queued bytes wait for the socket to accept them: watch it for writability meanwhile.
+pub fn Stream.wants_write(s: Stream) -> bool { !s.tx.is_empty() }
+
+/// The protocol the server chose among `Config.alpn`, if any.
+pub fn Stream.alpn(s: Stream) -> Option<str> { s.client.alpn() }
+
+/// The negotiated suite.
+pub fn Stream.suite(s: Stream) -> Suite { s.client.suite() }
+
+/// The negotiated key-exchange group.
+pub fn Stream.group(s: Stream) -> tls.Group { s.client.group() }
+
+/// Sends `close_notify` if the socket takes it at once, then closes.
+pub fn Stream.close(move s: Stream) needs { std.sys.Net } {
+    s.client.close_notify(mut s.tx)
+    send_last(s.fd, mut s.tx)
+    s.discard()
+}
+
+priv fn Stream.discard(move s: Stream) needs { std.sys.Net } {
+    let Stream { fd, client, rx, tx, plain } = s
+    client.wipe()
+    rx.zeroize()
+    tx.zeroize()
+    plain.zeroize()
+    std.sys.Net.close_quiet(move fd)
+}

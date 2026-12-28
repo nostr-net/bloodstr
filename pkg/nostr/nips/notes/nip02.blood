@@ -1,0 +1,57 @@
+/// NIP-02: the follow list.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/02.md>
+namespace nostr.nip02
+
+/// A followed account: `["p", pubkey, relay?, petname?]`.
+@derive(Eq, Hash, Show)
+pub struct Contact {
+    pub pubkey: nostr.PublicKey
+    /// Where the account's events can be found.
+    pub relay: Option<nostr.RelayUrl> = .None
+    /// The name the author of the list gives the account.
+    pub petname: Option<str> = .None
+}
+
+/// A relay field that is no relay URL is read as absent, so that the follow survives.
+pub fn Contact.parse(tag: nostr.Tag) -> Contact fails { nostr.Error } {
+    if tag.name() != "p" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    Contact {
+        pubkey: tag.public_key(1)?,
+        relay: nostr.internal.relay_hint(tag, 2),
+        petname: match tag.optional(3) { .Some(name) => .Some(name.to_owned()), .None => .None },
+    }
+}
+
+impl nostr.ToTag for Contact {
+    fn write_tag(x: Contact, mut w: nostr.Tag.Writer) {
+        w.push("p")
+        w.push_hex(x.pubkey.bytes)
+        if x.relay is .Some(relay) { w.push(relay.as_str()) } else if x.petname.is_some() { w.push("") }
+        if x.petname is .Some(name) { w.push(name) }
+    }
+}
+
+/// The accounts a user follows (kind 3). A new list replaces the old one, so it holds all of them,
+/// the newest last.
+@derive(Eq, Show)
+pub struct FollowList {
+    pub contacts: Vec<Contact> = []
+}
+
+pub fn FollowList.to_draft(list: FollowList) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .FollowList }
+    for contact in list.contacts { draft.tags.push(contact) }
+    draft
+}
+
+/// Every `p` tag with a public key, in order.
+pub fn FollowList.parse(event: nostr.Event) -> FollowList fails { nostr.Error } {
+    if event.kind != .FollowList { fail nostr.Error.WrongKind { expected: .FollowList, found: event.kind } }
+    let contacts: Vec<Contact> = []
+    for i in 0..event.tags.len() {
+        let parsed = try Contact.parse(event.tags.at(i))
+        if move parsed is .Ok(contact) { contacts.push(contact) }
+    }
+    FollowList { contacts }
+}

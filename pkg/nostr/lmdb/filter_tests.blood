@@ -1,0 +1,64 @@
+/// Filters matched against the stored form of an event.
+namespace nostr.lmdb
+
+priv fn found(event: nostr.Event, filter: nostr.Filter) -> bool fails { lmdb.Error } {
+    let buffer = std.bytes.Bytes.new()
+    let start = encode_event(event, mut buffer)
+    matches(compile(filter), decode_event(buffer.view_of()[start..])?)
+}
+
+priv fn event_with(content: str, rows: [Vec<str>]) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let draft = nostr.Draft { kind: .TextNote, content: content.clone(), tags: nostr.Tags.from_rows(rows)? }
+    draft.sign(keys)?
+}
+
+priv fn search(text: str) -> nostr.Filter { nostr.Filter { search: .Some(text.clone()) } }
+
+test "search matches the content, ignoring ASCII case" {
+    provide { std.sys.Host } {
+        let event = event_with("Hello World", [])?
+        assert found(event, search("hello"))?
+        assert found(event, search("WORLD"))?
+        assert !found(event, search("rust"))?
+        assert found(event_with("nostr protocol", [])?, search("proto"))?
+        assert found(event, search("h"))?
+        assert !found(event, search("z"))?
+    }
+}
+
+test "search matches the title tag" {
+    provide { std.sys.Host } {
+        let event = event_with("content", [["title", "Search userfacing tags"]])?
+        assert found(event, search("userfacing"))?
+        assert !found(event, search("bitcoin"))?
+        assert !found(event_with("content", [["summary", "userfacing"]])?, search("userfacing"))?
+    }
+}
+
+test "an empty search matches nothing and no search everything" {
+    provide { std.sys.Host } {
+        let event = event_with("test", [])?
+        assert !found(event, search(""))?
+        assert found(event, nostr.Filter {})?
+    }
+}
+
+priv fn tagged(values: [(nostr.TagLetter, view str)]) -> nostr.Filter {
+    nostr.Filter { tags: nostr.Filter.tag_queries(values) }
+}
+
+test "every queried letter needs one of its values" {
+    provide { std.sys.Host } {
+        let event = event_with("", [["t", "a"], ["t", "b"], ["r", "x"], ["T", "c"]])?
+        let t = nostr.TagLetter.T
+        assert found(event, tagged([(t, "z"), (t, "b")]))?
+        assert found(event, tagged([(t, "a"), (nostr.TagLetter.R, "x")]))?
+        assert !found(event, tagged([(t, "a"), (nostr.TagLetter.R, "y")]))?
+        assert !found(event, tagged([(t, "c")]))?
+        let none = nostr.Filter {}
+        none.tags.insert(t, [])
+        assert !found(event, none)?
+    }
+}

@@ -1,0 +1,411 @@
+/// `wss://` against a TLS 1.2 only server: a minimal one (ECDHE-ECDSA with AES-128-GCM and
+/// X25519, no extensions) built from the primitives of `tls`.
+namespace wsocket;
+
+/// The server's handshake and record keys of one connection.
+priv linear struct Wire12 {
+    priv read_key: tls.AeadKey,
+    priv write_key: tls.AeadKey,
+    priv read_iv: [u8; 4],
+    priv write_iv: [u8; 4],
+    priv read_seq: u64 = 0,
+    priv write_seq: u64 = 0,
+}
+
+priv fn drop_wire(move w: Wire12) {
+    let Wire12 { read_key, write_key, .. } = move w
+    read_key.wipe()
+    write_key.wipe()
+}
+
+priv fn prf(secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let input = std.bytes.Bytes.new()
+    input.push_str(label)
+    input.push_bytes(seed)
+    let a: [u8; 32] = [0; 32]
+    tls.hmac_into(.Sha256, secret, input.view_of(), mut a)
+    let at: u64 = 0
+    while at < out.len() {
+        let block: [u8; 32] = [0; 32]
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(a)
+        data.push_bytes(input.view_of())
+        tls.hmac_into(.Sha256, secret, data.view_of(), mut block)
+        let take: u64 = if out.len() - at < 32 { out.len() - at } else { 32 }
+        for i in 0..take {
+            out[at + i] = block[i]
+        }
+        at += take
+        let previous = a
+        tls.hmac_into(.Sha256, secret, previous, mut a)
+    }
+}
+
+priv fn nonce_of(iv: [u8; 4], explicit: [u8]) -> [u8; 12] {
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..4 {
+        nonce[i] = iv[i]
+    }
+    for i in 0..8 {
+        nonce[4 + i] = explicit[i]
+    }
+    nonce
+}
+
+priv fn aad_of(seq: u64, kind: u8, len: u64) -> Vec<u8> {
+    let aad = std.bytes.Bytes.new()
+    aad.push_u64_be(seq)
+    aad.push_byte(kind)
+    aad.push_u16_be(0x0303)
+    aad.push_u16_be(len.to_u16())
+    aad.into_vec()
+}
+
+priv fn put_record(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u16_be(0x0303)
+    out.push_u16_be(body.len().to_u16())
+    out.push_bytes(body)
+}
+
+priv fn seal_record(mut w: Wire12, mut out: std.bytes.Bytes, kind: u8, plain: [u8]) {
+    let explicit = std.bytes.Bytes.new()
+    explicit.push_u64_be(w.write_seq)
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(explicit.view_of())
+    let aad = aad_of(w.write_seq, kind, plain.len())
+    w.write_key.seal(nonce_of(w.write_iv, explicit.view_of()), aad.view_of(), plain, mut body)
+    put_record(mut out, kind, body.view_of())
+    w.write_seq += 1
+}
+
+/// The next record from a blocking socket: its type, or `0` at end of stream.
+priv fn read_record(fd: std.os.Fd, mut body: std.bytes.Bytes) -> u8 needs { std.sys.Net, std.sys.Poll } {
+    let header = raw_read(fd, 5)
+    if header.len() < 5 { return 0 }
+    let len = (header[3].to_u64() << 8) | header[4].to_u64()
+    body.clear()
+    let got = raw_read(fd, len)
+    body.push_bytes(got.view_of())
+    if got.len() < len { return 0 }
+    header[0]
+}
+
+/// The next protected record, opened and appended to `plain`; `0` at end of stream.
+priv fn open_next(fd: std.os.Fd, mut w: Wire12, mut plain: std.bytes.Bytes) -> u8 needs { std.sys.Net, std.sys.Poll } {
+    let body = std.bytes.Bytes.new()
+    let kind = read_record(fd, mut body)
+    if kind == 0 || body.len() < 24 { return 0 }
+    let aad = aad_of(w.read_seq, kind, body.len() - 24)
+    let nonce = nonce_of(w.read_iv, body.view_of()[..8])
+    if (try { w.read_key.open(nonce, aad.view_of(), body.view_of()[8..], mut plain)? }) is .Err(_) { return 0 }
+    w.read_seq += 1
+    kind
+}
+
+priv fn put_message(mut out: std.bytes.Bytes, kind: u8, body: [u8]) {
+    out.push_byte(kind)
+    out.push_u24_be(body.len().to_u32())
+    out.push_bytes(body)
+}
+
+/// Whether a ClientHello body offers a TLS 1.3 cipher suite.
+priv fn offers_tls13(hello: [u8]) -> bool {
+    if hello.len() < 41 { return false }
+    let at = 39 + hello[38].to_u64()
+    if at + 2 > hello.len() { return false }
+    let end = at + 2 + ((hello[at].to_u64() << 8) | hello[at + 1].to_u64())
+    let i = at + 2
+    while i + 2 <= end && i + 2 <= hello.len() {
+        if hello[i] == 0x13 { return true }
+        i += 2
+    }
+    false
+}
+
+/// Runs the server handshake after ClientHello `hello` (a whole handshake message).
+priv fn handshake12(fd: std.os.Fd, hello: [u8]) -> Option<Wire12>
+    needs { std.sys.Net, std.sys.Poll } fails { tls.CertWriteError } {
+    if hello.len() < 38 { return .None }
+    let randoms: [u8; 64] = [0; 64]
+    let server_random: [u8; 32] = [11; 32]
+    for i in 0..32 {
+        randoms[i] = hello[6 + i]
+        randoms[32 + i] = server_random[i]
+    }
+    let secret: [u8; 32] = [5; 32]
+    let share = std.crypto.x25519_public(secret)
+
+    let transcript = std.bytes.Bytes.new()
+    transcript.push_bytes(hello)
+    let flight = std.bytes.Bytes.new()
+
+    let server_hello = std.bytes.Bytes.new()
+    server_hello.push_u16_be(0x0303)
+    server_hello.push_bytes(server_random)
+    server_hello.push_byte(0)
+    server_hello.push_u16_be(0xc02b)
+    server_hello.push_byte(0)
+    put_message(mut flight, 2, server_hello.view_of())
+
+    let ca = test_ca()?
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_000_000_000_000_000_000 } }
+    let leaf = tls.cert_leaf_p256("127.0.0.1", validity, ca.view_of(), CA_KEY, LEAF_KEY, [2; 16])?
+    let certificate = std.bytes.Bytes.new()
+    certificate.push_u24_be((leaf.len() + 3).to_u32())
+    certificate.push_u24_be(leaf.len().to_u32())
+    certificate.push_bytes(leaf.view_of())
+    put_message(mut flight, 11, certificate.view_of())
+
+    let params = std.bytes.Bytes.new()
+    params.push_byte(3)
+    params.push_u16_be(0x001d)
+    params.push_byte(32)
+    params.push_bytes(share)
+    let signed = std.bytes.Bytes.new()
+    signed.push_bytes(randoms)
+    signed.push_bytes(params.view_of())
+    let digest: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, signed.view_of(), mut digest)
+    let signature = tls.ecdsa_p256_sign(LEAF_KEY, digest)
+    let exchange = std.bytes.Bytes.new()
+    exchange.push_bytes(params.view_of())
+    exchange.push_u16_be(0x0403)
+    exchange.push_u16_be(signature.len().to_u16())
+    exchange.push_bytes(signature.view_of())
+    put_message(mut flight, 12, exchange.view_of())
+    put_message(mut flight, 14, "")
+
+    transcript.push_bytes(flight.view_of())
+    let out = std.bytes.Bytes.new()
+    put_record(mut out, 22, flight.view_of())
+    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { return .None }
+
+    let body = std.bytes.Bytes.new()
+    // A client that wanted TLS 1.3 answers with an alert instead.
+    if read_record(fd, mut body) != 22 || body.len() != 37 { return .None }
+    transcript.push_bytes(body.view_of())
+    let peer: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        peer[i] = body.view_of()[5 + i]
+    }
+    let premaster: [u8; 32] = [0; 32]
+    if (try { std.crypto.x25519_shared_into(secret, peer, mut premaster)? }) is .Err(_) { return .None }
+    let master: [u8; 48] = [0; 48]
+    prf(premaster, "master secret", randoms, mut master)
+    let swapped: [u8; 64] = [0; 64]
+    for i in 0..32 {
+        swapped[i] = randoms[32 + i]
+        swapped[32 + i] = randoms[i]
+    }
+    let block: [u8; 40] = [0; 40]
+    prf(master, "key expansion", swapped, mut block)
+    let wire = Wire12 {
+        read_key: tls.AeadKey.new(.Aes128Gcm, block[0..16]),
+        write_key: tls.AeadKey.new(.Aes128Gcm, block[16..32]),
+        read_iv: [block[32], block[33], block[34], block[35]],
+        write_iv: [block[36], block[37], block[38], block[39]],
+    }
+    let finished = std.bytes.Bytes.new()
+    if read_record(fd, mut body) != 20 || open_next(fd, mut wire, mut finished) != 22 {
+        drop_wire(move wire)
+        return .None
+    }
+    transcript.push_bytes(finished.view_of())
+
+    let hash: [u8; 32] = [0; 32]
+    tls.hash_into(.Sha256, transcript.view_of(), mut hash)
+    let verify: [u8; 12] = [0; 12]
+    prf(master, "server finished", hash, mut verify)
+    let reply = std.bytes.Bytes.new()
+    put_message(mut reply, 20, verify)
+    out.clear()
+    put_record(mut out, 20, [1])
+    seal_record(mut wire, mut out, 22, reply.view_of())
+    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) {
+        drop_wire(move wire)
+        return .None
+    }
+    .Some(wire)
+}
+
+/// Upgrades, sends two messages in separate records with one write, then reads one message of
+/// `expect` bytes of masked payload and answers it with a Close.
+priv fn talk12(fd: std.os.Fd, mut w: Wire12, expect: u64) -> str needs { std.sys.Net, std.sys.Poll } {
+    let input = std.bytes.Bytes.new()
+    while head_end(input.view_of(), 0) is .None {
+        if open_next(fd, mut w, mut input) != 23 { return "no request" }
+    }
+    let reply: str = match try server_response(input.view_of()) {
+        .Ok(r) => r,
+        .Err(e) => return "$e",
+    }
+    let out = std.bytes.Bytes.new()
+    seal_record(mut w, mut out, 23, std.bytes.of_str(reply).view_of())
+    seal_record(mut w, mut out, 23, [0x81, 3, 'o', 'n', 'e'])
+    seal_record(mut w, mut out, 23, [0x81, 3, 't', 'w', 'o'])
+    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { return "send failed" }
+    // Header, masking key and payload.
+    let frame = expect + if expect > 0xffff { 14 } else if expect > 125 { 8 } else { 6 }
+    input.clear()
+    while input.len() < frame {
+        if open_next(fd, mut w, mut input) != 23 { return "cut off after ${input.len()} bytes" }
+    }
+    out.clear()
+    seal_record(mut w, mut out, 23, [0x88, 2, 0x03, 0xe8])
+    if (try std.sys.Net.send(fd, out.view_of())) is .Err(_) { return "send failed" }
+    "served"
+}
+
+/// Serves `dials` connections and answers what each ClientHello offered and how it ended.
+priv fn serve12(ports: std.sync.Channel<u16>, dials: u64, alert: u8, expect: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.test.Asserts } {
+    match move try raw_listener() {
+        .Ok((l, port)) => {
+            assert ports.try_send(port) is .Ok
+            let seen = ""
+            for _ in 0..dials {
+                match move try raw_accept(l) {
+                    .Ok(fd) => {
+                        seen.push(one12(fd, alert, expect))
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                    .Err(e) => seen.push("$e"),
+                }
+            }
+            std.sys.Net.close_quiet(move l)
+            seen
+        }
+        .Err(e) => "$e",
+    }
+}
+
+/// One connection. With `alert` non-zero a TLS 1.3 hello gets that alert instead of a
+/// TLS 1.2 ServerHello.
+priv fn one12(fd: std.os.Fd, alert: u8, expect: u64) -> str needs { std.sys.Net, std.sys.Poll } {
+    let hello = std.bytes.Bytes.new()
+    if read_record(fd, mut hello) != 22 { return "no hello;" }
+    let modern = offers_tls13(hello.view_of())
+    let offered: str = if modern { "1.3" } else { "1.2" }
+    if modern && alert != 0 {
+        let _ = try std.sys.Net.send(fd, [21, 3, 3, 0, 2, 2, alert])
+        return "$offered alerted;"
+    }
+    match move try handshake12(fd, hello.view_of()) {
+        .Ok(wire) => match move wire {
+            .Some(w) => {
+                let ended = talk12(fd, mut w, expect)
+                drop_wire(move w)
+                "$offered $ended;"
+            }
+            .None => "$offered refused;",
+        },
+        .Err(e) => "$offered $e;",
+    }
+}
+
+/// Connects, checks that both buffered messages wake `wait`, sends `size` bytes and closes.
+priv fn session12(url: str, roots: Roots, size: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } {
+    match move dial_with(url, roots) {
+        .Err(e) => "$e",
+        .Ok(c) => {
+            let slot = std.sync.IoSlot.new()
+            let first = wait_one_of(mut c, mut slot)
+            let one = read_one(mut c)
+            // The second message came in the same write: nothing more will arrive.
+            let second = wait_one_of(mut c, mut slot)
+            let two = read_one(mut c)
+            let data: Vec<u8> = Vec.filled(size, 3)
+            let sent = send_one(mut c, .Binary(data))
+            let end = read_one(mut c)
+            let _ = try slot.close()
+            c.abort()
+            "$first $one, $second $two, sent $sent, $end"
+        }
+    }
+}
+
+priv fn wait_one_of(mut c: Conn, mut slot: std.sync.IoSlot) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    match move try c.wait(mut slot, []) {
+        .Ok(.Socket) => "socket",
+        .Ok(_) => "other",
+        .Err(e) => "$e",
+    }
+}
+
+priv const HAPPY: str = "socket text one, socket text two, sent true, close 1000 "
+
+// TLS tests run on real threads over the virtual network: the VM of deterministic tests is too
+// slow for their cryptography.
+test "a TLS 1.2 ServerHello falls back, and the roots remember the server" {
+    provide { std.tasks.PoolTasks, Sim } {
+        // Writes are taken in pieces, so TLS 1.2 ones are left pending.
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { short_io: true, eagain_one_in: 5 })
+        let roots = trust(test_ca()?)?
+        defer roots.release()
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve12(ports, 3, 0, 8_000_000) }
+            let url = url_of("wss", port_from(ports))
+            let first = session12(url, roots, 8_000_000)
+            let again = roots.share()
+            // Straight to TLS 1.2: the server takes one more connection and no third.
+            let second = session12(url, again, 8_000_000)
+            again.release()
+            assert first == HAPPY
+            assert second == HAPPY
+            assert server.join_ok() == "1.3 refused;1.2 served;1.2 served;"
+        }
+    }
+}
+
+test "protocol_version and handshake_failure alerts fall back" {
+    provide { std.tasks.PoolTasks, Sim } {
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        for alert in [70u8, 40u8] {
+            let roots = trust(test_ca()?)?
+            scope {
+                let server = fork { serve12(ports, 2, alert, 4) }
+                let outcome = session12(url_of("wss", port_from(ports)), roots, 4)
+                assert outcome == HAPPY
+                assert server.join_ok() == "1.3 alerted;1.2 served;"
+            }
+            roots.release()
+        }
+    }
+}
+
+test "another alert does not fall back" {
+    provide { std.tasks.PoolTasks, Sim } {
+        let roots = trust(test_ca()?)?
+        defer roots.release()
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            // internal_error
+            let server = fork { serve12(ports, 1, 80, 4) }
+            let outcome = session12(url_of("wss", port_from(ports)), roots, 4)
+            assert outcome.starts_with("TLS error: ")
+            assert server.join_ok() == "1.3 alerted;"
+        }
+    }
+}
+
+test "a TLS 1.2 server with an unknown authority is refused and not remembered" {
+    provide { std.tasks.PoolTasks, Sim } {
+        let roots = Roots.new(tls.TrustStore.new())
+        defer roots.release()
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve12(ports, 4, 0, 4) }
+            let url = url_of("wss", port_from(ports))
+            assert session12(url, roots, 4).starts_with("TLS error: ")
+            assert session12(url, roots, 4).starts_with("TLS error: ")
+            assert server.join_ok() == "1.3 refused;1.2 refused;1.3 refused;1.2 refused;"
+        }
+    }
+}

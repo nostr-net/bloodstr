@@ -1,0 +1,34 @@
+/// NIP-7D: forum threads.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/7D.md>
+namespace nostr.nip7d
+
+/// A thread (kind 11).
+@derive(Eq, Show)
+pub struct Thread {
+    pub content: str
+    pub title: Option<str> = .None
+}
+
+pub fn Thread.to_draft(t: Thread) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Thread, content: t.content.clone() }
+    if t.title is .Some(title) { draft.tags.push_row(["title", title]) }
+    draft
+}
+
+pub fn Thread.parse(event: nostr.Event) -> Thread fails { nostr.Error } {
+    if event.kind != .Thread { fail nostr.Error.WrongKind { expected: .Thread, found: event.kind } }
+    let title: view str = event.tags.value("title") ?? ""
+    Thread { content: event.content.clone(), title: if title.is_empty() { .None } else { .Some(title.to_owned()) } }
+}
+
+/// A reply to `thread`: a NIP-22 comment that names it as the root, as NIP-7D shows it. Replies go
+/// to the thread, not to other replies. `nostr.nip22.Comment.parse` reads them.
+pub fn reply(thread: nostr.Event, content: str, relay: Option<nostr.RelayUrl> = .None) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Comment, content: content.clone() }
+    let hint: view str = match relay { .Some(url) => url.as_str(), .None => "" }
+    draft.tags.push_row(["E", thread.id.to_hex(), hint, thread.pubkey.to_hex()])
+    let number = "${thread.kind}"
+    draft.tags.push_row(["K", number])
+    draft
+}

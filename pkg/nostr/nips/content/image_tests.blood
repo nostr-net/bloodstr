@@ -1,0 +1,23 @@
+namespace nostr.image
+
+test "dimensions parse and print" {
+    let dimensions = Dimensions.parse("640x480")?
+    assert dimensions == Dimensions { width: 640, height: 480 }
+    assert "$dimensions" == "640x480"
+}
+
+test "text that is not two numbers around an x is refused" {
+    for text in ["", "640", "x", "1x", "x1", "-1x1", "1 x1", "1x2x3", "18446744073709551616x1"] {
+        assert (try Dimensions.parse(text)) is .Err(.InvalidNumber)
+    }
+}
+
+test "any dimensions survive the round trip" {
+    verify.property(name: "image_dimensions_round_trip", trials: 100) { mut t =>
+        let dimensions = Dimensions { width: t.uint_span(0, std.u64.MAX), height: t.uint_span(0, std.u64.MAX) }
+        match try Dimensions.parse("$dimensions") {
+            .Ok(back) => back == dimensions
+            .Err(_) => false
+        }
+    }
+}

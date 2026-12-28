@@ -1,0 +1,229 @@
+namespace nostr
+
+priv const EID: str = "70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5"
+priv const PK: str = "379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"
+priv const P2: str = "b2d670de53b27691c0c3400225b65c35a26d06093bcc41f48ffc71e0907f9d4a"
+priv const E2: str = "7469af3be8c8e06e1b50ef1caceba30392ddc0b6614507398b7d7daa4c218e96"
+priv const SIG: str = "273a9cd5d11455590f4359500bccb7a89428262b96b3ea87a756b770964472f8c3e87f5d5e64d8d2e859a71462a3f477b554565c4f2f326cb01dd7620db71502"
+
+priv fn filter_of(text: str) -> Filter fails { std.json.Bad } { std.json.decode(text)? }
+
+priv fn matches(f: Filter, event: Event) -> bool { f.matcher().matches(event) }
+
+priv fn sample(created_at: u64, move tags: Tags) -> Event fails { Error } {
+    Event {
+        id: EventId.from_hex(EID)?, pubkey: PublicKey.from_hex(PK)?, created_at: Timestamp.from_secs(created_at),
+        kind: .TextNote, tags, content: "test", sig: Signature.from_hex(SIG)?,
+    }
+}
+
+priv fn only(name: TagLetter, value: str) -> Filter { Filter { tags: Filter.tag_queries([(name, value)]) } }
+
+test "empty lists are serialized" {
+    assert std.json.encode(Filter { authors: .Some([]) }) == r#"{"authors":[]}"#
+    let f = Filter {}
+    f.tags.insert(TagLetter.P, [])
+    assert std.json.encode(f) == r##"{"#p":[]}"##
+}
+
+test "an absent list matches everything and an empty one nothing" {
+    let event = sample(1612809991, Tags.from_rows([["p", P2]])?)?
+    assert matches(Filter {}, event)
+    assert !matches(Filter { ids: .Some([]) }, event)
+    assert !matches(Filter { authors: .Some([]) }, event)
+    assert !matches(Filter { kinds: .Some([]) }, event)
+    let f = Filter {}
+    f.tags.insert(TagLetter.P, [])
+    assert !matches(f, event)
+}
+
+test "values of one tag are alternatives" {
+    let f = only(TagLetter.T, "a")
+    f.insert_tag(TagLetter.T, "b")
+    assert f == Filter { tags: Filter.tag_queries([(TagLetter.T, "a"), (TagLetter.T, "b")]) }
+    assert std.json.encode(f) == r##"{"#t":["a","b"]}"##
+}
+
+test "filter serialization orders tag queries by letter" {
+    let j = TagLetter.parse("j")?
+    let z = TagLetter.parse("z")?
+    let f = Filter {
+        search: .Some("test"),
+        tags: Filter.tag_queries([(TagLetter.P, PK), (TagLetter.D, "identifier"), (z, "rating"), (j, "test1")]),
+    }
+    assert std.json.encode(f) == r##"{"search":"test","#d":["identifier"],"#j":["test1"],"#p":["379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"],"#z":["rating"]}"##
+}
+
+test "filter serialization with an uppercase tag" {
+    assert std.json.encode(only(TagLetter.UPPER_P, PK)) == r##"{"#P":["379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"]}"##
+}
+
+test "filter deserialization" {
+    let filter = filter_of(r##"{"#a":["...", "test"],"#e":["70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5"],"#p":["379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"],"search":"test","ids":["70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5"]}"##)?
+    let expected = Filter {
+        ids: .Some([EventId.from_hex(EID)?]),
+        search: .Some("test"),
+        tags: Filter.tag_queries([(TagLetter.A, "..."), (TagLetter.A, "test"), (TagLetter.E, EID), (TagLetter.P, PK)]),
+    }
+    assert filter == expected
+    let search = Filter { search: .Some("test") }
+    assert filter_of(r##"{"#":["..."],"search":"test"}"##)? == search
+    assert filter_of(r##"{"aa":["..."],"search":"test"}"##)? == search
+}
+
+// A key is a tag query only when it is `#` and one letter. Anything else is ignored,
+// except a single non-letter character, which is refused.
+test "shapes of a tag query key" {
+    for json in [r##"{"#ab":["x"],"search":"test"}"##, r##"{"#":["x"],"search":"test"}"##, r##"{"t":["x"],"search":"test"}"##, r##"{"":["x"],"search":"test"}"##] {
+        assert filter_of(json)? == Filter { search: .Some("test") }
+    }
+    for json in [r##"{"#1":["x"]}"##, r##"{"#_":["x"]}"##, r##"{"# ":["x"]}"##, r###"{"##":["x"]}"###] {
+        assert (try std.json.decode<Filter>(json)) is .Err(_)
+    }
+    let filter = filter_of(r##"{"#T":["y"],"#t":["x"]}"##)?
+    assert filter.tags.len() == 2
+    assert std.json.encode(filter) == r##"{"#t":["x"],"#T":["y"]}"##
+}
+
+test "a repeated field is refused" {
+    assert (try std.json.decode<Filter>(r#"{"limit":1,"limit":2}"#)) is .Err(_)
+}
+
+test "match an event" {
+    let event_id = EventId.from_hex(EID)?
+    let pubkey = PublicKey.from_hex(PK)?
+    let tags = Tags.new()
+    tags.push(PublicKey.from_hex(P2)?)
+    tags.push(EventId.from_hex(E2)?)
+    let event = sample(1612809991, move tags)?
+    let bare = sample(1612809992, Tags.new())?
+
+    assert matches(Filter { ids: .Some([event_id]) }, event)
+    assert !matches(Filter { ids: .Some([event_id]), kinds: .Some([.Metadata]) }, event)
+    assert matches(Filter { authors: .Some([pubkey]), kinds: .Some([.TextNote]), since: .Some(Timestamp.from_secs(1612808000)) }, event)
+    assert !matches(Filter { authors: .Some([pubkey]), since: .Some(Timestamp.from_secs(1700000000)) }, event)
+    assert matches(Filter { since: .Some(event.created_at), until: .Some(event.created_at) }, event)
+    assert !matches(Filter { until: .Some(Timestamp.from_secs(1612809990)) }, event)
+    assert matches(Filter { kinds: .Some([.TextNote]), tags: Filter.tag_queries([(TagLetter.P, P2)]) }, event)
+    assert matches(Filter { tags: Filter.tag_queries([(TagLetter.P, P2), (TagLetter.E, E2)]) }, event)
+    assert matches(Filter { tags: Filter.tag_queries([(TagLetter.E, E2), (TagLetter.E, EID)]) }, event)
+    assert !matches(only(TagLetter.E, EID), event)
+    assert !matches(only(TagLetter.T, "this-should-not-match"), event)
+    assert !matches(only(TagLetter.T, "this-should-not-match"), bare)
+    assert matches(Filter { search: .Some("test") }, event)
+}
+
+// Lists long enough for every bucket of the index, checked against a plain search.
+test "a matcher agrees with a plain search of long lists" {
+    let ids = [EventId { bytes: std.crypto.sha256("$i") } for i in 0..1000]
+    let keys = [PublicKey { bytes: std.crypto.sha256("$i") } for i in 0..1000]
+    let values = ["$i" for i in 0..1000]
+    let filter = Filter { ids: .Some(ids.clone()), authors: .Some(keys.clone()) }
+    for value in values { filter.insert_tag(TagLetter.T, value) }
+    let matcher = filter.matcher()
+    for i in 0..1200 {
+        let digest = std.crypto.sha256("$i")
+        let tags = Tags.new()
+        let number = "$i"
+        tags.push_row(["t", number])
+        let event = Event {
+            id: EventId { bytes: digest }, pubkey: PublicKey { bytes: digest }, created_at: Timestamp.from_secs(1),
+            kind: .TextNote, tags, content: "", sig: Signature.from_hex(SIG)?,
+        }
+        assert matcher.matches(event) == (i < 1000)
+    }
+}
+
+// Keys made to collide in the index still match exactly.
+test "a matcher tells keys with a common prefix apart" {
+    let keys: Vec<PublicKey> = []
+    for i in 0..100 {
+        let key = PublicKey { bytes: [7; 32] }
+        key.bytes[31] = (2 * i).to_u8()
+        keys.push(key)
+    }
+    let matcher = Filter { authors: .Some(keys) }.matcher()
+    let event = sample(1, Tags.new())?
+    for i in 0..200 {
+        let key = PublicKey { bytes: [7; 32] }
+        key.bytes[31] = i.to_u8()
+        event.pubkey = key
+        assert matcher.matches(event) == (i % 2 == 0)
+    }
+}
+
+test "the public keys a filter names" {
+    let pk = PublicKey.from_hex(PK)?
+    let p2 = PublicKey.from_hex(P2)?
+    let f = Filter { authors: .Some([pk, p2]), tags: Filter.tag_queries([(TagLetter.P, P2), (TagLetter.P, "not a key")]) }
+    assert f.public_keys() == [pk, p2]
+}
+
+test "the filter of an address" {
+    let pk = PublicKey.from_hex(PK)?
+    let replaceable = Address { kind: .Metadata, pubkey: pk }
+    assert replaceable.to_filter() == Filter { kinds: .Some([.Metadata]), authors: .Some([pk]) }
+    let article = Address { kind: .LongFormTextNote, pubkey: pk, identifier: "x" }
+    assert article.to_filter() == Filter { kinds: .Some([.LongFormTextNote]), authors: .Some([pk]), tags: Filter.tag_queries([(TagLetter.D, "x")]) }
+    // Not the filter of every article.
+    let unnamed = Address { kind: .LongFormTextNote, pubkey: pk }
+    assert unnamed.to_filter().tags == Filter.tag_queries([(TagLetter.D, "")])
+}
+
+test "search in the content of an event" {
+    let event = std.json.decode<Event>(r#"{
+              "id": "3d1e30c357eba92568ba67138f9a508d29b306e5254952ee4d7c8039bd4a48fa",
+              "pubkey": "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272",
+              "created_at": 1711027680,
+              "kind": 0,
+              "tags": [
+                [
+                  "alt",
+                  "User profile for Yuki Kishimoto"
+                ],
+                [
+                  "i",
+                  "github:yukibtc",
+                  "69d9980b6e6b5d77a3e1e369ccaca9ba"
+                ]
+              ],
+              "content": "{\"banner\":\"https://i.imgur.com/f1h1GgJ.jpg\",\"website\":\"https://yukikishimoto.com\",\"nip05\":\"_@yukikishimoto.com\",\"picture\":\"https://yukikishimoto.com/images/avatar.jpg\",\"lud16\":\"pay@yukikishimoto.com\",\"display_name\":\"Yuki Kishimoto\",\"about\":\"GitHub: https://github.com/yukibtc\\nPGP: 86F3 105A DFA8 AB58 7268  DCD7 8D3D CD04 2496 19D1\",\"name\":\"Yuki Kishimoto\",\"displayName\":\"Yuki Kishimoto\"}",
+              "sig": "27dddf90036cb7ea893eb13827342c49cbb72c442b3ac7b1f09081868b752d4c6e85882a881599e02a1374d4825e492e81703d44bce9728adccf66bb49f14220"
+            }"#)?
+    for text in ["Yuki kishi", "yuki kishimoto", ""] { assert matches(Filter { search: .Some(text.clone()) }, event) }
+    assert !matches(Filter { search: .Some("yuki nakamoto") }, event)
+}
+
+test "matching an event does not allocate" {
+    let tags = Tags.new()
+    tags.push(PublicKey.from_hex(P2)?)
+    let event = sample(1612809991, move tags)?
+    let filter = Filter {
+        authors: .Some([event.pubkey]), kinds: .Some([.TextNote]), search: .Some("TEST"),
+        tags: Filter.tag_queries([(TagLetter.P, P2)]),
+    }
+    let matcher = filter.matcher()
+    let before = std.perf.heap_allocs()
+    assert matcher.matches(event)
+    assert std.perf.heap_allocs() == before
+}
+
+test "a deduped filter holds each value once" {
+    let key = PublicKey { bytes: [1; 32] }
+    let id = EventId { bytes: [2; 32] }
+    let f = Filter {
+        ids: .Some([id, id]),
+        authors: .Some([key, key]),
+        kinds: .Some([.TextNote, .Metadata, .TextNote]),
+        tags: Filter.tag_queries([(TagLetter.T, "b"), (TagLetter.T, "a"), (TagLetter.T, "b")]),
+        limit: .Some(3),
+    }
+    let expected = Filter {
+        ids: .Some([id]),
+        authors: .Some([key]),
+        kinds: .Some([.Metadata, .TextNote]),
+        tags: Filter.tag_queries([(TagLetter.T, "a"), (TagLetter.T, "b")]),
+        limit: .Some(3),
+    }
+    assert f.deduped() == expected
+}

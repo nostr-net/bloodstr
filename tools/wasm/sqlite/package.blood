@@ -1,0 +1,14 @@
+/// The SQLite event and outbox stores on WebAssembly; `../check.mjs` builds and runs it.
+Package {
+    name: "wasm_check.sqlite"
+    entry: "wasm_check.sqlite.main"
+    caps: [.Clock, .Fs, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {
+        symbols: ["wasm_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "nostr.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+    ]
+}

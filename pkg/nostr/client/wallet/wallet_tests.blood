@@ -1,0 +1,322 @@
+namespace nostr.client
+
+priv fn wallet_relay() -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse("wss://wallet.example.com")? }
+
+priv bundle WalletWorld = { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, nostr.Store.Memory, nostr.Relays.Memory }
+
+priv fn refusal_of(code: nostr.nip47.ErrorCode, message: str) -> Wallet.Error {
+    .Refused(nostr.nip47.Refusal { code: code.clone(), message: message.clone() })
+}
+
+/// A wallet in memory: what a program's test provides instead of a real one.
+layer Wallet.Fake: Wallet {
+    fn balance() -> u64 fails { Wallet.Error } { 100_000 }
+    fn info() -> nostr.nip47.Info fails { Wallet.Error } {
+        nostr.nip47.Info { alias: .Some("fake"), methods: [.PayInvoice, .GetBalance] }
+    }
+    fn pay_invoice(payment: nostr.nip47.PayInvoice) -> nostr.nip47.Payment fails { Wallet.Error } {
+        if payment.invoice == "too much" { fail refusal_of(.InsufficientBalance, "no funds") }
+        if payment.invoice == "offline" { fail .Unavailable { reason: "the node is down" } }
+        nostr.nip47.Payment { preimage: "paid ${payment.invoice}", fees_paid: .Some(1) }
+    }
+    fn pay_keysend(payment: nostr.nip47.PayKeysend) -> nostr.nip47.Payment fails { Wallet.Error } {
+        nostr.nip47.Payment { preimage: "sent ${payment.amount} to ${payment.pubkey}" }
+    }
+    fn make_invoice(invoice: nostr.nip47.MakeInvoice) -> nostr.nip47.Invoice fails { Wallet.Error } {
+        nostr.nip47.Invoice { invoice: "lnbc1", amount: .Some(invoice.amount) }
+    }
+    fn lookup_invoice(lookup: nostr.nip47.LookupInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
+        nostr.nip47.Transaction { payment_hash: lookup.payment_hash.clone() ?? "", created_at: nostr.Timestamp { secs: 1 } }
+    }
+    fn list_transactions(_query: nostr.nip47.ListTransactions) -> Vec<nostr.nip47.Transaction> fails { Wallet.Error } {
+        [nostr.nip47.Transaction { payment_hash: "11", created_at: nostr.Timestamp { secs: 1 } }]
+    }
+    fn cancel_hold_invoice(_hold: nostr.nip47.CancelHoldInvoice) fails { Wallet.Error } {}
+}
+
+/// Serves [[Wallet.Fake]] to a new connection and runs `body` with its URI.
+@inline
+priv fn with_served_wallet(methods: Vec<nostr.nip47.Method>, body: nostr.nip47.Uri -> ())
+    needs { nostr.Relays, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nostr.Error, Wallet.Error } {
+    let url = wallet_relay()?
+    let wallet = nostr.Keys.generate()?
+    defer wallet.wipe()
+    let app = nostr.Keys.generate()?
+    defer app.wipe()
+    provide { Wallet.Fake } {
+        serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: methods.clone()) { =>
+            let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+            defer uri.wipe()
+            body(uri)
+        }?
+    }
+}
+
+priv fn all_methods() -> Vec<nostr.nip47.Method> {
+    [.PayInvoice, .PayKeysend, .MakeInvoice, .LookupInvoice, .ListTransactions, .GetBalance, .GetInfo, .CancelHoldInvoice, .SettleHoldInvoice]
+}
+
+priv fn use_each_operation() needs { Wallet, std.test.Asserts } fails { Wallet.Error } {
+    assert Wallet.balance()? == 100_000
+    assert Wallet.info()?.alias == .Some("fake")
+    assert Wallet.pay_invoice(.{ invoice: "lnbc50n1" })?.preimage == "paid lnbc50n1"
+    assert Wallet.pay_keysend(.{ amount: 5, pubkey: "02ab" })?.preimage == "sent 5 to 02ab"
+    assert Wallet.make_invoice(.{ amount: 7 })?.amount == .Some(7)
+    assert Wallet.lookup_invoice(.{ payment_hash: .Some("ff") })?.payment_hash == "ff"
+    let listed = Wallet.list_transactions(.{})?
+    assert listed.len() == 1 && listed[0].payment_hash == "11"
+    Wallet.cancel_hold_invoice(.{ payment_hash: "ff" })?
+}
+
+test "a served wallet answers each operation through its connection" {
+    provide { WalletWorld } {
+        with_served_wallet(all_methods()) { uri =>
+            provide { Wallet.Live(uri.duplicate(), .{}) } {
+                let used: Option<()> = try use_each_operation()
+                assert used.is_some()
+            }
+        }?
+    }
+}
+
+priv fn see_refusals() needs { Wallet, std.test.Asserts } {
+    assert (try Wallet.pay_invoice(.{ invoice: "too much" })) is .Err(e) && e == refusal_of(.InsufficientBalance, "no funds")
+    let down = refusal_of(.Internal, "the wallet is unavailable: the node is down")
+    assert (try Wallet.pay_invoice(.{ invoice: "offline" })) is .Err(e) && e == down
+    // Not advertised.
+    assert (try Wallet.balance()) is .Err(e) && e == refusal_of(.NotImplemented, "not implemented")
+    // Advertised, but the fake has no such operation.
+    assert (try Wallet.settle_hold_invoice(.{ preimage: "00" })) is .Err(e) && e == refusal_of(.NotImplemented, "not implemented")
+}
+
+test "refusals of the wallet reach the program" {
+    provide { WalletWorld } {
+        with_served_wallet([.PayInvoice, .SettleHoldInvoice]) { uri =>
+            provide { Wallet.Live(uri.duplicate(), .{}) } { see_refusals() }
+        }?
+    }
+}
+
+/// What a program that pays looks like; its test needs no wallet service.
+priv fn tip(invoice: str) -> str needs { Wallet } {
+    match (try Wallet.pay_invoice(.{ invoice: invoice.clone() })) {
+        .Ok(payment) => "tipped: ${payment.preimage}"
+        .Err(e) => "$e"
+    }
+}
+
+test "a program's payments are tested against a fake wallet" {
+    provide { Wallet.Fake } {
+        assert tip("lnbc1") == "tipped: paid lnbc1"
+        assert tip("too much") == "the wallet refused: INSUFFICIENT_BALANCE: no funds"
+    }
+}
+
+test "a request the wallet does not hear times out" {
+    provide { WalletWorld } {
+        let url = wallet_relay()?
+        let absent = nostr.Keys.generate()?
+        defer absent.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let uri = nostr.nip47.Uri.new(absent.public_key(), [url.clone()], app.duplicate())
+        provide { Wallet.Live(move uri, .{ timeout: std.time.millis(20) }) } {
+            assert (try Wallet.balance()) is .Err(e) && e == .TimedOut
+        }
+    }
+}
+
+// ---------------------------------------------------------------- a wallet played by the test
+
+/// Answers requests with a balance of `4242`, remembering the cipher of each request.
+priv fn answer_balance(wallet: nostr.Keys, event: nostr.Event, seen: std.sync.Channel<nostr.Cipher>)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } {
+    let _: Option<()> = try {
+        let _ = seen.try_send(nostr.nip47.Request.cipher(event)?)
+        let response = nostr.nip47.Response<nostr.nip47.Balance> { result_type: .GetBalance, result: .Some(.{ balance: 4242 }) }
+        let _ = nostr.Relays.publish(response.sign(wallet, event)?)?
+    }
+}
+
+/// The cipher [[Wallet.Live]] uses with a wallet whose info event names `advertised` (`.None`: no
+/// info event).
+priv fn cipher_used(advertised: Option<Vec<nostr.Cipher>>, forced: Option<nostr.Cipher>) -> Option<nostr.Cipher>
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { nostr.Error, nostr.Relays.Error, Wallet.Error } {
+    let url = wallet_relay()?
+    let wallet = nostr.Keys.generate()?
+    defer wallet.wipe()
+    let app = nostr.Keys.generate()?
+    defer app.wipe()
+    if advertised is .Some(encryption) {
+        let info = nostr.nip47.InfoEvent { methods: [.GetBalance], encryption: encryption.clone() }
+        let _ = nostr.Relays.publish(info.to_draft().sign(wallet)?, .Some([url.clone()]))?
+    }
+    let requests = nostr.Relays.subscribe([nostr.Filter { kinds: .Some([.WalletConnectRequest]), limit: .Some(0) }])?
+    defer requests.close()
+    let id = requests.id()
+    let seen: std.sync.Channel<nostr.Cipher> = std.sync.Channel.new(1)
+    defer seen.release()
+    let stopped: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let own: std.sync.Mutex<nostr.Keys> = std.sync.Mutex.new(wallet.duplicate())
+    defer wipe_client_keys(move own)
+    scope {
+        let playing = fork {
+            let mine = own.with { k => k.duplicate() }
+            defer mine.wipe()
+            let inbox = open_inbox(id, nostr.Filter { kinds: .Some([.WalletConnectRequest]) }, [], .None, nostr.Timestamp { secs: 0 })
+            defer close_inbox(move inbox)
+            while next_request(mut inbox, stopped) is .Some(event) { answer_balance(mine, event, seen) }
+        }
+        defer stop_serving(stopped, move playing)
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        provide { Wallet.Live(move uri, .{ cipher: forced }) } { assert Wallet.balance()? == 4242 }
+    }
+    match move seen.try_recv() {
+        .Ok(cipher) => .Some(cipher)
+        .Err(_) => .None
+    }
+}
+
+test "the cipher follows the info event unless one is configured" {
+    provide { WalletWorld } {
+        assert cipher_used(.None, .None)? == .Some(.Nip04)
+        assert cipher_used(.Some([.Nip44]), .None)? == .Some(.Nip44)
+        assert cipher_used(.Some([.Nip04]), .None)? == .Some(.Nip04)
+        assert cipher_used(.Some([.Nip44, .Nip04]), .None)? == .Some(.Nip44)
+        assert cipher_used(.None, .Some(.Nip04))? == .Some(.Nip04)
+        assert cipher_used(.None, .Some(.Nip44))? == .Some(.Nip44)
+        assert cipher_used(.Some([.Nip44, .Nip04]), .Some(.Nip04))? == .Some(.Nip04)
+    }
+}
+
+test "a response has to name the request and may name the client" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let me = client.public_key()
+        let request = nostr.EventId { bytes: [0x11; 32] }
+        let older = nostr.EventId { bytes: [0x22; 32] }
+
+        assert answers_request(response_tagged(wallet, .Some(request), .Some(me))?, request, me)
+        // Wallets only SHOULD include the `p` tag.
+        assert answers_request(response_tagged(wallet, .Some(request), .None)?, request, me)
+        assert !answers_request(response_tagged(wallet, .None, .Some(me))?, request, me)
+        // A replayed old response.
+        assert !answers_request(response_tagged(wallet, .Some(older), .Some(me))?, request, me)
+        // A response for another client.
+        assert !answers_request(response_tagged(wallet, .Some(request), .Some(wallet.public_key()))?, request, me)
+    }
+}
+
+priv fn response_tagged(wallet: nostr.Keys, request: Option<nostr.EventId>, client: Option<nostr.PublicKey>) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let tags = nostr.Tags.new()
+    if request is .Some(id) { tags.push(id) }
+    if client is .Some(key) { tags.push(key) }
+    nostr.Draft { kind: .WalletConnectResponse, content: "", tags }.sign(wallet)?
+}
+
+// ---------------------------------------------------------------- notifications
+
+priv fn payment_received(hash: str) -> nostr.nip47.Notification {
+    .PaymentReceived {
+        notification: nostr.nip47.Transaction { payment_hash: hash.clone(), created_at: nostr.Timestamp { secs: 1700000000 } },
+    }
+}
+
+/// Sends a notification in both ciphers, as wallets do.
+priv fn notify(wallet: nostr.Keys, client: nostr.PublicKey, hash: str)
+    needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.nip47.Error, nostr.Relays.Error } {
+    let ciphers: [nostr.Cipher; 2] = [.Nip04, .Nip44]
+    for cipher in ciphers {
+        let _ = nostr.Relays.publish(payment_received(hash).sign(wallet, client, cipher)?)?
+    }
+}
+
+priv fn hash_of(n: Option<nostr.nip47.Notification>) -> str {
+    match n {
+        .Some(found) => match found { .PaymentReceived { notification } => notification.payment_hash.clone(), _ => "another kind" }
+        .None => "nothing"
+    }
+}
+
+test "notifications arrive once, in the cipher of the connection" {
+    provide { WalletWorld } {
+        for cipher in [nostr.Cipher.Nip04, nostr.Cipher.Nip44] {
+            let wallet = nostr.Keys.generate()?
+            defer wallet.wipe()
+            let app = nostr.Keys.generate()?
+            defer app.wipe()
+            let url = wallet_relay()?
+            let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+            provide { Wallet.Live(move uri, .{ cipher: .Some(cipher) }) } {
+                let notifications = Wallet.notifications()?
+                defer notifications.close()
+                notify(wallet, app.public_key(), "first")?
+                notify(wallet, app.public_key(), "second")?
+                assert hash_of(notifications.next()?) == "first"
+                assert hash_of(notifications.next()?) == "second"
+                assert hash_of(notifications.next(.Some(std.sys.Clock.now()))?) == "nothing"
+            }
+        }
+    }
+}
+
+test "an unreadable notification is reported and the next one still arrives" {
+    provide { WalletWorld } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        let url = wallet_relay()?
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        provide { Wallet.Live(move uri, .{ cipher: .Some(.Nip44) }) } {
+            let notifications = Wallet.notifications()?
+            defer notifications.close()
+            let tags = nostr.Tags.new()
+            tags.push(app.public_key())
+            let garbage = nostr.Draft { kind: .WalletConnectNotificationNip44V2, content: "x", tags }.sign(wallet)?
+            let _ = nostr.Relays.publish(garbage)?
+            notify(wallet, app.public_key(), "after")?
+            assert (try notifications.next()) is .Err(e) && e == .BadResponse
+            assert hash_of(notifications.next()?) == "after"
+        }
+    }
+}
+
+// ---------------------------------------------------------------- replays
+
+test "a served wallet carries a request out once, and none made before it began" {
+    provide { WalletWorld } {
+        let url = wallet_relay()?
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let app = nostr.Keys.generate()?
+        defer app.wipe()
+        provide { Wallet.Fake } {
+            serve_wallet(wallet.duplicate(), client: app.public_key(), relays: [url.clone()], methods: [.GetBalance]) { =>
+                let answers = nostr.Relays.subscribe([nostr.Filter { kinds: .Some([.WalletConnectResponse]) }])?
+                defer answers.close()
+                let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+                defer uri.wipe()
+                let request: nostr.nip47.Request = .GetBalance
+                let fresh = request.sign(uri, .Nip44)?
+                // NIP-40: a wallet that gets it later does not carry it out either.
+                assert fresh.tags.expiration() == .Some(nostr.Timestamp { secs: fresh.created_at.secs + 300 })
+                let at = nostr.Timestamp { secs: fresh.created_at.secs - 60 }
+                let old = nostr.Draft { kind: fresh.kind, content: fresh.content.clone(), tags: fresh.tags.clone(), created_at: .Some(at) }.sign(app)?
+                let last = request.sign(uri, .Nip44)?
+                for event in [old.clone(), fresh.clone(), fresh.clone(), last.clone()] {
+                    assert nostr.Relays.publish(event)?.is_accepted()
+                }
+                for expected in [fresh.id, last.id] {
+                    let deadline = std.sys.Clock.now() + 5_000_000_000
+                    let .Some(answer) = next_event(answers.id(), deadline)? else { assert false }
+                    assert answer.tags.event_ids().contains(expected)
+                }
+            }?
+        }
+    }
+}

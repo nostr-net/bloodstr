@@ -1,0 +1,129 @@
+/// The event store in LMDB files.
+///
+/// Reads run in parallel, each on its own snapshot. Writes are committed in groups: while one
+/// call commits, the writes of the other tasks queue up, and the first of them commits all of
+/// those at once.
+namespace nostr.lmdb
+
+pub struct Options {
+    /// Size limit of the data file in bytes.
+    pub map_size: u64 = 34359738368
+    /// How many reads may run at once, over every process that has the files open.
+    pub max_readers: u32 = 126
+    /// The URL of the relay this store serves, for vanish requests that name relays (NIP-62).
+    pub relay_url: Option<nostr.RelayUrl> = .None
+    /// Whether deletion requests delete (NIP-09).
+    pub apply_deletions: bool = true
+    /// Whether requests to vanish delete and ban their author (NIP-62).
+    pub apply_vanish_requests: bool = true
+}
+
+/// The store in the directory `path`, created when missing and brought to the current schema,
+/// with every rule on.
+///
+///     provide { nostr.lmdb.Open("db") } { app()? }
+pub layer Open(path: str): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { nostr.Store.Error } {
+    let store: State = open(path, Options {})?
+    defer close(move store)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(store, event)? }
+    fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
+        stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
+    }
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        stored(try store.env.read { t => event_of(t, store.dbs, id)? })?
+    }
+    fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } {
+        stored(try store.env.read { t => events_of(t, store.dbs, filter)? })?
+    }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
+        stored(try store.env.read { t => count_of(t, store.dbs, filter)? })?
+    }
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        stored_ids(store, filter)?
+    }
+    fn delete(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { delete_events(store, filter)? }
+    fn clear() fails { nostr.Store.Error } { clear_events(store)? }
+}
+
+/// [[Open]] with options of its own.
+///
+///     provide { nostr.lmdb.OpenWith("db", map_size: 1 << 30) } { app()? }
+pub layer OpenWith(path: str, options: Options): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { nostr.Store.Error }
+{
+    let store: State = open(path, options)?
+    defer close(move store)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(store, event)? }
+    fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
+        stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
+    }
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        stored(try store.env.read { t => event_of(t, store.dbs, id)? })?
+    }
+    fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } {
+        stored(try store.env.read { t => events_of(t, store.dbs, filter)? })?
+    }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
+        stored(try store.env.read { t => count_of(t, store.dbs, filter)? })?
+    }
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        stored_ids(store, filter)?
+    }
+    fn delete(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { delete_events(store, filter)? }
+    fn clear() fails { nostr.Store.Error } { clear_events(store)? }
+}
+
+priv fn backend(e: lmdb.Error) -> nostr.Store.Error {
+    let kind: nostr.Store.Error.Kind = if e is .Corrupted | .NotLmdb { .Corrupt } else { .Backend }
+    nostr.Store.Error { kind, detail: "$e" }
+}
+
+priv fn stored<T>(move result: Result<T, lmdb.Error>) -> T fails { nostr.Store.Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(e) => fail backend(e)
+    }
+}
+
+priv fn stored_ids(store: State, filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now()
+    stored(try store.env.read { t => ids_of(t, store.dbs, filter, now)? })?
+}
+
+priv struct State {
+    env: lmdb.Env
+    dbs: Dbs
+    options: Options
+    queue: std.sync.Mutex<Queue>
+}
+
+priv fn open(path: str, options: Options) -> State needs { std.sys.Clock, std.sys.Fs, std.sys.Process }
+    fails { nostr.Store.Error }
+{
+    std.sys.Fs.make_dir_all(path) catch { e => fail nostr.Store.Error { kind: .Backend, detail: "$e" } }
+    let env = lmdb.Env.open(path, lmdb.Options { map_size: options.map_size, max_readers: options.max_readers, max_dbs: NAMED_DBS }) catch { e => fail backend(e) }
+    errdefer env.close()
+    let dbs = match stored(try env.write { mut w => prepare(mut w)? })? {
+        .Ok(dbs) => dbs
+        .Err(version) => fail nostr.Store.Error {
+            kind: .NewerSchema
+            detail: "schema version $version, newest known is $DB_VERSION"
+        }
+    }
+    State {
+        env
+        dbs
+        options: Options { relay_url: options.relay_url.clone(), ..options }
+        queue: std.sync.Mutex.new(Queue { busy: false, ops: [], replies: Vec.new_linear() })
+    }
+}
+
+priv fn close(move store: State) needs { std.sys.Fs } {
+    let State { env, dbs: _, options: _, queue } = move store
+    drop_queue(std.sync.Mutex.into_inner(move queue))
+    env.close()
+}

@@ -1,0 +1,480 @@
+/// One open WebSocket connection on its task: nothing here blocks.
+namespace nostr.relay
+
+/// Messages one connection gets to handle before the others have their turn.
+priv const MESSAGES_PER_TURN: u64 = 32
+/// Live events are written together, at the latest when this many bytes are queued.
+priv const WRITE_BATCH: u64 = 65_536
+
+priv const OVERFLOW: str = "error: live event buffer overflow; resubscribe to recover stored events"
+
+@derive(Copy, Eq)
+priv enum Watched { Nothing, Input, Output }
+
+/// Why a connection ends.
+priv enum End {
+    /// An ordinary close, or the peer is gone.
+    Closed
+    Failed(Error)
+}
+
+priv linear struct Connection {
+    conn: wsocket.Conn
+    raw: i32
+    peer: std.sys.SocketAddr
+    /// Tells apart the connections that used one slot of the task.
+    serial: u64
+    /// `.None` while a worker handles a message with it; nothing else is read meanwhile.
+    session: Option<Session>
+    /// What the poller watches the socket for.
+    watched: Watched
+    /// Whether events that arrive while a worker has the session can matter.
+    listening: bool = false
+    done: Done
+    /// Events that arrived while the session was away or the socket took no more, oldest first.
+    backlog: Vec<std.sync.Shared<Published>>
+    /// Events were lost, so the subscriptions must be closed.
+    lagged: bool = false
+    /// How many, when `lagged`.
+    skipped: u64 = 0
+    /// Queued frames wait for the socket; nothing else happens until they are out.
+    blocked: bool = false
+    /// On the task's list of connections with work left.
+    scheduled: bool = false
+    /// Bytes of live events queued since the last write.
+    unsent: u64 = 0
+}
+
+priv fn readable() -> std.sys.Interest { std.sys.Interest.of(.Readable) }
+priv fn writable() -> std.sys.Interest { std.sys.Interest.of(.Writable) }
+
+priv fn watch(mut poller: std.sys.Poller, raw: i32, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: token }, interest)?
+}
+
+priv fn rewatch(mut poller: std.sys.Poller, raw: i32, token: u64, interest: std.sys.Interest) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: token }, interest)?
+}
+
+priv fn unwatch(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll } {
+    // A connection that closed its socket has already left the queue.
+    match try std.sys.Poll.deregister(mut poller, raw) {
+        .Ok(_) | .Err(_) => (),
+    }
+}
+
+priv fn connection_token(i: u64) -> u64 { i * 2 }
+
+priv fn websocket_config(limits: Limits) -> wsocket.Config {
+    wsocket.Config { max_message_bytes: limits.max_message_bytes, max_frame_bytes: limits.max_message_bytes }
+}
+
+/// Releases a connection without the bookkeeping of [[drop_connection]], for a task that ends.
+priv fn discard_connection(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    let Connection {
+        conn, raw: _, peer: _, serial: _, session: _, watched: _, listening: _, done, backlog, lagged: _, skipped: _,
+        blocked: _, scheduled: _, unsent: _,
+    } = move c
+    conn.abort()
+    release_events(move backlog)
+    finish(move done, .None)
+}
+
+priv fn release_events(move events: Vec<std.sync.Shared<Published>>) {
+    events.drain_with { move published => published.release() }
+}
+
+/// Closes a connection and returns what it held.
+priv fn drop_connection(hub: Hub, mut task: Task, i: u64, move c: Connection, move end: End)
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let Connection {
+        conn, raw, peer, serial: _, session: _, watched, listening: _, done, backlog, lagged: _, skipped: _, blocked: _,
+        scheduled: _, unsent: _,
+    } = move c
+    if watched != .Nothing { unwatch(mut task.poller, raw) }
+    conn.abort()
+    release_events(move backlog)
+    let _ = hub.clients.fetch_sub(1, .SeqCst)
+    release_slot(hub)
+    task.free.push(i)
+    let error: Option<Error> = match move end {
+        .Closed => {
+            if logs(.Debug) { log(.Debug, "WebSocket connection terminated for ${peer.text()}") }
+            .None
+        }
+        .Failed(e) => .Some(e)
+    }
+    // Whoever called [[Relay.serve]] is told of the failure; otherwise it is logged.
+    if done is .Nobody && error is .Some(e) { log(.Warn, "$e") }
+    finish(move done, error)
+}
+
+/// A new WebSocket connection; its slot is already taken. `watched` says the socket is in the
+/// poller already, under another token.
+priv fn open_connection(hub: Hub, mut task: Task, move conn: wsocket.Conn, raw: i32, peer: std.sys.SocketAddr, watched: bool, move done: Done)
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let i: u64 = if (try task.free.pop()) is .Ok(free) { free } else {
+        task.connections.push_linear(.None)
+        task.connections.len() - 1
+    }
+    let watching = if watched {
+        try rewatch(mut task.poller, raw, connection_token(i), readable())
+    } else {
+        try watch(mut task.poller, raw, connection_token(i), readable())
+    }
+    if logs(.Debug) { log(.Debug, "WebSocket connection established: ${peer.text()}") }
+    task.serial += 1
+    let c = Connection {
+        conn, raw, peer, serial: task.serial, session: .Some(new_session(hub.rules.rates, peer)),
+        watched: if watching.is_ok() { .Input } else { .Nothing }, done, backlog: Vec.new_linear(),
+    }
+    let _ = hub.clients.fetch_add(1, .SeqCst)
+    if watching is .Err(cause) {
+        return drop_connection(hub, mut task, i, move c, .Failed(.Events { cause }))
+    }
+    // Bytes that came with the upgrade are already in the connection.
+    schedule(mut task, mut c, i)
+    put(mut task, i, move c)
+}
+
+priv fn put(mut task: Task, i: u64, move c: Connection) needs { std.sys.Net, std.sys.Poll } {
+    match move std.mem.replace(mut task.connections[i], .Some(c)) {
+        .None => (),
+        .Some(old) => discard_connection(move old),
+    }
+}
+
+priv fn take(mut task: Task, i: u64) -> Option<Connection> {
+    if i >= task.connections.len() { return .None }
+    std.mem.replace(mut task.connections[i], .None)
+}
+
+priv fn queue_frame(mut c: Connection, move frame: str) -> Option<End> needs { std.sys.Random } {
+    match try c.conn.queue(.Text(frame)) {
+        .Ok(_) => .None,
+        // The closing handshake has begun; nothing more can be said.
+        .Err(.Closed) => .None,
+        .Err(cause) => .Some(.Failed(.WebSocket { cause })),
+    }
+}
+
+/// Watches the socket for what the connection waits for: room to write, else input. While a worker
+/// has the session the watch for input is left in place until input shows up, which spares a
+/// request-and-answer client two system calls a message.
+priv fn set_interest(mut task: Task, mut c: Connection, i: u64) needs { std.sys.Poll } {
+    let wanted: Watched = if c.blocked {
+        .Output
+    } else if c.session is .None {
+        if c.watched == .Output { .Nothing } else { c.watched }
+    } else {
+        .Input
+    }
+    if wanted == c.watched { return }
+    if wanted == .Nothing {
+        unwatch(mut task.poller, c.raw)
+    } else {
+        let interest = if wanted == .Output { writable() } else { readable() }
+        // The socket is gone when the closing handshake just ended; the next read says so.
+        let watched = if c.watched == .Nothing {
+            try watch(mut task.poller, c.raw, connection_token(i), interest)
+        } else {
+            try rewatch(mut task.poller, c.raw, connection_token(i), interest)
+        }
+        match watched {
+            .Ok(_) | .Err(_) => (),
+        }
+    }
+    c.watched = wanted
+}
+
+/// Writes what is queued and keeps the interest in the socket up to date.
+priv fn flush(mut task: Task, mut c: Connection, i: u64) -> Option<End> needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    c.unsent = 0
+    let done: bool = match try c.conn.flush() {
+        .Ok(done) => done,
+        .Err(cause) => return .Some(.Failed(.WebSocket { cause })),
+    }
+    c.blocked = !done
+    set_interest(mut task, mut c, i)
+    .None
+}
+
+/// Queues the event for every subscription it matches.
+priv fn deliver(mut c: Connection, published: Published) -> Option<End> needs { std.sys.Random } {
+    let frames: Vec<str> = []
+    if c.session is .Some(session) {
+        for subscription in session.subscriptions {
+            if published.number < subscription.from { continue }
+            for matcher in subscription.matchers {
+                if matcher.matches(published.event) {
+                    frames.push(event_frame(subscription.prefix, published.json))
+                    break
+                }
+            }
+        }
+    }
+    for frame in move frames {
+        c.unsent += frame.len()
+        if queue_frame(mut c, move frame) is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+priv fn lag(mut c: Connection) {
+    c.lagged = true
+    c.skipped = 1
+    release_events(std.mem.replace(mut c.backlog, Vec.new_linear()))
+}
+
+/// Lost events cannot be matched against filters any more: end all live subscriptions rather than
+/// continue an incomplete stream.
+priv fn close_lagged(mut c: Connection) -> Option<End> needs { std.sys.Random, std.Log } {
+    let subscriptions: Vec<Subscription> = match std.mem.replace(mut c.session, .None) {
+        .Some(session) => {
+            let taken = session
+            let found = end_subscriptions(mut taken)
+            c.session = .Some(taken)
+            found
+        }
+        .None => return .None
+    }
+    if !subscriptions.is_empty() {
+        let address = c.peer.text()
+        log(.Warn, "Closing live subscriptions after the live event buffer overflowed", [
+            .Str("peer", address), .Uint("skipped", c.skipped), .Uint("subscriptions", subscriptions.len()),
+        ])
+    }
+    c.lagged = false
+    for subscription in subscriptions {
+        let closed: nostr.RelayMessage = .Closed { subscription_id: subscription.id.clone(), message: OVERFLOW }
+        if queue_frame(mut c, std.json.encode(closed)) is .Some(end) { return .Some(end) }
+    }
+    .None
+}
+
+/// Sends one new event on its way to a connection.
+priv fn offer(hub: Hub, mut task: Task, mut c: Connection, i: u64, published: std.sync.Shared<Published>) -> Option<End>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.lagged {
+        c.skipped += 1
+        return .None
+    }
+    let busy = c.session is .None
+    // A session that only queries needs none of the events that arrive meanwhile.
+    if busy && !c.listening { return .None }
+    if busy || c.blocked || !c.backlog.is_empty() {
+        if c.backlog.len() >= hub.rules.limits.max_backlog {
+            lag(mut c)
+        } else {
+            c.backlog.push_linear(published.share())
+        }
+        return .None
+    }
+    let end: Option<End> = published.with { p => deliver(mut c, p) }
+    if end is .Some(_) { return end }
+    if c.unsent >= WRITE_BATCH { return flush(mut task, mut c, i) }
+    // Otherwise written with what else arrives in this round.
+    if c.unsent > 0 { schedule(mut task, mut c, i) }
+    .None
+}
+
+priv fn schedule(mut task: Task, mut c: Connection, i: u64) {
+    if c.scheduled { return }
+    c.scheduled = true
+    task.ready.push(i)
+}
+
+/// Sends the events that waited, as far as the socket takes them.
+priv fn send_backlog(mut task: Task, mut c: Connection, i: u64) -> Option<End>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    if c.blocked || c.backlog.is_empty() { return .None }
+    let waiting = std.mem.replace(mut c.backlog, Vec.new_linear())
+    waiting.reverse()
+    let end: Option<End> = .None
+    while !c.blocked && end is .None {
+        let .Ok(published) = try waiting.pop_linear() else { break }
+        let delivered: Option<End> = published.with { p => deliver(mut c, p) }
+        published.release()
+        end = match move delivered {
+            .Some(e) => .Some(e)
+            .None => flush(mut task, mut c, i)
+        }
+    }
+    waiting.reverse()
+    release_events(std.mem.replace(mut c.backlog, waiting))
+    end
+}
+
+/// Everything a connection can do now without blocking: finish writing, report lost events, send
+/// the backlog, then handle messages.
+priv fn serve(hub: Hub, mut task: Task, mut c: Connection, i: u64) -> Option<End>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
+    if c.blocked { return .None }
+    if c.session is .None {
+        // More arrived than will be read now.
+        if c.watched == .Input {
+            unwatch(mut task.poller, c.raw)
+            c.watched = .Nothing
+        }
+        return .None
+    }
+    if c.lagged {
+        if close_lagged(mut c) is .Some(end) { return .Some(end) }
+        if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
+    }
+    if send_backlog(mut task, mut c, i) is .Some(end) { return .Some(end) }
+    let handled: u64 = 0
+    while !c.blocked && !c.lagged {
+        if handled == MESSAGES_PER_TURN {
+            schedule(mut task, mut c, i)
+            break
+        }
+        handled += 1
+        let message: wsocket.Message = match move try c.conn.poll() {
+            .Ok(next) => match move next {
+                .Some(message) => message,
+                .None => break,
+            },
+            // A read failure ends the session like a close does.
+            .Err(e) => {
+                if !(e is .Closed) && logs(.Debug) {
+                    log(.Debug, "WebSocket connection with ${c.peer.text()} failed: $e")
+                }
+                return .Some(.Closed)
+            }
+        }
+        if handle_frame(hub, task, mut c, i, move message) is .Some(end) { return .Some(end) }
+        if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
+        // A worker has the session now.
+        if c.session is .None { return .None }
+    }
+    if c.lagged { schedule(mut task, mut c, i) }
+    .None
+}
+
+/// These ask the store or the policy, which may take long.
+priv fn needs_worker(message: nostr.ClientMessage) -> bool {
+    message is .Event(_) | .Req { .. } | .Count { .. } | .NegOpen { .. }
+}
+
+priv fn notice(mut c: Connection, text: str) -> Option<End> needs { std.sys.Random } {
+    let message: nostr.RelayMessage = .Notice(text.clone())
+    queue_frame(mut c, std.json.encode(message))
+}
+
+/// Handles a frame, or gives it with the session to a worker.
+priv fn handle_frame(hub: Hub, task: Task, mut c: Connection, i: u64, move message: wsocket.Message) -> Option<End>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(taken) = std.mem.replace(mut c.session, .None) else { return .None }
+    let session = taken
+    // Every type of message counts, so that other traffic than text cannot pass the limit.
+    if !session.messages.allow(std.sys.Clock.now()) { return .Some(.Failed(.RateLimited)) }
+    match move message {
+        .Text(json) => {
+            if logs(.Trace) { log(.Trace, "Received $json") }
+            match move try std.json.decode<nostr.ClientMessage>(json) {
+                .Ok(parsed) => {
+                    if needs_worker(parsed) {
+                        c.listening = !session.subscriptions.is_empty() || parsed is .Req { .. }
+                        submit(hub.jobs, .Message {
+                            hub: task.home.share(), task: task.index, connection: i, serial: c.serial, session,
+                            message: move parsed, size: json.len(),
+                        })
+                        return .None
+                    }
+                    let out: Vec<Output> = []
+                    handle_quick(hub.url, mut session, move parsed, mut out)
+                    c.session = .Some(session)
+                    apply(hub, mut c, move out, .None)
+                }
+                .Err(e) => {
+                    if logs(.Debug) { log(.Debug, "Can't parse client message: $e") }
+                    c.session = .Some(session)
+                    notice(mut c, "invalid client message")
+                }
+            }
+        }
+        .Binary(_) => {
+            c.session = .Some(session)
+            notice(mut c, "binary messages are not processed by this relay")
+        }
+        .Ping(_) | .Pong(_) | .Close(_) => {
+            c.session = .Some(session)
+            .None
+        }
+    }
+}
+
+/// Sends what handling a message led to. Events still go out when the connection cannot be
+/// written to.
+priv fn apply(hub: Hub, mut c: Connection, move out: Vec<Output>, move failure: Option<Error>) -> Option<End>
+    needs { std.sys.Net, std.sys.Random } {
+    let end: Option<End> = .None
+    for output in move out {
+        match move output {
+            .Send(frame) => if end is .None { end = queue_frame(mut c, move frame) },
+            .Publish(event) => broadcast(hub, move event),
+        }
+    }
+    match move failure {
+        .Some(e) => .Some(.Failed(e))
+        .None => move end
+    }
+}
+
+/// A worker is done with the message of connection `i`.
+priv fn resume(hub: Hub, mut task: Task, i: u64, serial: u64, move session: Session, move out: Vec<Output>, move failure: Option<Error>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.Log } {
+    let .Some(c) = take(mut task, i) else { return publish_only(hub, move out) }
+    if c.serial != serial {
+        put(mut task, i, move c)
+        return publish_only(hub, move out)
+    }
+    c.session = .Some(session)
+    let end: Option<End> = match move apply(hub, mut c, move out, move failure) {
+        .Some(end) => .Some(end)
+        .None => flush(mut task, mut c, i)
+    }
+    match move end {
+        .Some(end) => drop_connection(hub, mut task, i, move c, move end),
+        .None => {
+            // For the messages already read, the events kept back and a lag.
+            schedule(mut task, mut c, i)
+            put(mut task, i, move c)
+        }
+    }
+}
+
+/// What the connection is gone for still happened.
+priv fn publish_only(hub: Hub, move out: Vec<Output>) needs { std.sys.Net } {
+    for output in move out {
+        match move output {
+            .Send(_) => (),
+            .Publish(event) => broadcast(hub, move event),
+        }
+    }
+}
+
+/// Serves connection `i` if it is there.
+priv fn turn(hub: Hub, mut task: Task, i: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(c) = take(mut task, i) else { return }
+    c.scheduled = false
+    match move serve(hub, mut task, mut c, i) {
+        .Some(end) => drop_connection(hub, mut task, i, move c, move end),
+        .None => put(mut task, i, move c),
+    }
+}
+
+/// Offers a new event to every connection of the task.
+priv fn fan_out(hub: Hub, mut task: Task, published: std.sync.Shared<Published>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.Log } {
+    for i in 0..task.connections.len() {
+        let .Some(c) = take(mut task, i) else { continue }
+        match move offer(hub, mut task, mut c, i, published) {
+            .Some(end) => drop_connection(hub, mut task, i, move c, move end),
+            .None => put(mut task, i, move c),
+        }
+    }
+}

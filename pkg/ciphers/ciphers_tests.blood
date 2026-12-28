@@ -1,0 +1,249 @@
+namespace ciphers
+
+priv fn nibble(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        out.push(nibble(s.byte(i)) * 16 + nibble(s.byte(i + 1)))
+        i += 2
+    }
+    out
+}
+
+priv fn counting16(from: u8) -> [u8; 16] {
+    let a: [u8; 16] = [0; 16]
+    for i in 0..16 { a[i] = from + i.to_u8() }
+    a
+}
+
+priv fn counting24(from: u8) -> [u8; 24] {
+    let a: [u8; 24] = [0; 24]
+    for i in 0..24 { a[i] = from + i.to_u8() }
+    a
+}
+
+priv fn counting32(from: u8) -> [u8; 32] {
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = from + i.to_u8() }
+    a
+}
+
+priv fn nist_key() -> [u8; 32] {
+    let v = unhex("603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4")
+    let a: [u8; 32] = [0; 32]
+    for i in 0..32 { a[i] = v[i] }
+    a
+}
+
+priv fn encrypted(key: [u8; 32], iv: [u8; 16], plain: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    aes256_cbc_encrypt(key, iv, plain, mut out)
+    out.into_vec()
+}
+
+priv fn decrypted(key: [u8; 32], iv: [u8; 16], sealed: [u8]) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    aes256_cbc_decrypt(key, iv, sealed, mut out)?
+    out.into_vec()
+}
+
+const NIST_PLAIN: str = "6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e5130c81c46a35ce411e5fbc1191a0a52eff69f2445df4f9b17ad2b417be66c3710"
+const NIST_SEALED: str = "f58c4c04d6e5f1ba779eabfb5f7bfbd69cfc4e967edb808d679f777bc6702c7d39f23369a9d9bacfa530e26304231461b2eb05e2c39be9fcda6c19078c6a9d1b"
+
+test "sp800-38a f.2.5 and f.2.6 cbc aes256" {
+    let iv: [u8; 16] = counting16(0)
+    let plain = unhex(NIST_PLAIN)
+    let sealed = encrypted(nist_key(), iv, plain)
+    assert sealed.len() == 80
+    assert sealed.view_of()[..64] == unhex(NIST_SEALED).view_of()
+    assert decrypted(nist_key(), iv, sealed)?.view_of() == plain.view_of()
+}
+
+test "fips 197 c.3 block both directions" {
+    let key: [u8; 32] = counting32(0)
+    let plain = unhex("00112233445566778899aabbccddeeff")
+    let zero: [u8; 16] = [0; 16]
+    let sealed = encrypted(key, zero, plain)
+    assert sealed.view_of()[..16] == unhex("8ea2b7ca516745bfeafc49904b496089").view_of()
+}
+
+test "every length up to several batches round trips" {
+    let iv: [u8; 16] = counting16(7)
+    for n in 0u64..150 {
+        let plain = Vec.filled<u8>(n, 0x5c)
+        let sealed = encrypted(nist_key(), iv, plain)
+        assert sealed.len() == (n / 16 + 1) * 16
+        assert decrypted(nist_key(), iv, sealed)?.view_of() == plain.view_of()
+    }
+}
+
+/// CBC-encrypt one block without adding padding.
+priv fn raw_block(block: [u8; 16]) -> Vec<u8> {
+    let rk: [u64; 120] = [0; 120]
+    expand_key(nist_key(), mut rk)
+    let batch: [u8; 64] = [0; 64]
+    for i in 0..16 { batch[i] = block[i] }
+    encrypt_batch(rk, mut batch)
+    let out: Vec<u8> = []
+    for i in 0..16 { out.push(batch[i]) }
+    out
+}
+
+priv fn open_block(block: [u8; 16]) -> Result<Vec<u8>, Error> {
+    let zero: [u8; 16] = [0; 16]
+    let sealed = raw_block(block)
+    try decrypted(nist_key(), zero, sealed)
+}
+
+priv fn padding_refused(block: [u8; 16]) -> bool {
+    match open_block(block) {
+        .Ok(_) => false,
+        .Err(e) => e == .BadPadding,
+    }
+}
+
+priv fn opened_len(block: [u8; 16]) -> u64 {
+    match open_block(block) {
+        .Ok(p) => p.len(),
+        .Err(_) => 99,
+    }
+}
+
+test "pkcs7 padding edge cases" {
+    let block: [u8; 16] = [16; 16]
+    assert opened_len(block) == 0
+    block[0] = 15
+    assert padding_refused(block)
+
+    let one: [u8; 16] = [9; 16]
+    one[15] = 1
+    assert opened_len(one) == 15
+
+    let zero: [u8; 16] = [9; 16]
+    zero[15] = 0
+    assert padding_refused(zero)
+
+    let too_big: [u8; 16] = [17; 16]
+    assert padding_refused(too_big)
+
+    let high: [u8; 16] = [255; 16]
+    assert padding_refused(high)
+
+    let torn: [u8; 16] = [4; 16]
+    torn[12] = 5
+    assert padding_refused(torn)
+}
+
+priv fn decrypt_refused(sealed: [u8], want: Error) -> bool {
+    let zero: [u8; 16] = [0; 16]
+    match try decrypted(nist_key(), zero, sealed) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+test "cbc refuses bad lengths" {
+    for n in [0u64, 1, 15, 17, 31] {
+        assert decrypt_refused(Vec.filled<u8>(n, 0), .BadLength { len: n })
+    }
+}
+
+test "draft xchacha 2.2.1 hchacha20" {
+    let nonce: [u8; 16] = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0, 0x31, 0x41, 0x59, 0x27]
+    let out: [u8; 32] = [0; 32]
+    hchacha20(counting32(0), nonce, mut out)
+    assert out[..] == unhex("82413b4227b27bfed30e42508a877d73a0f9e4d58a74a853c12ec41326d3ecdc").view_of()
+}
+
+const SUNSCREEN: str = "Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it."
+const SUNSCREEN_SEALED: str = "bd6d179d3e83d43b9576579493c0e939572a1700252bfaccbed2902c21396cbb731c7f1b0b4aa6440bf3a82f4eda7e39ae64c6708c54c216cb96b72e1213b4522f8c9ba40db5d945b11b69b982c1bb9e3f3fac2bc369488f76b2383565d3fff921f9664c97637da9768812f615c68b13b52ec0875924c1c7987947deafd8780acf49"
+
+test "draft xchacha a.3.1 aead" {
+    let key: [u8; 32] = counting32(0x80)
+    let nonce: [u8; 24] = counting24(0x40)
+    let aad = unhex("50515253c0c1c2c3c4c5c6c7")
+    let out = sealed(key, nonce, aad, std.bytes.of_str(SUNSCREEN))?
+    assert out.view_of() == unhex(SUNSCREEN_SEALED).view_of()
+    let back = std.bytes.Bytes.new()
+    xchacha20_poly1305_open(key, nonce, aad, out, mut back)?
+    assert back.view_of() == std.bytes.of_str(SUNSCREEN).view_of()
+}
+
+priv fn sealed(key: [u8; 32], nonce: [u8; 24], aad: [u8], plain: [u8]) -> Vec<u8> fails { std.crypto.AeadSealError } {
+    let out = std.bytes.Bytes.new()
+    xchacha20_poly1305_seal(key, nonce, aad, plain, mut out)?
+    out.into_vec()
+}
+
+priv fn open_refused(key: [u8; 32], nonce: [u8; 24], aad: [u8], input: [u8]) -> bool {
+    let out = std.bytes.Bytes.new()
+    match try xchacha20_poly1305_open(key, nonce, aad, input, mut out) {
+        .Ok(_) => false
+        .Err(e) => e is .BadTag && out.is_empty()
+    }
+}
+
+test "tampering with any input is detected" {
+    let key: [u8; 32] = counting32(1)
+    let nonce: [u8; 24] = counting24(2)
+    let good = sealed(key, nonce, "aad", "payload")?
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] ^= 1
+        assert open_refused(key, nonce, "aad", bad)
+    }
+    assert open_refused(key, nonce, "aae", good)
+    assert open_refused(counting32(2), nonce, "aad", good)
+    assert open_refused(key, counting24(3), "aad", good)
+    for n in 0u64..good.len() {
+        assert open_refused(key, nonce, "aad", good.view_of()[..n])
+    }
+}
+
+test "both ciphers append, and a refused ciphertext leaves the sink as it was" {
+    let key: [u8; 32] = counting32(1)
+    let iv: [u8; 16] = counting16(7)
+    let out = std.bytes.Bytes.new()
+    out.push_str("kept")
+    aes256_cbc_encrypt(key, iv, "x", mut out)
+    assert out.len() == 20
+    out.truncate(4)
+    let zero: [u8; 16] = [0; 16]
+    let failed = try aes256_cbc_decrypt(key, iv, zero, mut out)
+    assert failed is .Err(.BadPadding)
+    assert out.view_of() == std.bytes.of_str("kept")
+}
+
+priv fn draw_key(mut t: std.Tape) -> [u8; 32] {
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 { out[i] = t.draw<u8>() }
+    out
+}
+
+test "cbc decrypts what it encrypted" {
+    verify.property(name: "cbc_round_trip", trials: 200) { mut t =>
+        let key = draw_key(mut t)
+        let iv: [u8; 16] = [0; 16]
+        for i in 0..16 { iv[i] = t.draw<u8>() }
+        let plain = t.bytes(200)
+        let out = encrypted(key, iv, plain)
+        out.len() == (plain.len() / 16 + 1) * 16 && (try decrypted(key, iv, out)) is .Ok(back) && back == plain
+    }
+}
+
+test "xchacha20-poly1305 opens what it sealed" {
+    verify.property(name: "xchacha_round_trip", trials: 200) { mut t =>
+        let key = draw_key(mut t)
+        let nonce: [u8; 24] = [0; 24]
+        for i in 0..24 { nonce[i] = t.draw<u8>() }
+        let aad = t.bytes(40)
+        let plain = t.bytes(300)
+        let back = std.bytes.Bytes.new()
+        match try sealed(key, nonce, aad, plain) {
+            .Ok(out) => out.len() == plain.len() + 16 && (try xchacha20_poly1305_open(key, nonce, aad, out, mut back)) is .Ok(_) && back.view_of() == plain.view_of()
+            .Err(_) => false
+        }
+    }
+}

@@ -1,0 +1,27 @@
+/// The code of README.md.
+namespace lmdb.readme
+
+priv fn example(directory: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { lmdb.Error } {
+    let env = lmdb.Env.open(directory, max_dbs: 4)?
+    defer env.close()
+    env.write { mut w =>
+        let names = w.create_db("names")?
+        w.put(names, "alice", "1")?
+        w.put(names, "bob", "2")?
+    }?
+    env.read { t =>
+        let names = t.open_db("names")?
+        assert t.get(names, "alice")?.is_some()
+        let c = t.cursor(names, from: .Some(b"b"))
+        defer c.close()
+        while c.next(t)? is .Some(entry) { assert entry.value.len() == 1 }
+    }?
+}
+
+test "the README example" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("lmdb-readme")?
+        defer { let _ = try dir.close() }
+        example(dir.path())?
+    }
+}

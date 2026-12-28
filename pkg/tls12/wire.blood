@@ -1,0 +1,227 @@
+/// Handshake message encoding and decoding (RFC 5246 §7.4). Decoders take untrusted bytes and
+/// fail `Rule.Decode` instead of indexing past the end.
+namespace tls12
+
+priv const HS_HELLO_REQUEST: u8 = 0
+priv const HS_CLIENT_HELLO: u8 = 1
+priv const HS_SERVER_HELLO: u8 = 2
+priv const HS_CERTIFICATE: u8 = 11
+priv const HS_SERVER_KEY_EXCHANGE: u8 = 12
+priv const HS_CERTIFICATE_REQUEST: u8 = 13
+priv const HS_SERVER_HELLO_DONE: u8 = 14
+priv const HS_CLIENT_KEY_EXCHANGE: u8 = 16
+priv const HS_FINISHED: u8 = 20
+
+priv const EXT_SERVER_NAME: u16 = 0
+priv const EXT_SUPPORTED_GROUPS: u16 = 10
+priv const EXT_POINT_FORMATS: u16 = 11
+priv const EXT_SIGNATURE_ALGORITHMS: u16 = 13
+priv const EXT_ALPN: u16 = 16
+priv const EXT_EXTENDED_MASTER_SECRET: u16 = 23
+priv const EXT_RENEGOTIATION_INFO: u16 = 0xff01
+
+/// The next `n` bytes of `msg`.
+priv fn take(msg: [u8], mut at: u64, n: u64) -> [u8] from { msg } fails { Error } {
+    if n > msg.len - at { fail Error.Protocol(.Decode) }
+    let from: u64 = at
+    at += n
+    msg[from..from + n]
+}
+
+priv fn take_u8(msg: [u8], mut at: u64) -> u8 fails { Error } {
+    take(msg, mut at, 1)?[0]
+}
+
+priv fn take_u16(msg: [u8], mut at: u64) -> u16 fails { Error } {
+    std.bytes.load_u16_be(take(msg, mut at, 2)?, 0)
+}
+
+priv fn take_u24(msg: [u8], mut at: u64) -> u64 fails { Error } {
+    std.bytes.load_u24_be(take(msg, mut at, 3)?, 0).to_u64()
+}
+
+/// A vector with a one-byte length.
+priv fn take_vec8(msg: [u8], mut at: u64) -> [u8] from { msg } fails { Error } {
+    let n: u64 = take_u8(msg, mut at)?.to_u64()
+    take(msg, mut at, n)?
+}
+
+/// A vector with a two-byte length.
+priv fn take_vec16(msg: [u8], mut at: u64) -> [u8] from { msg } fails { Error } {
+    let n: u64 = take_u16(msg, mut at)?.to_u64()
+    take(msg, mut at, n)?
+}
+
+priv fn expect_end(msg: [u8], at: u64) fails { Error } {
+    if at != msg.len { fail Error.Protocol(.Decode) }
+}
+
+/// Reserves a `width`-byte length field and answers where it is.
+priv fn open_len(mut out: std.bytes.Bytes, width: u64) -> u64 {
+    let at: u64 = out.len()
+    for _ in 0..width { out.push_byte(0) }
+    at
+}
+
+/// Writes into the field at `at` the number of bytes appended after it.
+priv fn close_len(mut out: std.bytes.Bytes, at: u64, width: u64) {
+    let n: u64 = out.len() - at - width
+    let field = out.slice_mut(at, at + width)
+    for i in 0..width { field[i] = ((n >> (8 * (width - 1 - i))) & 0xff).to_u8() }
+}
+
+/// The ClientHello message. Sessions are never resumed, so the session id is empty.
+priv fn client_hello(random: [u8; 32], name: tls.ServerName, alpn: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_byte(HS_CLIENT_HELLO)
+    let msg: u64 = open_len(mut out, 3)
+    out.push_u16_be(0x0303)
+    out.push_bytes(random)
+    out.push_byte(0)
+    out.push_u16_be(12)
+    for s in SUITES { out.push_u16_be(s.code()) }
+    out.push_byte(1)
+    out.push_byte(0)
+    let exts: u64 = open_len(mut out, 2)
+    if name is tls.ServerName.Dns { name: host } {
+        out.push_u16_be(EXT_SERVER_NAME)
+        let ext: u64 = open_len(mut out, 2)
+        let list: u64 = open_len(mut out, 2)
+        out.push_byte(0)
+        let entry: u64 = open_len(mut out, 2)
+        out.push_str(host)
+        close_len(mut out, entry, 2)
+        close_len(mut out, list, 2)
+        close_len(mut out, ext, 2)
+    }
+    out.push_u16_be(EXT_SUPPORTED_GROUPS)
+    out.push_u16_be(8)
+    out.push_u16_be(6)
+    for g in GROUPS { out.push_u16_be(g.code()) }
+    out.push_u16_be(EXT_POINT_FORMATS)
+    out.push_u16_be(2)
+    out.push_byte(1)
+    out.push_byte(0)
+    out.push_u16_be(EXT_SIGNATURE_ALGORITHMS)
+    out.push_u16_be(20)
+    out.push_u16_be(18)
+    for s in SIG_SCHEMES { out.push_u16_be(s) }
+    if !alpn.is_empty() {
+        out.push_u16_be(EXT_ALPN)
+        let ext: u64 = open_len(mut out, 2)
+        let list: u64 = open_len(mut out, 2)
+        for protocol in alpn {
+            let entry: u64 = open_len(mut out, 1)
+            out.push_str(protocol)
+            close_len(mut out, entry, 1)
+        }
+        close_len(mut out, list, 2)
+        close_len(mut out, ext, 2)
+    }
+    out.push_u16_be(EXT_EXTENDED_MASTER_SECRET)
+    out.push_u16_be(0)
+    out.push_u16_be(EXT_RENEGOTIATION_INFO)
+    out.push_u16_be(1)
+    out.push_byte(0)
+    close_len(mut out, exts, 2)
+    close_len(mut out, msg, 3)
+}
+
+/// What a ServerHello chose.
+priv struct ServerHello {
+    priv random: [u8; 32]
+    priv suite: Suite
+    priv ems: bool = false
+    priv alpn: Option<str> = .None
+}
+
+priv fn same_bytes(text: str, bytes: [u8]) -> bool {
+    if text.len() != bytes.len { return false }
+    for i in 0..bytes.len { if text.byte(i) != bytes[i] { return false } }
+    true
+}
+
+priv fn parse_server_hello(body: [u8], sni_sent: bool, offered: Vec<str>) -> ServerHello fails { Error } {
+    let at: u64 = 0
+    if take_u16(body, mut at)? != 0x0303 { fail Error.Protocol(.ProtocolVersion) }
+    let random: [u8; 32] = tls.array32(take(body, mut at, 32)?)
+    // RFC 8446 §4.1.3: a server able to do better says so here, so a forced fallback is visible.
+    if std.slice.eq(random[24..31], "DOWNGRD") && random[31] <= 1 { fail Error.Protocol(.Downgrade) }
+    if take_vec8(body, mut at)?.len > 32 { fail Error.Protocol(.Decode) }
+    let code: u16 = take_u16(body, mut at)?
+    let suite: Option<Suite> = .None
+    for s in SUITES { if s.code() == code { suite = .Some(s) } }
+    let .Some(chosen) = suite else { fail Error.Protocol(.UnsupportedSuite) }
+    if take_u8(body, mut at)? != 0 { fail Error.Protocol(.IllegalParameter) }
+    let hello = ServerHello { random, suite: chosen }
+    if at == body.len { return hello }
+    let exts: [u8] = take_vec16(body, mut at)?
+    expect_end(body, at)?
+    let seen: Vec<u16> = []
+    loop (i: u64 = 0) {
+        if i == exts.len { break }
+        let kind: u16 = take_u16(exts, mut i)?
+        let data: [u8] = take_vec16(exts, mut i)?
+        if seen.contains(kind) { fail Error.Protocol(.IllegalParameter) }
+        seen.push(kind)
+        match kind {
+            EXT_SERVER_NAME if sni_sent => expect_end(data, 0)?
+            EXT_POINT_FORMATS => {
+                let j: u64 = 0
+                let formats: [u8] = take_vec8(data, mut j)?
+                expect_end(data, j)?
+                let uncompressed: bool = false
+                for f in formats { if f == 0 { uncompressed = true } }
+                if !uncompressed { fail Error.Protocol(.IllegalParameter) }
+            }
+            EXT_ALPN if !offered.is_empty() => {
+                let j: u64 = 0
+                let list: [u8] = take_vec16(data, mut j)?
+                expect_end(data, j)?
+                let k: u64 = 0
+                let name: [u8] = take_vec8(list, mut k)?
+                expect_end(list, k)?
+                for protocol in offered {
+                    if same_bytes(protocol, name) { hello.alpn = .Some(protocol.clone()) }
+                }
+                if hello.alpn.is_none() { fail Error.Protocol(.IllegalParameter) }
+            }
+            EXT_EXTENDED_MASTER_SECRET => {
+                expect_end(data, 0)?
+                hello.ems = true
+            }
+            // Empty on a first handshake (RFC 5746 §3.4); this client never renegotiates.
+            EXT_RENEGOTIATION_INFO => {
+                if data.len != 1 || data[0] != 0 { fail Error.Protocol(.IllegalParameter) }
+            }
+            _ => fail Error.Protocol(.UnsupportedExtension)
+        }
+        continue(i)
+    }
+    hello
+}
+
+/// The certificates of a Certificate message as ranges of `body`, the leaf first.
+priv fn parse_certificate(body: [u8]) -> Vec<std.bytes.Span> fails { Error } {
+    let at: u64 = 0
+    let total: u64 = take_u24(body, mut at)?
+    if total != body.len - at || total == 0 { fail Error.Protocol(.Decode) }
+    let certs: Vec<std.bytes.Span> = []
+    while at < body.len {
+        let n: u64 = take_u24(body, mut at)?
+        if n == 0 { fail Error.Protocol(.Decode) }
+        let off: u64 = at
+        let _ = take(body, mut at, n)?
+        certs.push(std.bytes.Span { off: off.to_u32(), len: n.to_u32() })
+    }
+    certs
+}
+
+/// Checks a CertificateRequest is well formed; it is answered with no certificate.
+priv fn parse_certificate_request(body: [u8]) fails { Error } {
+    let at: u64 = 0
+    let types: [u8] = take_vec8(body, mut at)?
+    let schemes: [u8] = take_vec16(body, mut at)?
+    let _ = take_vec16(body, mut at)?
+    expect_end(body, at)?
+    if types.len == 0 || schemes.len == 0 || schemes.len % 2 != 0 { fail Error.Protocol(.Decode) }
+}

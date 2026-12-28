@@ -1,0 +1,89 @@
+/// NIP-56: reporting.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/56.md>
+namespace nostr.nip56
+
+/// Why something is reported.
+@derive(Copy, Eq, Ord, Hash)
+pub enum Reason {
+    /// Depictions of nudity, porn and the like.
+    Nudity
+    /// Viruses, trojans, spyware, ransomware and the like.
+    Malware
+    /// Profanity or hateful speech.
+    Profanity
+    /// Something which may be illegal in some jurisdiction.
+    Illegal
+    Spam
+    /// Someone pretending to be someone else.
+    Impersonation
+    /// What fits no other reason.
+    Other
+}
+
+pub fn Reason.as_str(r: Reason) -> view str {
+    match r {
+        .Nudity => "nudity"
+        .Malware => "malware"
+        .Profanity => "profanity"
+        .Illegal => "illegal"
+        .Spam => "spam"
+        .Impersonation => "impersonation"
+        .Other => "other"
+    }
+}
+
+impl Show for Reason { fn show(x: Reason, mut s: str) { s.push(x.as_str()) } }
+
+priv fn reason_of(word: str) -> Option<Reason> {
+    match word {
+        "nudity" => .Some(.Nudity)
+        "malware" => .Some(.Malware)
+        "profanity" => .Some(.Profanity)
+        "illegal" => .Some(.Illegal)
+        "spam" => .Some(.Spam)
+        "impersonation" => .Some(.Impersonation)
+        "other" => .Some(.Other)
+        _ => .None
+    }
+}
+
+/// A report (kind 1984) of an account, or of one of its events.
+@derive(Eq, Show)
+pub struct Report {
+    /// The account reported, or the author of the event.
+    pub pubkey: nostr.PublicKey
+    pub reason: Reason
+    pub event: Option<nostr.EventId> = .None
+    /// What the reporter has to add.
+    pub content: str = ""
+}
+
+/// The reason goes on the tag of what is reported: the event if there is one, else the account.
+pub fn Report.to_draft(r: Report) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Reporting, content: r.content.clone() }
+    let pubkey = r.pubkey.to_hex()
+    if r.event is .Some(id) {
+        draft.tags.push_row(["e", id.to_hex(), r.reason.as_str()])
+        draft.tags.push_row(["p", pubkey])
+    } else {
+        draft.tags.push_row(["p", pubkey, r.reason.as_str()])
+    }
+    draft
+}
+
+/// The first `p` tag and the first `e` tag count. A report without a reason on either is
+/// `.MissingField`.
+pub fn Report.parse(event: nostr.Event) -> Report fails { nostr.Error } {
+    if event.kind != .Reporting { fail nostr.Error.WrongKind { expected: .Reporting, found: event.kind } }
+    let .Some(account) = event.tags.find("p") else { fail nostr.Error.MissingTag { name: "p" } }
+    let pubkey = account.public_key(1)?
+    let reported = event.tags.find("e")
+    let id: Option<nostr.EventId> = match reported { .Some(tag) => .Some(tag.event_id(1)?), .None => .None }
+    let source = match reported {
+        .Some(tag) => if tag.len() > 2 { tag } else { account }
+        .None => account
+    }
+    let .Some(reason) = reason_of(source.field(2)?) else { fail nostr.Error.InvalidTag { name: source.name().to_owned() } }
+    Report { pubkey, reason, event: id, content: event.content.clone() }
+}

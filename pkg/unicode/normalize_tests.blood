@@ -1,0 +1,193 @@
+namespace unicode
+
+// A representative subset of NormalizationTest.txt 18.0.0: columns are source, NFC, NFD, NFKC, NFKD.
+
+priv fn conforms(c1: str, c2: str, c3: str, c4: str, c5: str) -> bool {
+    nfc(c1) == c2 && nfc(c2) == c2 && nfc(c3) == c2 && nfc(c4) == c4 && nfc(c5) == c4
+        && nfd(c1) == c3 && nfd(c2) == c3 && nfd(c3) == c3 && nfd(c4) == c5 && nfd(c5) == c5
+        && nfkc(c1) == c4 && nfkc(c2) == c4 && nfkc(c3) == c4 && nfkc(c4) == c4 && nfkc(c5) == c4
+        && nfkd(c1) == c5 && nfkd(c2) == c5 && nfkd(c3) == c5 && nfkd(c4) == c5 && nfkd(c5) == c5
+}
+
+test "conformance rows with Hangul syllables and jamo" {
+    assert conforms("\u{ac00}", "\u{ac00}", "\u{1100}\u{1161}", "\u{ac00}", "\u{1100}\u{1161}")
+    assert conforms("\u{ac01}", "\u{ac01}", "\u{1100}\u{1161}\u{11a8}", "\u{ac01}", "\u{1100}\u{1161}\u{11a8}")
+    assert conforms("\u{d4db}", "\u{d4db}", "\u{1111}\u{1171}\u{11b6}", "\u{d4db}", "\u{1111}\u{1171}\u{11b6}")
+    assert conforms("\u{d7a3}", "\u{d7a3}", "\u{1112}\u{1175}\u{11c2}", "\u{d7a3}", "\u{1112}\u{1175}\u{11c2}")
+    assert conforms("\u{3131}", "\u{3131}", "\u{3131}", "\u{1100}", "\u{1100}")
+}
+
+test "conformance rows with exclusions, singletons and compatibility mappings" {
+    assert conforms("\u{1e0a}", "\u{1e0a}", "\u{44}\u{307}", "\u{1e0a}", "\u{44}\u{307}")
+    assert conforms("\u{1e0c}", "\u{1e0c}", "\u{44}\u{323}", "\u{1e0c}", "\u{44}\u{323}")
+    assert conforms("\u{374}", "\u{2b9}", "\u{2b9}", "\u{2b9}", "\u{2b9}")
+    assert conforms("\u{37e}", "\u{3b}", "\u{3b}", "\u{3b}", "\u{3b}")
+    assert conforms("\u{387}", "\u{b7}", "\u{b7}", "\u{b7}", "\u{b7}")
+    assert conforms("\u{958}", "\u{915}\u{93c}", "\u{915}\u{93c}", "\u{915}\u{93c}", "\u{915}\u{93c}")
+    assert conforms("\u{95f}", "\u{92f}\u{93c}", "\u{92f}\u{93c}", "\u{92f}\u{93c}", "\u{92f}\u{93c}")
+    assert conforms("\u{9dc}", "\u{9a1}\u{9bc}", "\u{9a1}\u{9bc}", "\u{9a1}\u{9bc}", "\u{9a1}\u{9bc}")
+    assert conforms("\u{f43}", "\u{f42}\u{fb7}", "\u{f42}\u{fb7}", "\u{f42}\u{fb7}", "\u{f42}\u{fb7}")
+    assert conforms("\u{f73}", "\u{f71}\u{f72}", "\u{f71}\u{f72}", "\u{f71}\u{f72}", "\u{f71}\u{f72}")
+    assert conforms("\u{f75}", "\u{f71}\u{f74}", "\u{f71}\u{f74}", "\u{f71}\u{f74}", "\u{f71}\u{f74}")
+    assert conforms("\u{f81}", "\u{f71}\u{f80}", "\u{f71}\u{f80}", "\u{f71}\u{f80}", "\u{f71}\u{f80}")
+    assert conforms("\u{1f71}", "\u{3ac}", "\u{3b1}\u{301}", "\u{3ac}", "\u{3b1}\u{301}")
+    assert conforms("\u{1fee}", "\u{385}", "\u{a8}\u{301}", "\u{20}\u{308}\u{301}", "\u{20}\u{308}\u{301}")
+    assert conforms("\u{2000}", "\u{2002}", "\u{2002}", "\u{20}", "\u{20}")
+    assert conforms("\u{2126}", "\u{3a9}", "\u{3a9}", "\u{3a9}", "\u{3a9}")
+    assert conforms("\u{212a}", "\u{4b}", "\u{4b}", "\u{4b}", "\u{4b}")
+    assert conforms("\u{212b}", "\u{c5}", "\u{41}\u{30a}", "\u{c5}", "\u{41}\u{30a}")
+    assert conforms("\u{2329}", "\u{3008}", "\u{3008}", "\u{3008}", "\u{3008}")
+    assert conforms("\u{2adc}", "\u{2add}\u{338}", "\u{2add}\u{338}", "\u{2add}\u{338}", "\u{2add}\u{338}")
+    assert conforms("\u{fb1d}", "\u{5d9}\u{5b4}", "\u{5d9}\u{5b4}", "\u{5d9}\u{5b4}", "\u{5d9}\u{5b4}")
+    assert conforms("\u{fb1f}", "\u{5f2}\u{5b7}", "\u{5f2}\u{5b7}", "\u{5f2}\u{5b7}", "\u{5f2}\u{5b7}")
+    assert conforms("\u{344}", "\u{308}\u{301}", "\u{308}\u{301}", "\u{308}\u{301}", "\u{308}\u{301}")
+    assert conforms("\u{a0}", "\u{a0}", "\u{a0}", "\u{20}", "\u{20}")
+    assert conforms("\u{bd}", "\u{bd}", "\u{bd}", "\u{31}\u{2044}\u{32}", "\u{31}\u{2044}\u{32}")
+    assert conforms("\u{2075}", "\u{2075}", "\u{2075}", "\u{35}", "\u{35}")
+    assert conforms("\u{3300}", "\u{3300}", "\u{3300}", "\u{30a2}\u{30d1}\u{30fc}\u{30c8}", "\u{30a2}\u{30cf}\u{309a}\u{30fc}\u{30c8}")
+    assert conforms("\u{fdfa}", "\u{fdfa}", "\u{fdfa}", "\u{635}\u{644}\u{649}\u{20}\u{627}\u{644}\u{644}\u{647}\u{20}\u{639}\u{644}\u{64a}\u{647}\u{20}\u{648}\u{633}\u{644}\u{645}", "\u{635}\u{644}\u{649}\u{20}\u{627}\u{644}\u{644}\u{647}\u{20}\u{639}\u{644}\u{64a}\u{647}\u{20}\u{648}\u{633}\u{644}\u{645}")
+    assert conforms("\u{ff21}", "\u{ff21}", "\u{ff21}", "\u{41}", "\u{41}")
+    assert conforms("\u{f900}", "\u{8c48}", "\u{8c48}", "\u{8c48}", "\u{8c48}")
+    assert conforms("\u{2f800}", "\u{4e3d}", "\u{4e3d}", "\u{4e3d}", "\u{4e3d}")
+    assert conforms("\u{1d15e}", "\u{1d157}\u{1d165}", "\u{1d157}\u{1d165}", "\u{1d157}\u{1d165}", "\u{1d157}\u{1d165}")
+    assert conforms("\u{1d160}", "\u{1d158}\u{1d165}\u{1d16e}", "\u{1d158}\u{1d165}\u{1d16e}", "\u{1d158}\u{1d165}\u{1d16e}", "\u{1d158}\u{1d165}\u{1d16e}")
+    assert conforms("\u{fb01}", "\u{fb01}", "\u{fb01}", "\u{66}\u{69}", "\u{66}\u{69}")
+    assert conforms("\u{340}", "\u{300}", "\u{300}", "\u{300}", "\u{300}")
+    assert conforms("\u{b94}", "\u{b94}", "\u{b92}\u{bd7}", "\u{b94}", "\u{b92}\u{bd7}")
+    assert conforms("\u{110ab}", "\u{110ab}", "\u{110a5}\u{110ba}", "\u{110ab}", "\u{110a5}\u{110ba}")
+    assert conforms("\u{16121}", "\u{16121}", "\u{1611e}\u{1611e}", "\u{16121}", "\u{1611e}\u{1611e}")
+    assert conforms("\u{113c5}", "\u{113c5}", "\u{113c2}\u{113c2}", "\u{113c5}", "\u{113c2}\u{113c2}")
+}
+
+test "conformance rows with combining sequences and reordering" {
+    assert conforms("\u{1e0a}\u{323}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}")
+    assert conforms("\u{1e0c}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}")
+    assert conforms("\u{44}\u{307}\u{323}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}")
+    assert conforms("\u{44}\u{323}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}", "\u{1e0c}\u{307}", "\u{44}\u{323}\u{307}")
+    assert conforms("\u{1e0a}\u{31b}", "\u{1e0a}\u{31b}", "\u{44}\u{31b}\u{307}", "\u{1e0a}\u{31b}", "\u{44}\u{31b}\u{307}")
+    assert conforms("\u{1e0c}\u{31b}", "\u{1e0c}\u{31b}", "\u{44}\u{31b}\u{323}", "\u{1e0c}\u{31b}", "\u{44}\u{31b}\u{323}")
+    assert conforms("\u{1e0a}\u{31b}\u{323}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}")
+    assert conforms("\u{1e0c}\u{31b}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}")
+    assert conforms("\u{44}\u{31b}\u{307}\u{323}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}")
+    assert conforms("\u{44}\u{31b}\u{323}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}", "\u{1e0c}\u{31b}\u{307}", "\u{44}\u{31b}\u{323}\u{307}")
+    assert conforms("\u{61}\u{315}\u{300}\u{5ae}\u{300}\u{62}", "\u{e0}\u{5ae}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{300}\u{315}\u{62}", "\u{e0}\u{5ae}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{300}\u{315}\u{62}")
+    assert conforms("\u{61}\u{347}\u{59a}\u{316}\u{1dfa}\u{62}", "\u{61}\u{1dfa}\u{347}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{347}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{347}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{347}\u{316}\u{59a}\u{62}")
+    assert conforms("\u{61}\u{315}\u{300}\u{5ae}\u{5ac}\u{62}", "\u{e0}\u{5ae}\u{5ac}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{5ac}\u{315}\u{62}", "\u{e0}\u{5ae}\u{5ac}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{5ac}\u{315}\u{62}")
+    assert conforms("\u{61}\u{6e4}\u{315}\u{300}\u{5ae}\u{62}", "\u{61}\u{5ae}\u{6e4}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{6e4}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{6e4}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{6e4}\u{300}\u{315}\u{62}")
+    assert conforms("\u{61}\u{59a}\u{316}\u{1dfa}\u{89a}\u{62}", "\u{61}\u{1dfa}\u{316}\u{89a}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{316}\u{89a}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{316}\u{89a}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{316}\u{89a}\u{59a}\u{62}")
+    assert conforms("\u{61}\u{acd}\u{5b0}\u{94d}\u{3099}\u{62}", "\u{61}\u{3099}\u{acd}\u{94d}\u{5b0}\u{62}", "\u{61}\u{3099}\u{acd}\u{94d}\u{5b0}\u{62}", "\u{61}\u{3099}\u{acd}\u{94d}\u{5b0}\u{62}", "\u{61}\u{3099}\u{acd}\u{94d}\u{5b0}\u{62}")
+    assert conforms("\u{61}\u{315}\u{300}\u{5ae}\u{1a7b}\u{62}", "\u{e0}\u{5ae}\u{1a7b}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{1a7b}\u{315}\u{62}", "\u{e0}\u{5ae}\u{1a7b}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{1a7b}\u{315}\u{62}")
+    assert conforms("\u{61}\u{1b6d}\u{315}\u{300}\u{5ae}\u{62}", "\u{61}\u{5ae}\u{1b6d}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1b6d}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1b6d}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1b6d}\u{300}\u{315}\u{62}")
+    assert conforms("\u{61}\u{315}\u{300}\u{5ae}\u{1de0}\u{62}", "\u{e0}\u{5ae}\u{1de0}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{1de0}\u{315}\u{62}", "\u{e0}\u{5ae}\u{1de0}\u{315}\u{62}", "\u{61}\u{5ae}\u{300}\u{1de0}\u{315}\u{62}")
+    assert conforms("\u{61}\u{2de9}\u{315}\u{300}\u{5ae}\u{62}", "\u{61}\u{5ae}\u{2de9}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{2de9}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{2de9}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{2de9}\u{300}\u{315}\u{62}")
+    assert conforms("\u{61}\u{5b0}\u{94d}\u{3099}\u{a9c0}\u{62}", "\u{61}\u{3099}\u{94d}\u{a9c0}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{a9c0}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{a9c0}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{a9c0}\u{5b0}\u{62}")
+    assert conforms("\u{61}\u{10efb}\u{59a}\u{316}\u{1dfa}\u{62}", "\u{61}\u{1dfa}\u{10efb}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{10efb}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{10efb}\u{316}\u{59a}\u{62}", "\u{61}\u{1dfa}\u{10efb}\u{316}\u{59a}\u{62}")
+    assert conforms("\u{61}\u{5b0}\u{94d}\u{3099}\u{11a47}\u{62}", "\u{61}\u{3099}\u{94d}\u{11a47}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{11a47}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{11a47}\u{5b0}\u{62}", "\u{61}\u{3099}\u{94d}\u{11a47}\u{5b0}\u{62}")
+    assert conforms("\u{61}\u{1e003}\u{315}\u{300}\u{5ae}\u{62}", "\u{61}\u{5ae}\u{1e003}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1e003}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1e003}\u{300}\u{315}\u{62}", "\u{61}\u{5ae}\u{1e003}\u{300}\u{315}\u{62}")
+    assert conforms("\u{9c7}\u{334}\u{9be}", "\u{9c7}\u{334}\u{9be}", "\u{9c7}\u{334}\u{9be}", "\u{9c7}\u{334}\u{9be}", "\u{9c7}\u{334}\u{9be}")
+    assert conforms("\u{cca}\u{334}\u{cd5}", "\u{cca}\u{334}\u{cd5}", "\u{cc6}\u{cc2}\u{334}\u{cd5}", "\u{cca}\u{334}\u{cd5}", "\u{cc6}\u{cc2}\u{334}\u{cd5}")
+    assert conforms("\u{f92}\u{334}\u{fb7}", "\u{f92}\u{334}\u{fb7}", "\u{f92}\u{334}\u{fb7}", "\u{f92}\u{334}\u{fb7}", "\u{f92}\u{334}\u{fb7}")
+    assert conforms("\u{1104}\u{334}\u{1168}", "\u{1104}\u{334}\u{1168}", "\u{1104}\u{334}\u{1168}", "\u{1104}\u{334}\u{1168}", "\u{1104}\u{334}\u{1168}")
+    assert conforms("\u{110c}\u{334}\u{1169}", "\u{110c}\u{334}\u{1169}", "\u{110c}\u{334}\u{1169}", "\u{110c}\u{334}\u{1169}", "\u{110c}\u{334}\u{1169}")
+    assert conforms("\u{1b09}\u{334}\u{1b35}", "\u{1b09}\u{334}\u{1b35}", "\u{1b09}\u{334}\u{1b35}", "\u{1b09}\u{334}\u{1b35}", "\u{1b09}\u{334}\u{1b35}")
+    assert conforms("\u{ae14}\u{334}\u{11b5}", "\u{ae14}\u{334}\u{11b5}", "\u{1100}\u{1174}\u{334}\u{11b5}", "\u{ae14}\u{334}\u{11b5}", "\u{1100}\u{1174}\u{334}\u{11b5}")
+    assert conforms("\u{b418}\u{334}\u{11bc}", "\u{b418}\u{334}\u{11bc}", "\u{1103}\u{116c}\u{334}\u{11bc}", "\u{b418}\u{334}\u{11bc}", "\u{1103}\u{116c}\u{334}\u{11bc}")
+    assert conforms("\u{ba8c}\u{334}\u{11ae}", "\u{ba8c}\u{334}\u{11ae}", "\u{1106}\u{1168}\u{334}\u{11ae}", "\u{ba8c}\u{334}\u{11ae}", "\u{1106}\u{1168}\u{334}\u{11ae}")
+    assert conforms("\u{c090}\u{334}\u{11b5}", "\u{c090}\u{334}\u{11b5}", "\u{1108}\u{1175}\u{334}\u{11b5}", "\u{c090}\u{334}\u{11b5}", "\u{1108}\u{1175}\u{334}\u{11b5}")
+    assert conforms("\u{c694}\u{334}\u{11bc}", "\u{c694}\u{334}\u{11bc}", "\u{110b}\u{116d}\u{334}\u{11bc}", "\u{c694}\u{334}\u{11bc}", "\u{110b}\u{116d}\u{334}\u{11bc}")
+    assert conforms("\u{cd08}\u{334}\u{11ae}", "\u{cd08}\u{334}\u{11ae}", "\u{110e}\u{1169}\u{334}\u{11ae}", "\u{cd08}\u{334}\u{11ae}", "\u{110e}\u{1169}\u{334}\u{11ae}")
+    assert conforms("\u{d30c}\u{334}\u{11b5}", "\u{d30c}\u{334}\u{11b5}", "\u{1111}\u{1161}\u{334}\u{11b5}", "\u{d30c}\u{334}\u{11b5}", "\u{1111}\u{1161}\u{334}\u{11b5}")
+    assert conforms("\u{11347}\u{334}\u{11357}", "\u{11347}\u{334}\u{11357}", "\u{11347}\u{334}\u{11357}", "\u{11347}\u{334}\u{11357}", "\u{11347}\u{334}\u{11357}")
+    assert conforms("\u{dc}\u{304}", "\u{1d5}", "\u{55}\u{308}\u{304}", "\u{1d5}", "\u{55}\u{308}\u{304}")
+    assert conforms("\u{103}\u{340}", "\u{1eb1}", "\u{61}\u{306}\u{300}", "\u{1eb1}", "\u{61}\u{306}\u{300}")
+    assert conforms("\u{1f18}\u{341}", "\u{1f1c}", "\u{395}\u{313}\u{301}", "\u{1f1c}", "\u{395}\u{313}\u{301}")
+    assert conforms("\u{1f00}\u{301}\u{345}", "\u{1f84}", "\u{3b1}\u{313}\u{301}\u{345}", "\u{1f84}", "\u{3b1}\u{313}\u{301}\u{345}")
+    assert conforms("\u{1f91}\u{341}", "\u{1f95}", "\u{3b7}\u{314}\u{301}\u{345}", "\u{1f95}", "\u{3b7}\u{314}\u{301}\u{345}")
+    assert conforms("\u{1f60}\u{345}\u{342}", "\u{1fa6}", "\u{3c9}\u{313}\u{342}\u{345}", "\u{1fa6}", "\u{3c9}\u{313}\u{342}\u{345}")
+    assert conforms("\u{1138b}\u{113c7}", "\u{1138e}\u{113b8}", "\u{1138b}\u{113c2}\u{113b8}", "\u{1138e}\u{113b8}", "\u{1138b}\u{113c2}\u{113b8}")
+    assert conforms("\u{113c2}\u{113c5}", "\u{113c5}\u{113c2}", "\u{113c2}\u{113c2}\u{113c2}", "\u{113c5}\u{113c2}", "\u{113c2}\u{113c2}\u{113c2}")
+    assert conforms("\u{16121}\u{1611e}\u{1611f}", "\u{16121}\u{16123}", "\u{1611e}\u{1611e}\u{1611e}\u{1611f}", "\u{16121}\u{16123}", "\u{1611e}\u{1611e}\u{1611e}\u{1611f}")
+    assert conforms("\u{1611e}\u{16126}", "\u{16121}\u{16123}", "\u{1611e}\u{1611e}\u{1611e}\u{1611f}", "\u{16121}\u{16123}", "\u{1611e}\u{1611e}\u{1611e}\u{1611f}")
+    assert conforms("\u{1611e}\u{16121}\u{16124}", "\u{16121}\u{16127}", "\u{1611e}\u{1611e}\u{1611e}\u{16129}\u{1611f}", "\u{16121}\u{16127}", "\u{1611e}\u{1611e}\u{1611e}\u{16129}\u{1611f}")
+    assert conforms("\u{1611e}\u{16122}", "\u{16121}\u{16129}", "\u{1611e}\u{1611e}\u{16129}", "\u{16121}\u{16129}", "\u{1611e}\u{1611e}\u{16129}")
+}
+
+test "ascii is returned unchanged" {
+    assert nfc("") == "" && nfkc("plain password 123") == "plain password 123"
+    assert nfd("~\u{0}\n") == "~\u{0}\n"
+}
+
+test "the last ascii character still composes with what follows" {
+    assert nfc("cafe\u{301}") == "caf\u{e9}"
+    assert nfkc("A\u{30a}ngstro\u{308}m") == "\u{c5}ngstr\u{f6}m"
+}
+
+test "hangul composes from jamo" {
+    assert nfc("\u{1112}\u{1161}\u{11ab}") == "\u{d55c}"
+    assert nfd("\u{d55c}") == "\u{1112}\u{1161}\u{11ab}"
+    assert nfc("\u{ac00}\u{11a7}") == "\u{ac00}\u{11a7}"
+}
+
+test "combining marks are reordered by class and blocked marks stay apart" {
+    assert nfd("a\u{301}\u{323}") == "a\u{323}\u{301}"
+    assert nfc("a\u{301}\u{323}") == "\u{1ea1}\u{301}"
+    assert nfc("a\u{305}\u{301}") == "a\u{305}\u{301}"
+    assert nfc("\u{301}a") == "\u{301}a"
+}
+
+test "composition exclusions stay decomposed" {
+    assert nfc("\u{915}\u{93c}") == "\u{915}\u{93c}"
+    assert nfc("\u{958}") == "\u{915}\u{93c}"
+}
+
+test "a long run of combining marks is ordered" {
+    let marks: str = "q"
+    let want: str = "q"
+    for _ in 0..2000 { marks.push("\u{301}\u{323}") }
+    for _ in 0..2000 { want.push("\u{323}") }
+    for _ in 0..2000 { want.push("\u{301}") }
+    assert nfd(marks) == want
+}
+
+priv fn secret_equals(input: str, want: str) -> bool fails { std.Malformed } {
+    let bytes = nfkc_secret(input)?
+    let same = bytes.with_bytes { got => got == std.bytes.of_str(want) }
+    bytes.wipe()
+    same
+}
+
+test "the secret form is the bytes of NFKC" {
+    let inputs = ["", "plain password 123", "A\u{30a}ngstro\u{308}m", "\u{ff4e}\u{ff4f}\u{ff53}", "\u{fdfa}\u{fdfa}", "\u{1e9b}\u{323}", "e\u{301}\u{316}\u{1100}\u{1161}"]
+    for input in inputs {
+        assert secret_equals(input, nfkc(input))?
+    }
+}
+
+test "a secret that is not UTF-8 is refused" {
+    let refused = try nfkc_secret(b"a\xff")
+    assert refused is .Err(_)
+    if move refused is .Ok(bytes) { bytes.wipe() }
+}
+
+/// Text where normalization has work to do: marks of several classes, jamo, syllables and
+/// compatibility characters between plain letters.
+priv fn draw_text(mut t: std.Tape) -> str {
+    let pool: [u32; 22] = [0x41, 0x61, 0x20, 0x301, 0x323, 0x307, 0x315, 0x345, 0xc5, 0x1e0a, 0x1100, 0x1161, 0x11a8, 0xac00, 0x3a3, 0xfb01, 0xfdfa, 0xff21, 0x958, 0x2126, 0x1d160, 0x1611e]
+    let out = ""
+    for _ in 0..t.uint_span(0, 12) {
+        std.text.push_scalar(mut out, pool[t.pick(pool.len())])
+    }
+    out
+}
+
+test "every form is stable and the composed and decomposed forms round trip" {
+    verify.property(name: "normal_forms", trials: 500) { mut t =>
+        let s = draw_text(mut t)
+        let composed = nfc(s)
+        let decomposed = nfd(s)
+        let compat = nfkc(s)
+        nfc(composed) == composed && nfd(decomposed) == decomposed && nfc(decomposed) == composed
+            && nfd(composed) == decomposed && nfkc(compat) == compat && nfkc(composed) == compat
+            && nfkd(compat) == nfkd(s) && (secret_equals(s, compat) ?? false)
+    }
+}

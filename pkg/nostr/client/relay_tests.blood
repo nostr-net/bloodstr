@@ -1,0 +1,257 @@
+/// The connection state machine on its own: what the frames and the passing of time do.
+namespace nostr.client
+
+priv const SECOND: u64 = 1_000_000_000
+
+/// A machine that is connected at second 1.
+priv fn open_machine(config: Config) -> Relay needs { std.Log } fails { nostr.Error } {
+    let r = new_relay(1, url(A)?, settings_of(config, false))
+    apply(mut r, .Connect, 0)
+    let _ = dial_started(mut r, 0)
+    connected(mut r, SECOND, nostr.Timestamp.from_secs(1_700_000_000))
+    r
+}
+
+priv fn sent(mut r: Relay) -> Vec<str> {
+    let out: Vec<str> = []
+    while move r.frames.pop_front() is .Some(frame) { out.push(frame) }
+    out
+}
+
+/// What the machine told its callers since the last look, one word each.
+priv fn told(mut r: Relay) -> Vec<str> {
+    let replies: Vec<(Ticket, Reply)> = std.mem.replace(mut r.replies, [])
+    let out: Vec<str> = []
+    for entry in replies {
+        out.push(match entry.1 {
+            .Count { count, .. } => "count $count"
+            .Ended { refusal, .. } => match refusal { .Some(why) => "ended: $why", .None => "ended" }
+            .Ok { refusal, .. } => match refusal { .Some(why) => "refused: $why", .None => "accepted" }
+            .Negentropy { message, .. } => "negentropy $message"
+            _ => "other"
+        })
+    }
+    out
+}
+
+priv fn hear(mut r: Relay, text: str) needs { Admission, nostr.Outbox, std.Log } fails { cache.Error } {
+    let lru: cache.Lru<nostr.EventId, nostr.Signature> = cache.Lru.new(16)?
+    let verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>> = std.sync.Mutex.new(move lru)
+    received(mut r, text, 2 * SECOND, nostr.Timestamp.from_secs(1_700_000_001), verified)
+    let _ = verified.into_inner()
+}
+
+priv fn open_count(mut r: Relay) needs { std.Log } {
+    let ticket = Ticket { id: 1 }
+    apply(mut r, .Open { ticket, id: "count-1", filters: [kind_filter(.TextNote)], mode: .Count }, SECOND)
+}
+
+bundle Machine = { Admission.All, nostr.Outbox.None, std.Log.Null }
+
+test "only the matching COUNT answers a count" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        open_count(mut r)
+        assert sent(mut r).len() == 1
+        hear(mut r, "[\"EOSE\",\"count-1\"]")?
+        hear(mut r, "[\"COUNT\",\"other\",{\"count\":7}]")?
+        assert told(mut r).is_empty()
+        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":0}]")?
+        assert told(mut r) == ["count 0"]
+        assert sent(mut r) == ["[\"CLOSE\",\"count-1\"]"]
+    }
+}
+
+test "a count ends with the relay's refusal, a lost connection or its time" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        open_count(mut r)
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"error: no counting here\"]")?
+        assert told(mut r) == ["ended: the relay refused: error: no counting here"]
+        open_count(mut r)
+        lost(mut r, "reset by peer", 2 * SECOND, 0)
+        assert told(mut r) == ["ended: the connection was lost before the relay answered: reset by peer"]
+        let again = open_machine(Config {})?
+        open_count(mut again)
+        tick(mut again, 11 * SECOND, 0)
+        assert told(mut again) == ["ended: the relay did not answer in time"]
+    }
+}
+
+test "events under the number of a count or a reconciliation are not taken" {
+    provide { std.sys.Host, Machine } {
+        let r = open_machine(Config {})?
+        open_count(mut r)
+        let ticket = Ticket { id: 2 }
+        apply(mut r, .Open { ticket, id: "sync-1", filters: [nostr.Filter {}], mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+        hear(mut r, event_frame("count-1")?)?
+        hear(mut r, event_frame("sync-1")?)?
+        assert told(mut r).is_empty()
+    }
+}
+
+test "a reconciliation takes one NEG-MSG for every frame it was sent" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        let ticket = Ticket { id: 2 }
+        apply(mut r, .Open { ticket, id: "sync-1", filters: [nostr.Filter {}], mode: .Sync { message: "61", patience: SECOND } }, SECOND)
+        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6100\"]")? }
+        assert told(mut r) == ["negentropy 6100"]
+        apply(mut r, .Send { frame: "[\"NEG-MSG\",\"sync-1\",\"6101\"]" }, SECOND)
+        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6102\"]")? }
+        assert told(mut r) == ["negentropy 6102"]
+    }
+}
+
+/// An `EVENT` frame of a note for the subscription `id`.
+priv fn event_frame(id: str) -> str needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let event = nostr.Draft { kind: .TextNote, content: "unasked" }.sign(keys)?
+    std.json.encode(nostr.RelayMessage.Event { subscription_id: nostr.SubscriptionId.new(id), event })
+}
+
+priv fn publication(mut r: Relay, ticket: u64, id: nostr.EventId) needs { std.Log } {
+    apply(mut r, .Publish { ticket: Ticket { id: ticket }, event_id: id, frame: "[\"EVENT\"]" }, 2 * SECOND)
+}
+
+priv fn refuse_auth_required(mut r: Relay, id: nostr.EventId) needs { Admission, nostr.Outbox, std.Log } fails { cache.Error } {
+    hear(mut r, "[\"OK\",\"$id\",false,\"auth-required: log in\"]")?
+}
+
+test "an OK goes to a publication that waits for one, not to one that waits for authentication" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        let id = nostr.EventId { bytes: [7; 32] }
+        publication(mut r, 1, id)
+        publication(mut r, 2, id)
+        refuse_auth_required(mut r, id)?
+        refuse_auth_required(mut r, id)?
+        // Both wait for the authentication; neither has failed.
+        assert told(mut r).is_empty()
+        assert r.publishing[0].retry is .Waiting { .. } && r.publishing[1].retry is .Waiting { .. }
+    }
+}
+
+test "while an authentication is waited for, only its deadline wakes the machine" {
+    provide { Machine } {
+        let r = open_machine(Config { publish_timeout: .Some(std.time.seconds(1)), auth_timeout: std.time.seconds(30) })?
+        let id = nostr.EventId { bytes: [7; 32] }
+        publication(mut r, 1, id)
+        refuse_auth_required(mut r, id)?
+        // Past the publication's own deadline there is nothing to do until the other one.
+        let later = 10 * SECOND
+        r.ping_at = 100 * SECOND
+        tick(mut r, later, 0)
+        assert next_deadline(r, later) == .Some(32 * SECOND)
+    }
+}
+
+test "a mailbox keeps one end of stored events for each relay and a few notices" {
+    let mail = Mail { id: 1, bell: std.sync.Shared.new(std.sync.Channel.new(1)), limit: 0 }
+    for _ in 0..1000 {
+        deposit(mut mail, .Eose { from: 1 })
+        deposit(mut mail, .Unavailable { from: 1 })
+        deposit(mut mail, .Eose { from: 2 })
+        deposit(mut mail, .Notice { from: 1, message: "again" })
+    }
+    assert mail.replies.len() == 2 + MAX_NOTICES
+    drop_mail(move mail)
+}
+
+test "what ends a request is never refused by a full queue" {
+    provide { std.sys.Host } {
+        let link = new_link(1, url(A)?, .Direct)
+        let taken: u64 = 0
+        while tell_shared(link, .Open { ticket: Ticket { id: taken }, id: "$taken", filters: [], mode: .Live }) { taken += 1 }
+        assert taken == MAX_QUEUE
+        assert tell_shared(link, .Close { id: "0" })
+        assert tell_shared(link, .Disconnect)
+        assert tell_shared(link, .Signed { epoch: 1, event: .None })
+        release_link(move link)
+    }
+}
+
+test "a new authentication challenge replaces the one being signed" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"first\"]")?
+        assert take_challenge(mut r) == .Some("first")
+        // One at a time.
+        hear(mut r, "[\"AUTH\",\"second\"]")?
+        assert take_challenge(mut r) is .None
+        apply(mut r, .Signed { epoch: r.epoch, event: .None }, 2 * SECOND)
+        assert sent(mut r).is_empty()
+        assert take_challenge(mut r) == .Some("second")
+    }
+}
+
+test "a signature for an earlier connection is ignored" {
+    provide { Machine } {
+        let r = open_machine(Config {})?
+        hear(mut r, "[\"AUTH\",\"old\"]")?
+        let _ = take_challenge(mut r)
+        let old = r.epoch
+        lost(mut r, "reset by peer", 2 * SECOND, 0)
+        let _ = dial_started(mut r, 20 * SECOND)
+        connected(mut r, 20 * SECOND, nostr.Timestamp.from_secs(1_700_000_019))
+        hear(mut r, "[\"AUTH\",\"new\"]")?
+        assert take_challenge(mut r) == .Some("new")
+        apply(mut r, .Signed { epoch: old, event: .None }, 21 * SECOND)
+        assert r.signing == .Some("new")
+    }
+}
+
+/// Lets one ping period pass and answers the ping after `latency`.
+priv fn ping_round(mut r: Relay, at: u64, latency: u64) needs { std.Log } {
+    tick(mut r, at, 99)
+    let .Some(nonce) = r.ping_due else { return }
+    r.ping_due = .None
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_be(nonce)
+    pong(mut r, payload.into_vec().view_of(), at + latency, 0)
+}
+
+test "the latency is known after three answered pings and can put a relay out of use" {
+    provide { Machine } {
+        let r = open_machine(Config { max_latency: .Some(std.time.millis(100)) })?
+        ping_round(mut r, 2 * SECOND, SECOND / 2)
+        ping_round(mut r, 60 * SECOND, SECOND / 2)
+        assert r.stats.latency is .None
+        assert refusal_now(r, 61 * SECOND) is .None
+        ping_round(mut r, 120 * SECOND, SECOND / 2)
+        assert r.stats.latency == .Some(std.time.millis(500))
+        let refused = refusal_now(r, 121 * SECOND)
+        assert refused is .Some(why) && "$why" == "the relay is unreachable: the latency is above the limit"
+    }
+}
+
+test "an unanswered or wrongly answered ping drops the connection" {
+    provide { Machine } {
+        let silent = open_machine(Config {})?
+        tick(mut silent, 2 * SECOND, 5)
+        assert silent.status == .Connected
+        tick(mut silent, 57 * SECOND, 6)
+        assert silent.status == .Disconnected && silent.failure == "the relay did not answer a ping"
+        let wrong = open_machine(Config {})?
+        tick(mut wrong, 2 * SECOND, 5)
+        pong(mut wrong, [1, 2, 3], 3 * SECOND, 0)
+        assert wrong.status == .Disconnected
+    }
+}
+
+test "a hosted connection sends no pings" {
+    provide { Machine } {
+        let r = new_relay(1, url(A)?, settings_of(Config {}, true))
+        apply(mut r, .Connect, 0)
+        let _ = dial_started(mut r, 0)
+        connected(mut r, SECOND, nostr.Timestamp.from_secs(1_700_000_000))
+        tick(mut r, 600 * SECOND, 5)
+        assert r.ping_due is .None && r.status == .Connected
+    }
+}
+
+test "a set of roles holds what was put into it" {
+    assert Roles.READ_WRITE.contains(Roles.READ) && !Roles.READ.contains(Roles.WRITE)
+    assert Roles.NONE.with(Roles.WRITE) == Roles.WRITE
+}

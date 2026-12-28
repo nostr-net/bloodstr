@@ -1,0 +1,49 @@
+// HChaCha20 and XChaCha20-Poly1305 (draft-irtf-cfrg-xchacha) over `std.crypto`'s ChaCha20.
+
+namespace ciphers
+
+/// "expand 32-byte k", the first row of a ChaCha state.
+const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574]
+
+/// Writes the HChaCha20 subkey of `key` for `nonce` into `out`.
+pub fn hchacha20(key: [u8; 32], nonce: [u8; 16], mut out: [u8; 32]) {
+    // A ChaCha20 block is the permuted state plus the input state. HChaCha20 is the first and last
+    // rows of the permuted state alone, so subtracting those input words from a block gives it.
+    let rest: [u8; 12] = [0; 12]
+    for i in 0..12 { rest[i] = nonce[4 + i] }
+    let block: [u8; 64] = [0; 64]
+    std.crypto.chacha20_block(key, std.bytes.load_u32_le(nonce, 0), rest, mut block)
+    for i in 0..4 {
+        let first = std.bytes.load_u32_le(block, 4 * i).wrapping_sub(SIGMA[i])
+        let last = std.bytes.load_u32_le(block, 48 + 4 * i).wrapping_sub(std.bytes.load_u32_le(nonce, 4 * i))
+        std.bytes.store_u32_le_slice(mut out, 4 * i, first)
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * i, last)
+    }
+    std.mem.volatile_zero(mut block)
+}
+
+/// The RFC 8439 key and nonce for one XChaCha20-Poly1305 message. The caller wipes `subkey`.
+priv fn derive(key: [u8; 32], nonce: [u8; 24], mut subkey: [u8; 32]) -> [u8; 12] {
+    let prefix: [u8; 16] = [0; 16]
+    for i in 0..16 { prefix[i] = nonce[i] }
+    hchacha20(key, prefix, mut subkey)
+    let short: [u8; 12] = [0; 12]
+    for i in 0..8 { short[4 + i] = nonce[16 + i] }
+    short
+}
+
+/// Appends the ciphertext of `plain` and its 16-byte tag, which also covers `aad`, to `out`.
+pub fn xchacha20_poly1305_seal(key: [u8; 32], nonce: [u8; 24], aad: [u8], plain: [u8], mut out: std.bytes.Bytes) fails { std.crypto.AeadSealError } {
+    let subkey: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut subkey)
+    let short = derive(key, nonce, mut subkey)
+    std.crypto.chacha20_poly1305_seal(subkey, short, aad, plain, mut out)?
+}
+
+/// Verifies what `xchacha20_poly1305_seal` wrote and appends the plaintext to `out`.
+pub fn xchacha20_poly1305_open(key: [u8; 32], nonce: [u8; 24], aad: [u8], sealed: [u8], mut out: std.bytes.Bytes) fails { std.crypto.AeadOpenError } {
+    let subkey: [u8; 32] = [0; 32]
+    defer std.mem.volatile_zero(mut subkey)
+    let short = derive(key, nonce, mut subkey)
+    std.crypto.chacha20_poly1305_open(subkey, short, aad, sealed, mut out)?
+}

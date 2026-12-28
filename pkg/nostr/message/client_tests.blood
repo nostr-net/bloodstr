@@ -1,0 +1,58 @@
+namespace nostr
+
+priv const CLIENT_EVENT_JSON: str = r#"{"id":"70b10f70c1318967eddf12527799411b1a9780ad9c43858f5e5fcd45486a13a5","pubkey":"379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe","created_at":1612809991,"kind":1,"tags":[],"content":"test","sig":"273a9cd5d11455590f4359500bccb7a89428262b96b3ea87a756b770964472f8c3e87f5d5e64d8d2e859a71462a3f477b554565c4f2f326cb01dd7620db71502"}"#
+
+priv fn client_parse(text: str) -> ClientMessage fails { std.json.Bad } { std.json.decode(text)? }
+priv fn client_sub(id: str) -> SubscriptionId { SubscriptionId.new(id) }
+priv fn client_notes() -> Filter { Filter { kinds: .Some([.TextNote]) } }
+
+test "a REQ with a pubkey filter" {
+    let pk = PublicKey.from_hex("379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe")?
+    let author = pk.to_hex()
+    let filter = Filter { tags: Filter.tag_queries([(TagLetter.P, author)]) }
+    assert std.json.encode(ClientMessage.Req { subscription_id: client_sub("test"), filters: [filter] })
+        == r##"["REQ","test",{"#p":["379e863e8357163b5bce5d2688dc4f1dcc2d505222fb8d74db600f30535dfdfe"]}]"##
+}
+
+test "a REQ with a custom kind" {
+    let message = ClientMessage.Req { subscription_id: client_sub("test"), filters: [Filter { kinds: .Some([.Custom(22)]) }] }
+    assert std.json.encode(message) == r##"["REQ","test",{"kinds":[22]}]"##
+}
+
+// Trailing elements are reserved for future extensions.
+test "trailing elements of a client message are ignored" {
+    assert client_parse(r#"["COUNT","sub",{"kinds":[1]},"extra"]"#)? == .Count { subscription_id: client_sub("sub"), filter: client_notes() }
+    assert client_parse(r#"["CLOSE","sub",{"extra":true}]"#)? == .Close(client_sub("sub"))
+    assert client_parse(r#"["NEG-MSG","sub","deadbeef",1,2]"#)? == .NegMsg { subscription_id: client_sub("sub"), message: "deadbeef" }
+}
+
+test "every client message survives a round trip" {
+    let event: Event = std.json.decode(CLIENT_EVENT_JSON)?
+    let messages: Vec<ClientMessage> = [
+        .Event(event.clone()),
+        .Req { subscription_id: client_sub("sub"), filters: [client_notes(), Filter { authors: .Some([event.pubkey]) }] },
+        .Count { subscription_id: client_sub("sub"), filter: client_notes() },
+        .Close(client_sub("sub")),
+        .Auth(event.clone()),
+        .NegOpen { subscription_id: client_sub("sub"), filter: client_notes(), initial_message: "deadbeef" },
+        .NegMsg { subscription_id: client_sub("sub"), message: "deadbeef" },
+        .NegClose(client_sub("sub")),
+    ]
+    for message in messages { assert client_parse(std.json.encode(message))? == message }
+}
+
+test "unknown types and non arrays are malformed client messages" {
+    for json in [r#"["NOT-A-REAL-TYPE","x"]"#, r#"{"type":"EVENT"}"#, r#""EVENT""#, r#"[]"#, r#"["REQ","sub"]"#, r#"["NEG-OPEN","sub",{},16,"deadbeef"]"#] {
+        assert (try client_parse(json)) is .Err(_)
+    }
+}
+
+test "an EVENT message embeds the canonical event" {
+    let event: Event = std.json.decode(CLIENT_EVENT_JSON)?
+    assert std.json.encode(ClientMessage.Event(event.clone())).contains(std.json.encode(event))
+}
+
+test "ignored elements and unknown filter keys may nest" {
+    assert client_parse("[\"CLOSE\",\"a\",[[[[{\"x\":[1]}]]]]]")? == .Close(client_sub("a"))
+    assert client_parse("[\"REQ\",\"a\",{\"x\":[[[1]]]}]")? is .Req { .. }
+}

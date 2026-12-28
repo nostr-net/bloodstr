@@ -1,0 +1,94 @@
+// Key layouts of the index databases. All of them order keys as plain bytes, so timestamps are
+// stored reversed to put newer events first.
+namespace nostr.lmdb
+
+/// Bytes a tag value takes in a key: cut there, or padded with zeros.
+priv const TAG_VALUE_PAD_LEN: u64 = 182
+
+priv fn put_created_at(mut key: std.bytes.Bytes, created_at: u64) {
+    key.push_u64_be(std.u64.MAX - created_at)
+}
+
+/// `tag_value` cut or zero padded to `TAG_VALUE_PAD_LEN`.
+priv fn put_tag_value(mut key: std.bytes.Bytes, value: [u8]) {
+    let kept: u64 = std.num.min(value.len(), TAG_VALUE_PAD_LEN)
+    let end: u64 = key.len() + TAG_VALUE_PAD_LEN
+    key.push_bytes(value[..kept])
+    key.resize(end, 0)
+}
+
+/// Which index a scan or an entry belongs to, and the fixed part of its keys.
+@derive(Copy)
+priv enum Prefix {
+    /// `ci`: `created_at id`.
+    Time
+    /// `aci`: `author created_at id`.
+    Author([u8])
+    /// `akci`: `author kind created_at id`.
+    AuthorKind([u8], u16)
+    /// `kci`: `kind created_at id`.
+    Kind(u16)
+    /// `tci`: `name value created_at id`.
+    Tag(u8, [u8])
+    /// `atci`: `author name value created_at id`.
+    AuthorTag([u8], u8, [u8])
+    /// `ktci`: `kind name value created_at id`.
+    KindTag(u16, u8, [u8])
+}
+
+/// Replaces `key` with `prefix` and the reversed `created_at`; the event ID follows.
+priv fn start_key(mut key: std.bytes.Bytes, prefix: Prefix, created_at: u64) {
+    key.clear()
+    match prefix {
+        .Time => (),
+        .Author(author) => key.push_bytes(author),
+        .AuthorKind(author, kind) => {
+            key.push_bytes(author)
+            key.push_u16_be(kind)
+        },
+        .Kind(kind) => key.push_u16_be(kind),
+        .Tag(name, value) => {
+            key.push_byte(name)
+            put_tag_value(mut key, value)
+        },
+        .AuthorTag(author, name, value) => {
+            key.push_bytes(author)
+            key.push_byte(name)
+            put_tag_value(mut key, value)
+        },
+        .KindTag(kind, name, value) => {
+            key.push_u16_be(kind)
+            key.push_byte(name)
+            put_tag_value(mut key, value)
+        },
+    }
+    put_created_at(mut key, created_at)
+}
+
+/// The longest identifier whose coordinate key LMDB can hold.
+priv const MAX_IDENTIFIER_LEN: u64 = lmdb.MAX_KEY_LEN - 35
+
+/// `kind author d_len d`, with `d` zero padded to 182 bytes. A longer identifier counts as 182
+/// but is kept whole, as existing databases have it.
+priv fn coordinate_key(mut key: std.bytes.Bytes, kind: u16, author: [u8], identifier: str) {
+    key.clear()
+    key.push_u16_be(kind)
+    key.push_bytes(author)
+    let len: u64 = std.num.min(identifier.len(), TAG_VALUE_PAD_LEN)
+    key.push_byte(len.to_u8())
+    key.push_str(identifier)
+    key.resize(key.len() + TAG_VALUE_PAD_LEN - len, 0)
+}
+
+/// An ID deletion claimed by one author: its length tells it from a confirmed tombstone.
+priv fn author_deletion_key(mut key: std.bytes.Bytes, id: [u8], author: [u8]) {
+    key.clear()
+    key.push_bytes(id)
+    key.push_bytes(author)
+}
+
+/// The letter of a tag named by one ASCII letter.
+priv fn tag_letter(name: [u8]) -> Option<u8> {
+    if name.len() != 1 || !std.text.is_ascii_alpha(name[0]) { return .None }
+    .Some(name[0])
+}

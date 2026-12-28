@@ -1,0 +1,7 @@
+/// Writes the tables of `pkg/unicode` from the files of the Unicode Character Database named in
+/// `main.blood`: `blood run unicode_tables.main -- UCD_DIR pkg/unicode`.
+Package {
+    name: "unicode_tables"
+    entry: "unicode_tables.main"
+    caps: [.Env, .Fs, .Stdio]
+}

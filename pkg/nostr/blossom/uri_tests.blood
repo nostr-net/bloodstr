@@ -1,0 +1,69 @@
+namespace nostr.blossom
+
+priv const URI_HASH: str = "b1674191a88ec5cdd733e4240a81803105dc412d6c6708d53ab94fc248f4f553"
+
+test "a uri round-trips with its hints in order" {
+    let value = "blossom:$URI_HASH.pdf?xs=cdn.example.com&xs=https%3A%2F%2Fother.example&sz=184292"
+    let uri = Uri.parse(value)?
+    assert uri.size == .Some(184292)
+    assert uri.servers == ["cdn.example.com", "https://other.example"]
+    assert "$uri" == value
+}
+
+test "a uri without hints has no query" {
+    let uri = Uri { sha256: nostr.Sha256Hash.from_hex(URI_HASH)? }
+    assert "$uri" == "blossom:$URI_HASH.bin"
+    assert Uri.parse("$uri")? == uri
+}
+
+test "authors are public keys and other parameters are ignored" {
+    let writer = author()?
+    let uri = Uri.parse("blossom:$URI_HASH.png?as=${writer.to_hex()}&unknown=1#xs=ignored")?
+    assert uri.authors == [writer]
+    assert uri.servers.is_empty()
+    assert "$uri" == "blossom:$URI_HASH.png?as=${writer.to_hex()}"
+}
+
+test "malformed uris say what is wrong" {
+    for (bad, want) in [
+        ("", Uri.Error.MissingScheme),
+        ("blossom:", .MissingExtension),
+        ("blossom:$URI_HASH", .MissingExtension),
+        ("blossom:$URI_HASH.", .MissingExtension),
+        ("blossom:abc.bin", .InvalidHash),
+        ("blossom:$URI_HASH.bin?sz=0", .InvalidSize),
+        ("blossom:$URI_HASH.bin?sz=x", .InvalidSize),
+        ("blossom:$URI_HASH.bin?as=nope", .InvalidAuthor),
+        ("blossom:$URI_HASH.bin?xs=%zz", .InvalidQuery),
+    ] {
+        let result = try Uri.parse(bad)
+        assert result is .Err(e) && e == want
+    }
+}
+
+test "a bare server hint is tried over HTTPS, then HTTP" {
+    let uri = Uri.parse("blossom:$URI_HASH.bin?xs=cdn.example.com")?
+    let urls = ["$url" for url in uri.candidates([])]
+    assert urls == ["https://cdn.example.com/$URI_HASH.bin", "http://cdn.example.com/$URI_HASH.bin"]
+}
+
+test "candidates are at the root of each server, without immediate repeats" {
+    let uri = Uri.parse("blossom:$URI_HASH.a b?xs=https://x.example/old?k=1#f")?
+    let servers = [nostr.Url.parse("https://y.example/p?q=1#f")?, nostr.Url.parse("https://y.example")?]
+    let urls = ["$url" for url in uri.candidates(servers)]
+    // A hint keeps its query; a `#` ends the query of the URI, as in any URL.
+    assert urls == ["https://x.example/$URI_HASH.a%20b?k=1", "https://y.example/$URI_HASH.a%20b"]
+}
+
+test "a URL names the last hash in it" {
+    let first = "ec4425ff5e9446080d2f70440188e3ca5d6da8713db7bdeef73d0ed54d9093f0"
+    let url = "https://cdn.example/$first/media/$URI_HASH.pdf"
+    assert find_hash(url) == .Some(nostr.Sha256Hash.from_hex(URI_HASH)?)
+}
+
+test "a longer hex run names its last 64 characters, a shorter one nothing" {
+    let url = "x/ab$URI_HASH"
+    assert find_hash(url) == .Some(nostr.Sha256Hash.from_hex(URI_HASH)?)
+    let short: view str = URI_HASH[1..]
+    assert find_hash(short) == .None
+}

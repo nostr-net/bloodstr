@@ -1,0 +1,251 @@
+namespace nostr.sqlite
+
+priv const RELAY: str = "wss://nostr.example.com"
+
+test "conformance: storage" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_storage()? } }
+}
+
+test "conformance: replacement" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_replacement()? } }
+}
+
+test "conformance: deletion" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_deletion()? } }
+}
+
+test "conformance: fixtures" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_fixtures()? } }
+}
+
+test "conformance: delete and clear" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_delete_and_clear()? } }
+}
+
+test "conformance: expiration" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        // The schema holds no time 0, where the test clock starts.
+        std.time.sleep(std.time.seconds(1000000))
+        provide { nostr.sqlite.Memory } { nostr.testing.check_expiration()? }
+    }
+}
+
+test "conformance: search" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_search()? } }
+}
+
+test "conformance: requests to vanish" {
+    provide { std.sys.Host } {
+        let url = nostr.RelayUrl.parse(RELAY)?
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.OpenWith("/events.db", relay_url: .Some(url.clone())) } {
+                nostr.testing.check_vanish(url)?
+            }
+        }
+    }
+}
+
+test "conformance: concurrent saves in a file" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Open("/events.db") } { nostr.testing.check_concurrent_store()? }
+        }
+    }
+}
+
+priv fn signed(keys: nostr.Keys, kind: nostr.Kind, content: str, rows: [Vec<str>], at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.from_rows(rows)?
+    let draft = nostr.Draft { kind, content: content.clone(), tags, created_at: .Some(nostr.Timestamp.from_secs(at)) }
+    draft.sign(keys)?
+}
+
+priv fn note(keys: nostr.Keys, content: str, at: u64) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    signed(keys, .TextNote, content, [], at)?
+}
+
+priv fn put(event: nostr.Event) -> nostr.Store.Outcome needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.save(event)?
+}
+
+priv fn total(filter: nostr.Filter) -> u64 needs { nostr.Store } fails { nostr.Store.Error } { nostr.Store.count(filter)? }
+
+priv fn found(filter: nostr.Filter) -> Vec<nostr.Event> needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.query(filter)?
+}
+
+priv fn hits(text: str) -> u64 needs { nostr.Store } fails { nostr.Store.Error } {
+    total(nostr.Filter { search: .Some(text.clone()) })?
+}
+
+test "search looks at the content and four tags" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let event = signed(keys, .TextNote, "content", [
+            ["title", "alpha-token"],
+            ["description", "beta-token"],
+            ["subject", "gamma-token"],
+            ["name", "delta-token"],
+            ["d", "epsilon-token"],
+        ], 1000)?
+        provide { nostr.sqlite.Memory } {
+            assert put(event)?.is_stored()
+            assert hits("ALPHA-token")? == 1
+            assert hits("beta-token")? == 1
+            assert hits("gamma-token")? == 1
+            assert hits("delta-token")? == 1
+            assert hits("epsilon-token")? == 0
+            assert hits("")? == 0
+        }
+    }
+}
+
+priv fn times_under_a_limit() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let tied: Vec<nostr.EventId> = []
+    for i in 0..12 {
+        let event = note(keys, "tied $i", 5000)?
+        tied.push(event.id)
+        assert put(event)?.is_stored()
+    }
+    tied.sort()
+    let by_author = nostr.Filter { authors: .Some([keys.public_key()]), limit: .Some(3) }
+    for filter in [by_author, nostr.Filter { limit: .Some(3) }, nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(3) }] {
+        let results = found(filter)?
+        assert results.len() == 3
+        for i in 0..3 { assert results[i].id == tied[i] }
+    }
+}
+
+test "of events of one time, a limit keeps the lowest ids" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { times_under_a_limit()? } }
+}
+
+test "empty lists match nothing and repeated values count once" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let event = signed(keys, .TextNote, "x", [["t", "a"]], 1000)?
+        provide { nostr.sqlite.Memory } {
+            assert put(event)?.is_stored()
+            assert total(nostr.Filter { ids: .Some([]) })? == 0
+            assert total(nostr.Filter { kinds: .Some([]) })? == 0
+            let none = nostr.Filter {}
+            none.tags.insert(nostr.TagLetter.T, [])
+            assert total(none)? == 0
+            let twice = nostr.Filter { authors: .Some([keys.public_key(), keys.public_key()]), kinds: .Some([.TextNote, .TextNote]) }
+            assert total(twice)? == 1
+            assert found(twice)?.len() == 1
+        }
+    }
+}
+
+test "a file keeps its events and deletion records" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let kept = note(keys, "kept", 1000)?
+        let gone = note(keys, "gone", 2000)?
+        let deletion = signed(keys, .Deletion, "", [["e", gone.id.to_hex()]], 3000)?
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Open("/events.db") } {
+                assert put(kept)?.is_stored()
+                assert put(gone)?.is_stored()
+                assert put(deletion)?.is_stored()
+            }
+            provide { nostr.sqlite.Open("/events.db") } {
+                assert nostr.Store.event(kept.id)? == .Some(kept.clone())
+                assert nostr.Store.status(gone.id)? == .Deleted
+                assert put(gone)? == .Rejected(.Deleted)
+                assert total(nostr.Filter {})? == 2
+            }
+        }
+    }
+}
+
+priv fn raw(path: str, sql: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec(sql)?
+}
+
+priv fn schema(path: str) -> (i64, bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let version = db.query("PRAGMA user_version")?
+    let vanished = db.query("SELECT pubkey FROM vanished_public_keys")?
+    (version.rows[0].vals[0].as_i64() ?? -1, vanished.is_empty())
+}
+
+test "a version 1 file is migrated" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            raw("/old.db", EVENTS_SCHEMA)?
+            provide { nostr.sqlite.Open("/old.db") } { assert total(nostr.Filter {})? == 0 }
+            assert schema("/old.db")? == (2, true)
+        }
+    }
+}
+
+test "a newer file is refused" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Open("/new.db") } { assert total(nostr.Filter {})? == 0 }
+            raw("/new.db", "PRAGMA user_version = 3")?
+            let opened: Result<u64, nostr.Store.Error> = try {
+                provide { nostr.sqlite.Open("/new.db") } { total(nostr.Filter {})? }
+            }
+            match opened {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .NewerSchema && e.detail == "schema version 3, newest known is 2"
+            }
+        }
+    }
+}
+
+test "a file that is no database is corrupt" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.write("/junk.db", b"not a database, just some text that is long enough to be a header of one".to_vec())?
+            let opened: Result<u64, nostr.Store.Error> = try {
+                provide { nostr.sqlite.Open("/junk.db") } { total(nostr.Filter {})? }
+            }
+            match opened {
+                .Ok(_) => assert false
+                .Err(e) => assert e.kind == .Corrupt
+            }
+        }
+    }
+}
+
+priv fn addresses() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let pubkey = keys.public_key().to_hex()
+    assert put(signed(keys, .Deletion, "", [["a", "3:$pubkey:a"]], 1032)?)? == .Stored
+    assert put(signed(keys, .FollowList, "", [], 1008)?)? == .Stored
+    let bare = signed(keys, .Custom(30023), "no d tag", [], 1000)?
+    let empty = signed(keys, .Custom(30023), "empty d tag", [["d", ""]], 2000)?
+    assert put(bare)? == .Stored
+    assert put(empty)? == .Stored
+    assert nostr.Store.event(bare.id)? is .None
+    assert put(bare)? == .Rejected(.Superseded)
+    assert put(signed(keys, .Deletion, "", [["a", "30023:$pubkey:"]], 3000)?)? == .Stored
+    assert nostr.Store.event(empty.id)? is .None
+    assert put(bare)? == .Rejected(.Deleted)
+}
+
+test "a missing `d` tag is the empty identifier, and replaceable kinds take no other" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { addresses()? } }
+}
+
+test "conformance: repeated values" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_repeated_values()? } }
+}
+
+test "conformance: a wide filter" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_wide_filter()? } }
+}

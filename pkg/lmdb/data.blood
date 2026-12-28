@@ -1,0 +1,400 @@
+// Reading and changing the pairs of a database.
+namespace lmdb
+
+/// How `put` treats what is there.
+@derive(Copy, Eq, Show)
+pub enum PutMode {
+    /// Replace the value of the key; in a multi-database add the value to the key's set.
+    Replace
+    /// Fail `KeyExists` when the key, or in a multi-database the pair, is already there.
+    New
+    /// The pair sorts after every pair in the database: fails `OutOfOrder` otherwise. Sorted
+    /// loads written this way fill their pages.
+    Append
+}
+
+/// The bytes of page `pgno`: the writer's copy when it has one, else the mapped file.
+priv fn page(t: ReadTxn, pgno: u64) -> [u8] from { t } fails { Error } {
+    if t.st.ix.len() > 0 {
+        let slot: u64 = t.st.ix.lookup(pgno) ?? std.u64.MAX
+        if slot != std.u64.MAX { return t.st.pages[slot].view_of() }
+    }
+    let psize: u64 = t.st.psize
+    if pgno < 2 || pgno >= t.st.next_pgno || (pgno + 1) * psize > t.map.len() { fail .Corrupted }
+    t.map.view_of()[pgno * psize..(pgno + 1) * psize]
+}
+
+/// The value of the overflow run starting at `pgno`, `size` bytes long.
+priv fn overflow_value(t: ReadTxn, pgno: u64, size: u64) -> [u8] from { t } fails { Error } {
+    if t.st.ix.len() > 0 {
+        let slot: u64 = t.st.ix.lookup(pgno) ?? std.u64.MAX
+        if slot != std.u64.MAX {
+            if PAGE_HDR + size > t.st.pages[slot].len() { fail .Corrupted }
+            return t.st.pages[slot].view_of()[PAGE_HDR..PAGE_HDR + size]
+        }
+    }
+    let psize: u64 = t.st.psize
+    if pgno < 2 || pgno >= t.st.next_pgno || size > t.map.len() ||
+        pgno * psize + PAGE_HDR + size > t.map.len() {
+        fail .Corrupted
+    }
+    t.map.view_of()[pgno * psize + PAGE_HDR..pgno * psize + PAGE_HDR + size]
+}
+
+/// The value of leaf node `i` of page `pgno`, following it to its overflow pages.
+priv fn node_value(t: ReadTxn, pgno: u64, i: u64) -> [u8] from { t } fails { Error } {
+    let p: [u8] = page(t, pgno)?
+    let n = node(p, i)?
+    let data: [u8] = node_data(p, n)?
+    if (n.flags & F_BIGDATA) == 0 { return data }
+    overflow_value(t, get_u64(data, 0), n.lohi)?
+}
+
+priv fn is_dirty(t: ReadTxn, pgno: u64) -> bool { t.st.ix.len() > 0 && t.st.ix.contains(pgno) }
+
+priv fn dirty_slot(t: ReadTxn, pgno: u64) -> u64 fails { Error } {
+    let slot: u64 = t.st.ix.lookup(pgno) ?? std.u64.MAX
+    if slot == std.u64.MAX { fail .Corrupted }
+    slot
+}
+
+priv fn add_dirty(mut t: ReadTxn, pgno: u64, move buf: std.bytes.Bytes) {
+    let slot: u64 = t.st.spare.pop() catch { std.NotFound {} => t.st.pages.len() }
+    if slot == t.st.pages.len() {
+        t.st.pages.push(buf)
+    } else {
+        t.st.pages[slot] = buf
+    }
+    t.st.ix.insert(pgno, slot)
+}
+
+/// Copies the clean page `pgno` to a new page and frees the old one.
+priv fn copy_page(mut t: ReadTxn, pgno: u64) -> u64 fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(t.st.psize)
+    buf.push_bytes(page(t, pgno)?)
+    let new: u64 = alloc(mut t, 1)?
+    buf.put_u64_le(0, new)
+    add_dirty(mut t, new, move buf)
+    free_pages(mut t, pgno, 1)
+    new
+}
+
+/// Gives up `count` consecutive pages starting at `pgno`.
+priv fn free_pages(mut t: ReadTxn, pgno: u64, count: u64) {
+    if t.st.ix.lookup(pgno) is .Some(slot) {
+        let _ = t.st.ix.remove(pgno)
+        t.st.pages[slot] = std.bytes.Bytes.new()
+        t.st.spare.push(slot)
+        for k in 0..count { t.st.loose.push(pgno + k) }
+    } else {
+        for k in 0..count { t.st.freed.push(pgno + k) }
+    }
+}
+
+/// Frees the overflow run starting at `pgno`.
+priv fn free_overflow(mut t: ReadTxn, pgno: u64) fails { Error } {
+    let count: u64 = overflow_count(t, pgno)?
+    free_pages(mut t, pgno, count)
+}
+
+priv fn overflow_count(t: ReadTxn, pgno: u64) -> u64 fails { Error } {
+    let head: [u8] = if is_dirty(t, pgno) {
+        t.st.pages[dirty_slot(t, pgno)?].view_of()
+    } else {
+        page(t, pgno)?
+    }
+    if (page_flags(head) & P_OVERFLOW) == 0 { fail .Corrupted }
+    let count: u64 = std.bytes.load_u32_le(head, 12).to_u64()
+    if count == 0 || pgno + count > t.st.next_pgno { fail .Corrupted }
+    count
+}
+
+/// The value of `key`, borrowed from the transaction; in a multi-database the first one.
+pub fn ReadTxn.get<D: DbHandle>(txn: ReadTxn, handle: D, key: [u8]) -> Option<[u8]> from { txn } fails { Error } {
+    let db: OrderedDb = D.ordered(handle)
+    let tree: Tree = tree_of(txn, db)?
+    let path: Path = empty_path()
+    if !descend(txn, tree, db.cmp, key, mut path)? { return .None }
+    let pg: u64 = path.pg[path.n - 1]
+    let i: u64 = path.ix[path.n - 1]
+    let p: [u8] = page(txn, pg)?
+    if (node(p, i)?.flags & F_DUPDATA) != 0 { return .Some(first_dup_value(txn, pg, i)?) }
+    .Some(node_value(txn, pg, i)?)
+}
+
+/// The number of pairs.
+pub fn ReadTxn.len<D: DbHandle>(txn: ReadTxn, handle: D) -> u64 fails { Error } { tree_of(txn, D.ordered(handle))?.entries }
+
+/// Counts of the database.
+pub fn ReadTxn.stat<D: DbHandle>(txn: ReadTxn, handle: D) -> Stat fails { Error } {
+    stat_of(tree_of(txn, D.ordered(handle))?, txn.st.psize)
+}
+
+priv fn check_key(cmp: Compare, tree: Tree, key: [u8]) fails { Error } {
+    if key.len() == 0 { fail .EmptyKey }
+    if key.len() > MAX_KEY_LEN { fail .KeyTooLong { len: key.len() } }
+    if (tree.flags & MD_INTEGERKEY) != 0 && cmp is .Builtin(.Integer) && key.len() != 4 && key.len() != 8 {
+        fail .IntegerKeyLength { len: key.len() }
+    }
+}
+
+/// Stores `value` under `key` as `mode` says. A failure past the checks of its arguments leaves the
+/// transaction fit only for `abort`.
+pub fn WriteTxn.put<D: DbHandle>(mut txn: WriteTxn, handle: D, key: [u8], value: [u8], mode: PutMode = .Replace) fails { Error } {
+    put(mut txn.read, D.ordered(handle), key, value, mode)?
+}
+
+priv fn put(mut t: ReadTxn, db: OrderedDb, key: [u8], value: [u8], mode: PutMode) fails { Error } {
+    check_live(t)?
+    let tree: Tree = load_tree(mut t, db)?
+    check_key(db.cmp, tree, key)?
+    let max: u64 = if (tree.flags & MD_DUPSORT) != 0 { MAX_KEY_LEN } else { 0xffffffff }
+    if value.len() > max { fail .ValueTooLong { len: value.len(), max } }
+    put_item(mut t, mut tree, db, key, value, mode) catch {
+        e => {
+            if !(e is .KeyExists | .OutOfOrder | .ValueWidth | .ReservedKey) { t.st.failed = true }
+            fail e
+        },
+    }
+    store_tree(mut t, db, tree)
+}
+
+priv fn put_item(mut t: ReadTxn, mut tree: Tree, db: OrderedDb, key: [u8], value: [u8], mode: PutMode) fails { Error } {
+    let dupsort: bool = (tree.flags & MD_DUPSORT) != 0
+    let path: Path = empty_path()
+    if mode is .Append && tree.root != NO_PAGE {
+        let _ = seek_edge(t, tree, true, mut path)?
+        let level: u64 = path.n - 1
+        let last: [u8] = key_at(page(t, path.pg[level])?, path.ix[level])?
+        let order: std.Ordering = compare(db.cmp, key, last)
+        if order is .Less { fail .OutOfOrder }
+        if order is .Equal && !dupsort { fail .KeyExists }
+        if order is .Greater { path.ix[level] += 1 }
+    }
+    let exact: bool = descend(t, tree, db.cmp, key, mut path)?
+    if exact {
+        if mode is .New && !dupsort { fail .KeyExists }
+        let level: u64 = path.n - 1
+        let old = node(page(t, path.pg[level])?, path.ix[level])?
+        if db.slot == 0 && (old.flags & (F_SUBDATA | F_DUPDATA)) == F_SUBDATA { fail .ReservedKey }
+        if dupsort {
+            put_dup(mut t, mut tree, db, mut path, value, mode)?
+            mark_changed(mut t)
+            return
+        }
+    }
+    mark_changed(mut t)
+    store_at(mut t, mut tree, mut path, exact, key, value, 0)?
+}
+
+/// Inserts or replaces `key` in a tree without duplicates.
+priv fn tree_put(mut t: ReadTxn, mut tree: Tree, cmp: Compare, key: [u8], value: [u8], flags: u16) fails { Error } {
+    let path: Path = empty_path()
+    let exact: bool = descend(t, tree, cmp, key, mut path)?
+    store_at(mut t, mut tree, mut path, exact, key, value, flags)?
+}
+
+priv fn is_big(t: ReadTxn, key: [u8], size: u64) -> bool {
+    let node_max: u64 = (((t.st.psize - PAGE_HDR) / 2) & ~1u64) - 2
+    8 + key.len() + size > node_max
+}
+
+/// Writes `value` into a newly allocated overflow run and answers its first page.
+priv fn new_overflow(mut t: ReadTxn, mut tree: Tree, value: [u8]) -> u64 fails { Error } {
+    let psize: u64 = t.st.psize
+    let count: u64 = (PAGE_HDR - 1 + value.len()) / psize + 1
+    let first: u64 = alloc(mut t, count)?
+    let buf = std.bytes.Bytes.zeroed(count * psize)
+    buf.put_u64_le(0, first)
+    buf.put_u16_le(10, P_OVERFLOW)
+    buf.put_u32_le(12, count.to_u32())
+    buf.copy_from_slice(PAGE_HDR, value, 0, value.len())
+    add_dirty(mut t, first, move buf)
+    grow(mut tree.overflow, count)
+    first
+}
+
+/// Stores the node for `key` at the position `descend` found.
+priv fn store_at(mut t: ReadTxn, mut tree: Tree, mut path: Path, exact: bool, key: [u8], value: [u8], flags: u16) fails { Error } {
+    let big: bool = is_big(t, key, value.len())
+    if tree.root != NO_PAGE { touch(mut t, mut tree, mut path)? }
+    let reuse: u64 = NO_PAGE
+    if exact {
+        let level: u64 = path.n - 1
+        let slot: u64 = dirty_slot(t, path.pg[level])?
+        let at: u64 = path.ix[level]
+        let old = node(t.st.pages[slot].view_of(), at)?
+        let was_big: bool = (old.flags & F_BIGDATA) != 0
+        if !big && !was_big && old.lohi == value.len() {
+            // Same size: overwrite the bytes where they are.
+            let data: u64 = old.off + 8 + old.ksize
+            if data + value.len() > t.st.psize { fail .Corrupted }
+            t.st.pages[slot].copy_from_slice(data, value, 0, value.len())
+            t.st.pages[slot].put_u16_le(old.off + 4, flags)
+            return
+        }
+        if was_big {
+            let first: u64 = get_u64(node_data(t.st.pages[slot].view_of(), old)?, 0)
+            let count: u64 = overflow_count(t, first)?
+            if big && is_dirty(t, first) && PAGE_HDR + value.len() <= count * t.st.psize {
+                // The run is already this writer's and long enough.
+                let run: u64 = dirty_slot(t, first)?
+                t.st.pages[run].copy_from_slice(PAGE_HDR, value, 0, value.len())
+                reuse = first
+            } else {
+                free_pages(mut t, first, count)
+                shrink(mut tree.overflow, count)
+            }
+        }
+        remove_node(mut t.st.pages[slot], at)?
+    } else {
+        grow(mut tree.entries, 1)
+    }
+    let item = std.bytes.Bytes.new()
+    if big {
+        let first: u64 = if reuse != NO_PAGE { reuse } else { new_overflow(mut t, mut tree, value)? }
+        let pgno = std.bytes.Bytes.with_capacity(8)
+        pgno.push_u64_le(first)
+        leaf_item(mut item, flags | F_BIGDATA, key, pgno.view_of(), value.len())
+    } else {
+        leaf_item(mut item, flags, key, value, value.len())
+    }
+    if tree.root == NO_PAGE {
+        insert_root(mut t, mut tree, item.view_of())?
+    } else {
+        insert_at(mut t, mut tree, mut path, path.n - 1, item.view_of())?
+    }
+}
+
+/// Removes `key` and all its values. False when the key is not there.
+pub fn WriteTxn.delete<D: DbHandle>(mut txn: WriteTxn, handle: D, key: [u8]) -> bool fails { Error } {
+    delete(mut txn.read, D.ordered(handle), key)?
+}
+
+priv fn delete(mut t: ReadTxn, db: OrderedDb, key: [u8]) -> bool fails { Error } {
+    check_live(t)?
+    let tree: Tree = load_tree(mut t, db)?
+    let path: Path = empty_path()
+    if !descend(t, tree, db.cmp, key, mut path)? { return false }
+    check_not_record(t, db, path)?
+    mark_changed(mut t)
+    remove_key(mut t, mut tree, mut path) catch {
+        e => {
+            t.st.failed = true
+            fail e
+        },
+    }
+    store_tree(mut t, db, tree)
+    true
+}
+
+/// The main database's records of named databases are not plain data.
+priv fn check_not_record(t: ReadTxn, db: OrderedDb, path: Path) fails { Error } {
+    if db.slot != 0 { return }
+    let level: u64 = path.n - 1
+    let n = node(page(t, path.pg[level])?, path.ix[level])?
+    if (n.flags & (F_SUBDATA | F_DUPDATA)) == F_SUBDATA { fail .ReservedKey }
+}
+
+/// Removes the node `path` points at, with its overflow pages or duplicates.
+priv fn remove_key(mut t: ReadTxn, mut tree: Tree, mut path: Path) fails { Error } {
+    touch(mut t, mut tree, mut path)?
+    let level: u64 = path.n - 1
+    let p: [u8] = page(t, path.pg[level])?
+    let n = node(p, path.ix[level])?
+    let count: u64 = 1
+    if (n.flags & F_BIGDATA) != 0 {
+        let first: u64 = get_u64(node_data(p, n)?, 0)
+        let run: u64 = overflow_count(t, first)?
+        free_pages(mut t, first, run)
+        shrink(mut tree.overflow, run)
+    } else if (n.flags & F_DUPDATA) != 0 {
+        count = drop_dups(mut t, path.pg[level], path.ix[level])?
+    }
+    remove_at(mut t, mut tree, mut path, level)?
+    shrink(mut tree.entries, count)
+}
+
+/// Removes one value of `key`. False when the pair is not there.
+pub fn WriteTxn.delete_value<D: MultiHandle>(mut txn: WriteTxn, handle: D, key: [u8], value: [u8]) -> bool fails { Error } {
+    let multi: OrderedMultiDb = D.ordered_multi(handle)
+    delete_value(mut txn.read, multi.db, key, value)?
+}
+
+priv fn delete_value(mut t: ReadTxn, db: OrderedDb, key: [u8], value: [u8]) -> bool fails { Error } {
+    check_live(t)?
+    let tree: Tree = load_tree(mut t, db)?
+    let path: Path = empty_path()
+    if !descend(t, tree, db.cmp, key, mut path)? { return false }
+    check_not_record(t, db, path)?
+    let level: u64 = path.n - 1
+    let pg: u64 = path.pg[level]
+    let i: u64 = path.ix[level]
+    let n = node(page(t, pg)?, i)?
+    if (n.flags & F_DUPDATA) == 0 {
+        if !(compare(db.dcmp, node_value(t, pg, i)?, value) is .Equal) { return false }
+        mark_changed(mut t)
+        remove_key(mut t, mut tree, mut path) catch {
+            e => {
+                t.st.failed = true
+                fail e
+            },
+        }
+    } else {
+        if !has_dup(t, tree, db.dcmp, pg, i, value)? { return false }
+        mark_changed(mut t)
+        remove_dup(mut t, mut tree, db, mut path, value) catch {
+            e => {
+                t.st.failed = true
+                fail e
+            },
+        }
+    }
+    store_tree(mut t, db, tree)
+    true
+}
+
+/// Empties the database, freeing its pages. Clearing the main database also removes every named one.
+pub fn WriteTxn.clear<D: DbHandle>(mut txn: WriteTxn, handle: D) fails { Error } {
+    clear(mut txn.read, D.ordered(handle))?
+}
+
+priv fn clear(mut t: ReadTxn, db: OrderedDb) fails { Error } {
+    check_live(t)?
+    let tree: Tree = load_tree(mut t, db)?
+    mark_changed(mut t)
+    free_tree(mut t, mut tree) catch {
+        e => {
+            t.st.failed = true
+            fail e
+        },
+    }
+    store_tree(mut t, db, tree)
+    if db.slot == 0 {
+        for i in 1..t.st.dbs.len() { t.st.dbs[i] = DbState { loaded: false, dirty: false, tree: Tree {} } }
+    }
+}
+
+/// Empties a named database and removes it. The handle is then stale until the database is created
+/// again. The main database is only emptied.
+pub fn WriteTxn.remove_db<D: DbHandle>(mut txn: WriteTxn, handle: D) fails { Error } {
+    let db: OrderedDb = D.ordered(handle)
+    clear(mut txn.read, db)?
+    if db.slot != 0 { remove_record(mut txn.read, db.slot)? }
+}
+
+priv fn remove_record(mut t: ReadTxn, slot: u64) fails { Error } {
+    let name: str = db_name(t, slot)
+    let main: Tree = t.st.main
+    let path: Path = empty_path()
+    if descend(t, main, .Builtin(.Lexical), name, mut path)? {
+        remove_key(mut t, mut main, mut path) catch {
+            e => {
+                t.st.failed = true
+                fail e
+            },
+        }
+        t.st.main = main
+    }
+    t.st.dbs[slot] = DbState { loaded: false, dirty: false, tree: Tree {} }
+}

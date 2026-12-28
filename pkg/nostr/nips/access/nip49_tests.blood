@@ -1,0 +1,134 @@
+namespace nostr.nip49
+
+priv const CRYPTSEC: str = "ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p"
+priv const SECRET_KEY: str = "3501454135014541350145413501453fefb02227e449e57cf4d3a3ce05378683"
+
+priv fn password(text: str) -> std.crypto.Secret<Vec<u8>> { std.crypto.Secret.new(std.bytes.of_str(text)) }
+
+/// The hex of the key `k` decrypts to with `text`.
+priv fn opened(k: EncryptedKey, text: str) -> str fails { Error } {
+    let secret = password(text)
+    defer secret.wipe()
+    let keys = k.decrypt(secret)?
+    defer keys.wipe()
+    std.enc.hex_str(keys.expose_secret())
+}
+
+/// `SECRET_KEY` encrypted with fixed salt and nonce, at a cost a test can afford.
+priv fn sealed_with(text: str, security: KeySecurity) -> EncryptedKey fails { nostr.Error, Error } {
+    let secret = password(text)
+    defer secret.wipe()
+    let keys = nostr.Keys.parse(SECRET_KEY)?
+    defer keys.wipe()
+    seal(keys, secret, 4, security, [1; 16], [2; 24])?
+}
+
+priv fn refused(k: EncryptedKey, text: str) -> Option<Error> {
+    match try opened(k, text) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "the test vector of the NIP decrypts" {
+    let encrypted = EncryptedKey.from_bech32(CRYPTSEC)?
+    assert encrypted.log_n() == 16
+    assert opened(encrypted, "nostr")? == SECRET_KEY
+}
+
+test "the password is NFKC normalized" {
+    assert opened(sealed_with("nostr", .Weak)?, "\u{ff4e}\u{ff4f}\u{ff53}\u{ff54}\u{ff52}")? == SECRET_KEY
+    assert opened(sealed_with("\u{c5}\u{3a9}\u{1e69}", .Weak)?, "\u{212b}\u{2126}\u{1e9b}\u{323}")? == SECRET_KEY
+}
+
+test "decryption refuses a cost above the maximum" {
+    let bytes = EncryptedKey.from_bech32(CRYPTSEC)?.to_bytes()
+    bytes[1] = MAX_LOG_N + 1
+    assert refused(EncryptedKey.from_bytes(bytes)?, "nostr") == .Some(.CostTooHigh { log_n: 19, max: 18 })
+}
+
+test "a log_n scrypt cannot run is refused" {
+    let zero = EncryptedKey.from_bech32("ncryptsec1qgqqzqgpqyqszqgpqyqszqgpqyqszqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpq9md8xyk8lyjnz7yjp9s2l88f7rl3fxs6zgjm7qusecwq30jk6d85x2me2w8jjvgf9h4fsuekpt767qgfp6t8")?
+    assert refused(zero, "nostr") == .Some(.InvalidLogN { log_n: 0 })
+}
+
+test "a wrong password or altered key security fails authentication" {
+    let original = sealed_with("test", .Medium)?
+    assert refused(original, "tset") == .Some(.WrongPassword)
+    let bytes = original.to_bytes()
+    bytes[42] = 0
+    assert refused(EncryptedKey.from_bytes(bytes)?, "test") == .Some(.WrongPassword)
+}
+
+test "a password that is not UTF-8 is refused" {
+    let bytes: Vec<u8> = [0xff]
+    let secret = std.crypto.Secret.new(move bytes)
+    defer secret.wipe()
+    match try sealed_with("test", .Medium)?.decrypt(secret) {
+        .Ok(keys) => {
+            keys.wipe()
+            assert false
+        }
+        .Err(e) => assert e == .PasswordNotUtf8
+    }
+}
+
+test "an encrypted key is written as ncryptsec" {
+    let encrypted = EncryptedKey.from_bech32(CRYPTSEC)?
+    assert encrypted.to_bech32() == CRYPTSEC
+    assert std.json.encode(encrypted) == "\"$CRYPTSEC\""
+    assert std.json.decode<EncryptedKey>("\"$CRYPTSEC\"")? == encrypted
+    assert (try std.json.decode<EncryptedKey>("\"ncryptsec1qqqq\"")).is_err()
+}
+
+test "encrypting draws salt and nonce and keeps the chosen parameters" {
+    provide { std.sys.Host } {
+        let secret = password("test")
+        defer secret.wipe()
+        let keys = nostr.Keys.parse(SECRET_KEY)?
+        defer keys.wipe()
+        let first = encrypt(keys, secret, 4, .Medium)?
+        assert first.log_n() == 4 && first.security() == .Medium
+        assert opened(first, "test")? == SECRET_KEY
+        assert encrypt(keys, secret, 4, .Medium)?.to_bech32() != first.to_bech32()
+        let usual = encrypt(keys, secret)?
+        assert usual.log_n() == 16 && usual.security() == .Unknown
+        assert opened(usual, "test")? == SECRET_KEY
+    }
+}
+
+test "altered bytes are refused" {
+    let good = EncryptedKey.from_bech32(CRYPTSEC)?.to_bytes()
+    let version = good
+    version[0] = 1
+    assert (try EncryptedKey.from_bytes(version)) is .Err(.UnsupportedVersion { version: 1 })
+    let security = good
+    security[42] = 3
+    assert (try EncryptedKey.from_bytes(security)) is .Err(.UnknownKeySecurity { byte: 3 })
+    assert (try EncryptedKey.from_bytes(good[..90])) is .Err(.WrongLength { len: 90 })
+    assert (try EncryptedKey.from_bech32("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")) is .Err(.WrongPrefix)
+}
+
+test "nip19 does not take an ncryptsec" {
+    assert (try nostr.nip19.decode(CRYPTSEC)) is .Err(.WrongPrefix { .. })
+}
+
+/// Whether the key with the last byte `last` comes back from encryption under `text`.
+priv fn round_trips(last: u8, text: str) -> bool fails { nostr.Error, Error } {
+    let secret_key: [u8; 32] = [1; 32]
+    secret_key[31] = last
+    let keys = nostr.Keys.from_secret(mut secret_key)?
+    defer keys.wipe()
+    let secret = password(text)
+    defer secret.wipe()
+    opened(seal(keys, secret, 2, .Unknown, [3; 16], [4; 24])?, text)? == std.enc.hex_str(keys.expose_secret())
+}
+
+test "any key and password survive the round trip" {
+    verify.property(name: "nip49_round_trip", trials: 20) { mut t =>
+        let last = t.draw<u8>()
+        let text = t.utf8(24)
+        let held: Option<bool> = try round_trips(last, text)
+        held == .Some(true)
+    }
+}

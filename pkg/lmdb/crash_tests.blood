@@ -1,0 +1,102 @@
+// A torn or truncated newest meta page leaves the database at the commit before it.
+namespace lmdb;
+
+priv fn newest_index(data: [u8]) -> u64 {
+    if get_u64(data, 4096 + 144) > get_u64(data, 144) { 1 } else { 0 }
+}
+
+priv fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+priv fn expect_value(env: Env, key: str, want: str) needs { std.sys.Fs } fails { Error } {
+    assert read_one(env, "a", key)? == want
+}
+
+/// Commits three times, damages the last commit with `damage`, and checks that the second one is
+/// what opens, and that writing goes on from it.
+priv fn damaged(path: str, damage: fn(mut Vec<u8>, u64, u64) -> ())
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Error } {
+    let options: Options = Options { max_dbs: 4 }
+    let file: str = "$path/data.mdb"
+    with_env(path, options) { env =>
+        put_one(env, "a", "k", "one")?
+        put_one(env, "a", "k", "two")?
+    }?
+    let before: u64 = read_file(file)?.len()
+    with_env(path, options) { env =>
+        env.write { mut w =>
+            let db = w.as_read().open_db("a")?
+            w.put(db, "k", "three")?
+            w.put(db, "big", Vec.filled(20000, 9u8))?
+        }?
+    }?
+    let data: Vec<u8> = read_file(file)?
+    let at: u64 = newest_index(data) * 4096
+    damage(mut data, at, before)
+    std.sys.Fs.write(file, data)?
+    with_env(path, options) { env =>
+        expect_value(env, "k", "two")?
+        expect_value(env, "big", "-")?
+        assert env.info()?.last_txn == 2
+        put_one(env, "a", "k", "four")?
+        expect_value(env, "k", "four")?
+        check_committed(env)?
+    }?
+}
+
+priv fn zero(mut data: Vec<u8>, from: u64, to: u64) {
+    for i in from..to { data[i] = 0 }
+}
+
+priv fn garble_all(mut data: Vec<u8>, at: u64, _: u64) { zero(mut data, at, at + 4096) }
+
+/// Only the first half of the rewritten record reached the disk.
+priv fn tear_record(mut data: Vec<u8>, at: u64, _: u64) {
+    for i in at + 80..at + 152 { data[i] = 255 }
+}
+
+priv fn cut_and_tear(mut data: Vec<u8>, at: u64, before: u64) {
+    zero(mut data, at + 16, at + 152)
+    data.truncate(before)
+}
+
+priv fn case(damage: fn(mut Vec<u8>, u64, u64) -> ())
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Error } {
+    with_dir { path => damaged(path, damage)? }?
+}
+
+test "a zeroed newest meta page falls back to the older one" {
+    provide { std.sys.Host } { case(garble_all)? }
+}
+
+test "a half-written newest meta record falls back to the older one" {
+    provide { std.sys.Host } { case(tear_record)? }
+}
+
+test "a truncated file with a torn meta page opens the previous commit" {
+    provide { std.sys.Host } { case(cut_and_tear)? }
+}
+
+/// A meta page written by C's layout: a new file opens with both pages at transaction 0.
+priv fn fresh_cases(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    with_env(path, Options {}) { env => assert env.stat()?.entries == 0 }?
+    let data: Vec<u8> = read_file("$path/data.mdb")?
+    assert data.len() == 8192
+    for page in 0u64..2 {
+        let m: Meta = parse_meta(data[page * 4096..page * 4096 + META_BYTES])?
+        assert m.txnid == 0 && m.last_pg == 1 && m.mapsize == 10485760 && meta_page_size(m) == 4096
+        assert get_u64(data, page * 4096) == page
+    }
+    let lock: Vec<u8> = read_file("$path/lock.mdb")?
+    assert lock.len() == 8192
+    assert std.bytes.load_u32_le(lock, 0) == MAGIC && std.bytes.load_u32_le(lock, 4) == 0x2c2f6002
+    assert std.bytes.load_u32_le(lock, 40) == 144 && std.bytes.load_u32_le(lock, 80) == 144
+    std.sys.Fs.write("$path/data.mdb", Vec.filled(8192, 3u8))?
+    let garbage: Result<(), Error> = try with_env(path, Options {}) { env => let _ = env.stat()? }
+    assert garbage is .Err(.NotLmdb)
+}
+
+test "a new environment has C's file layout and garbage is refused" {
+    provide { std.sys.Host } { with_dir { path => fresh_cases(path)? }? }
+}

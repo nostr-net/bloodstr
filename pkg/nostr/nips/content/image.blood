@@ -1,0 +1,18 @@
+/// Picture sizes, as NIP-58 and NIP-94 tags write them.
+namespace nostr.image
+
+/// Width and height in pixels, written `<width>x<height>`.
+@derive(Copy, Eq, Ord, Hash)
+pub struct Dimensions {
+    pub width: u64
+    pub height: u64
+}
+
+pub fn Dimensions.parse(text: str) -> Dimensions fails { nostr.Error } {
+    let x = text.find("x") catch { _ => fail .InvalidNumber }
+    let width = std.num.parse_u64(text[..x]) catch { _ => fail nostr.Error.InvalidNumber }
+    let height = std.num.parse_u64(text[x + 1..]) catch { _ => fail nostr.Error.InvalidNumber }
+    Dimensions { width, height }
+}
+
+impl Show for Dimensions { fn show(x: Dimensions, mut s: str) { s.push("${x.width}x${x.height}") } }

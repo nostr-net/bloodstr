@@ -1,0 +1,117 @@
+namespace nostr.nip19
+
+priv const NPROFILE: str = "nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gppemhxue69uhhytnc9e3k7mf0qyt8wumn8ghj7er2vfshxtnnv9jxkc3wvdhk6tclr7lsh"
+priv const NEVENT: str = "nevent1qqsdhet4232flykq3048jzc9msmaa3hnxuesxy3lnc33vd0wt9xwk6szyqewrqnkx4zsaweutf739s0cu7et29zrntqs5elw70vlm8zudr3y24sqsgy"
+priv const TEST_AUTHOR: str = "32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245"
+priv const NOTE: str = "note1m99r7nwc0wdrkzldrqan96gklg5usqspq7z9696j6unf0ljnpxjspqfw99"
+priv const NOTE_ID: str = "d94a3f4dd87b9a3b0bed183b32e916fa29c8020107845d1752d72697fe5309a5"
+
+priv fn relay(url: str) -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse(url)? }
+priv fn key(hex: str) -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_hex(hex)? }
+
+test "a public key to bech32" {
+    assert key("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")?.to_bech32()
+        == "npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy"
+}
+
+test "a secret key to and from bech32" {
+    let keys = nostr.Keys.parse("9571a568a42b9e05646a349c783159b906b498119390df9a5a02667155128028")?
+    defer nostr.Keys.wipe(move keys)
+    let nsec = keys.to_bech32()
+    defer nsec.wipe()
+    assert nsec.expose_bytes() == std.bytes.of_str("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99").view_of()
+    let back = nostr.Keys.from_bech32("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")?
+    defer nostr.Keys.wipe(move back)
+    assert back.public_key() == keys.public_key()
+}
+
+test "the public key of an nprofile" {
+    assert nostr.PublicKey.from_bech32(NPROFILE)?.to_hex() == "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d"
+}
+
+test "an event id to a note" { assert nostr.EventId.from_hex(NOTE_ID)?.to_bech32() == NOTE }
+
+test "decode a note" { assert decode(NOTE)? == Entity.EventId(nostr.EventId.from_hex(NOTE_ID)?) }
+
+test "the event id of an nevent" {
+    assert nostr.EventId.from_bech32(NEVENT)?.to_hex() == "dbe57554549f92c08bea790b05dc37dec6f3373303123f9e231635ee594ceb6a"
+    assert nostr.EventId.parse(NEVENT)? == nostr.EventId.from_bech32(NEVENT)?
+}
+
+test "decode an nprofile" {
+    let entity = decode(NPROFILE)?
+    let expected = Profile {
+        pubkey: key("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")?,
+        relays: [relay("wss://r.x.com/")?, relay("wss://djbas.sadkb.com/")?],
+    }
+    assert entity == Entity.Profile(expected)
+    assert encode(entity)? == NPROFILE
+}
+
+test "an nevent round trip" {
+    let event = Event.from_bech32(NEVENT)?
+    assert event.author == .Some(key(TEST_AUTHOR)?) && event.kind.is_none()
+    assert event.to_bech32()? == NEVENT
+    let made = Event { id: nostr.EventId.from_hex(NOTE_ID)?, kind: .Some(.TextNote) }
+    assert Event.from_bech32(made.to_bech32()?)? == made
+}
+
+test "the order of the records of an nevent" {
+    let event = Event {
+        id: nostr.EventId.from_hex("47a103e826382c92930c4e4d70f72f1ec7fb667722cd0ffb02aac6d0e46fdadd")?,
+        author: .Some(key("3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d")?),
+        kind: .Some(.TextNote),
+        relays: [relay("wss://nos.lol")?],
+    }
+    assert event.to_bech32()? == "nevent1qqsy0ggraqnrstyjjvxyunts7uh3a3lmvemj9ng0lvp243ksu3ha4hgpp4mhxue69uhkummn9ekx7mqzyqalp33lewf5vdq847t6te0wvnags0gs0mu72kz8938tn24wlfze6qcyqqqqqqgkt35c8"
+}
+
+test "decode an naddr" {
+    let a = Address.from_bech32("naddr1qqxnzd3exgersv33xymnsve3qgs8suecw4luyht9ekff89x4uacneapk8r5dyk0gmn6uwwurf6u9rusrqsqqqa282m3gxt")?
+    assert a.address.pubkey == key("787338757fc25d65cd929394d5e7713cf43638e8d259e8dcf5c73b834eb851f2")?
+    assert a.address.kind == .LongFormTextNote
+    assert a.address.identifier == "1692282117831"
+}
+
+test "an nevent with a malformed public key drops it" { assert Event.from_bech32("nevent1qqsqye53g5jg5pzw87q6a3nstkf2wu7jph87nala2nvfyw5u3ewlhfspr9mhxue69uhkymmnw3ezumr9vd682unfveujumn9wspyqve5xasnyvehxqunqvryxyukydr9xsmn2d3jxgcn2wf5v5uxyerpxucrvct9x43nwwp4v3jnqwt9x5uk2dpkxq6kvwf3vycrxe35893ska2ytu")?.author.is_none() }
+
+test "oversized record values are refused" {
+    let long = "a".repeat(256)
+    let address = nostr.Address { kind: .LongFormTextNote, pubkey: key(TEST_AUTHOR)?, identifier: long }
+    assert (try address.to_bech32()) is .Err(e) && e == .TlvTooLong { len: 256 }
+    let url = "wss://relay.example.com/${"a".repeat(255)}"
+    let event = Event { id: nostr.EventId { bytes: [1; 32] }, relays: [relay(url)?] }
+    assert (try event.to_bech32()) is .Err(.TlvTooLong { .. })
+}
+
+test "a kind out of range is refused" {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, "")?
+    push_tlv(mut out, AUTHOR, key(TEST_AUTHOR)?.bytes)?
+    push_tlv(mut out, KIND, [0, 1, 0, 0])?
+    let encoded = write_bech32("naddr", out)?
+    assert (try Address.from_bech32(encoded)) is .Err(.InvalidTlv)
+}
+
+test "an entity of another kind is refused" {
+    assert (try Profile.from_bech32(NOTE)) is .Err(e) && e == .WrongPrefix { prefix: "note" }
+    assert (try decode("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")) is .Err(e) && e == .WrongPrefix { prefix: "nsec" }
+    assert (try nostr.PublicKey.from_bech32(NOTE)) is .Err(.WrongPrefix { .. })
+    assert (try decode("npub1")) is .Err(.Bech32 { .. })
+}
+
+test "every entity survives a round trip" {
+    let pubkey = key(TEST_AUTHOR)?
+    let id = nostr.EventId.from_hex(NOTE_ID)?
+    let relays: Vec<nostr.RelayUrl> = [relay("wss://nos.lol")?]
+    let entities: Vec<Entity> = [
+        .PublicKey(pubkey),
+        .Profile(Profile { pubkey, relays: relays.clone() }),
+        .EventId(id),
+        .Event(Event { id, author: .Some(pubkey), kind: .Some(.Repost), relays: relays.clone() }),
+        .Address(Address { address: nostr.Address { kind: .LongFormTextNote, pubkey, identifier: "雪" }, relays }),
+    ]
+    for entity in entities {
+        assert decode(encode(entity.clone())?)? == entity
+    }
+}

@@ -1,0 +1,737 @@
+/// The connection of one relay as a state machine without I/O: commands, messages and the passing
+/// of time go in; frames to write, replies and the wish for a connection come out. The driver
+/// (`driver.blood`) owns the socket. Times are nanoseconds of `std.sys.Clock`.
+namespace nostr.client
+
+/// Commands and unanswered requests of one relay beyond this are refused.
+priv const MAX_QUEUE: u64 = 4096
+
+/// The settings of a connection, from [[Config]].
+priv struct Settings {
+    connect_timeout: Option<u64>
+    publish_timeout: Option<u64>
+    fetch_timeout: Option<u64>
+    auth_timeout: u64
+    ping_interval: Option<u64>
+    sleep_after: Option<u64>
+    reconnect: Option<u64>
+    max_reconnect_delay: u64
+    limits: Limits
+    filter_check: FilterCheck
+    max_latency: Option<u64>
+    max_fetched_events: u64
+}
+
+priv fn nanoseconds(d: std.time.Duration) -> u64 { if d.ns > 0 { d.ns.to_u64() } else { 0 } }
+
+priv fn timeout_ns(d: Option<std.time.Duration>) -> Option<u64> {
+    match d { .Some(span) => .Some(nanoseconds(span)), .None => .None }
+}
+
+priv fn settings_of(config: Config, hosted: bool) -> Settings {
+    Settings {
+        connect_timeout: timeout_ns(config.connect_timeout),
+        publish_timeout: timeout_ns(config.publish_timeout),
+        fetch_timeout: timeout_ns(config.fetch_timeout),
+        auth_timeout: nanoseconds(config.auth_timeout),
+        // A browser's WebSocket sends no pings of its own.
+        ping_interval: if hosted { .None } else { timeout_ns(config.ping_interval) },
+        sleep_after: timeout_ns(config.sleep_after),
+        reconnect: timeout_ns(config.reconnect),
+        max_reconnect_delay: nanoseconds(config.max_reconnect_delay),
+        limits: config.limits,
+        filter_check: config.filter_check,
+        max_latency: timeout_ns(config.max_latency),
+        max_fetched_events: config.max_fetched_events,
+    }
+}
+
+/// What the handle tells a connection.
+priv enum Command {
+    Connect
+    Disconnect
+    Ban
+    Remove
+    /// Connect once, without retrying, and report to the ticket.
+    TryConnect { ticket: Ticket, deadline: u64 }
+    Publish { ticket: Ticket, event_id: nostr.EventId, frame: str }
+    Open { ticket: Ticket, id: str, filters: Vec<nostr.Filter>, mode: Mode }
+    Close { id: str }
+    /// The caller stopped waiting: events not sent yet are not sent.
+    Withdraw { ticket: Ticket }
+    /// `CLOSE` and `REQ` again, so that the stored events come once more.
+    Reissue { id: str }
+    /// A frame that only means something on the current connection (`NEG-MSG`).
+    Send { frame: str }
+    /// The answer of [[Admission.authenticate]] to the challenge of connection `epoch`.
+    Signed { epoch: u64, event: Option<nostr.Event> }
+    /// The dialer has a result; only wakes the task.
+    Dialed
+}
+
+/// What a request is for.
+priv enum Mode {
+    /// Stays open and is restored after reconnections.
+    Live
+    /// Ends at `EOSE`, or once more than `limit` events came.
+    Stored { limit: u64 }
+    /// NIP-45.
+    Count
+    /// NIP-77; `message` opens the reconciliation.
+    Sync { message: str, patience: u64 }
+}
+
+/// Where a request stands with NIP-42.
+priv enum Retry {
+    First
+    /// Refused as `auth-required`; sent again once authenticated.
+    Waiting { until: u64, message: str }
+    Retried
+}
+
+priv struct Request {
+    ticket: Ticket
+    id: str
+    filters: Vec<nostr.Filter>
+    /// Only with a filter check.
+    matchers: Vec<nostr.Filter.Matcher>
+    mode: Mode
+    eose: bool = false
+    /// Events since the last `REQ`, for the filter's `limit`.
+    received: u64 = 0
+    /// The events a fetch has taken.
+    accepted: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    /// The `NEG-MSG`s the relay may still send: one for each frame of the reconciliation.
+    expected: u64 = 0
+    /// The `REQ` is on its way on the current connection.
+    sent: bool = false
+    deadline: Option<u64> = .None
+    retry: Retry = .First
+}
+
+priv struct Publishing {
+    ticket: Ticket
+    event_id: nostr.EventId
+    frame: str
+    sent: bool = false
+    deadline: Option<u64> = .None
+    retry: Retry = .First
+}
+
+@derive(Copy)
+priv struct Ping {
+    nonce: u64
+    at: u64
+    answered: bool = false
+}
+
+priv struct Relay {
+    /// Names the relay in replies.
+    key: u64
+    url: nostr.RelayUrl
+    settings: Settings
+    status: Status = .Initialized
+    stats: Stats = Stats {}
+    /// The status or the statistics changed since the handle was told.
+    changed: bool = false
+    /// New statuses the watchers have not heard of.
+    changes: Vec<Status> = []
+    /// A connection is wanted.
+    wanted: bool = false
+    /// The wanted attempt is not retried, and is given up at `single_until`.
+    single: bool = false
+    single_until: u64 = 0
+    /// Set while a connection is being made.
+    dialing: Option<u64> = .None
+    /// Raised to give up the current connection or attempt.
+    epoch: u64 = 0
+    retry_at: u64 = 0
+    backoff: Option<schedule.Driver> = .None
+    /// Callers of [[Client.try_connect]].
+    connecting: Vec<Ticket> = []
+    frames: std.VecDeque<str> = std.VecDeque.new()
+    requests: Vec<Request> = []
+    publishing: Vec<Publishing> = []
+    /// The challenge to sign next; a new one replaces the previous one (NIP-42).
+    challenge: Option<str> = .None
+    /// The challenge being signed.
+    signing: Option<str> = .None
+    /// The `AUTH` event waiting for its `OK`, and until when.
+    awaiting: Option<(nostr.EventId, u64)> = .None
+    authenticated: bool = false
+    /// Admission stays anonymous on this connection.
+    anonymous: bool = false
+    ping: Option<Ping> = .None
+    ping_at: u64 = 0
+    ping_due: Option<u64> = .None
+    latency_total: u64 = 0
+    latency_count: u64 = 0
+    used_at: u64 = 0
+    woke_at: u64 = 0
+    /// The last connection failure, so that retries do not repeat it in the log.
+    failure: str = ""
+    replies: Vec<(Ticket, Reply)> = []
+}
+
+priv fn new_relay(key: u64, url: nostr.RelayUrl, move settings: Settings) -> Relay {
+    let backoff = backoff_of(settings)
+    Relay { key, url: url.clone(), settings: move settings, backoff: move backoff }
+}
+
+/// Exponential backoff from `reconnect`, capped, with a fifth of jitter either way.
+priv fn backoff_of(settings: Settings) -> Option<schedule.Driver> {
+    let .Some(first) = settings.reconnect else { return .None }
+    let exponential = schedule.exponential(first)
+    let capped = exponential.capped(std.num.max(settings.max_reconnect_delay, first)) catch { schedule.Error { .. } => return .None }
+    let jittered = capped.jittered(.Range { min_bps: 8000, max_bps: 12_000 }) catch { schedule.Error { .. } => return .None }
+    .Some(schedule.Driver.new(move jittered))
+}
+
+priv fn set_status(mut r: Relay, status: Status) needs { std.Log } {
+    if r.status == status { return }
+    r.status = status
+    r.changed = true
+    r.changes.push(status)
+    if std.Log.enabled(.Info, LOG) {
+        let url = "${r.url}"
+        let name = "$status"
+        std.Log.log(.Info, LOG, "Relay status changed.", [.Str("url", url), .Str("status", name)])
+    }
+}
+
+/// A record about the relay with a detail.
+priv fn log_relay(level: std.log.Level, url: nostr.RelayUrl, message: str, detail: str = "") needs { std.Log } {
+    if !std.Log.enabled(level, LOG) { return }
+    let address = "$url"
+    if detail.is_empty() {
+        std.Log.log(level, LOG, message, [.Str("url", address)])
+    } else {
+        std.Log.log(level, LOG, message, [.Str("url", address), .Str("detail", detail)])
+    }
+}
+
+priv fn is_connected(r: Relay) -> bool { r.status == .Connected }
+
+/// Whether the relay has mostly failed to connect so far, so that requests do not wait for it.
+priv fn is_flaky(r: Relay, now: u64) -> bool {
+    if r.stats.attempts <= 1 || r.stats.connections * 10 >= r.stats.attempts * 9 { return false }
+    r.woke_at == 0 || r.woke_at.saturating_add(r.settings.connect_timeout ?? 0) < now
+}
+
+/// Why a request cannot be taken now.
+priv fn refusal_now(r: Relay, now: u64) -> Option<nostr.Relays.Refusal> {
+    let detail: str = match r.status {
+        .Banned => "banned"
+        .Removed => "removed"
+        .Stopped => "disconnected"
+        .Initialized => "not connected"
+        .Connecting | .Disconnected => {
+            if !is_flaky(r, now) { return .None }
+            if r.failure.is_empty() { "not connected" } else { r.failure.clone() }
+        }
+        .Connected | .Sleeping => {
+            let .Some(max) = r.settings.max_latency else { return .None }
+            let .Some(latency) = r.stats.latency else { return .None }
+            if nanoseconds(latency) <= max { return .None }
+            "the latency is above the limit"
+        }
+    }
+    .Some(.Unreachable { detail })
+}
+
+/// Why nothing should wait up to `patience` for the relay: the last attempt to connect failed and
+/// the next one comes too late.
+priv fn out_of_reach(r: Relay, now: u64, patience: Option<u64>) -> Option<nostr.Relays.Refusal> {
+    let .Some(limit) = patience else { return .None }
+    if r.status != .Disconnected || r.retry_at < now.saturating_add(limit) { return .None }
+    .Some(unanswered(r, false))
+}
+
+/// Why something waiting for the relay got no answer.
+priv fn unanswered(r: Relay, sent: bool) -> nostr.Relays.Refusal {
+    if sent { return .TimedOut }
+    .Unreachable { detail: if r.failure.is_empty() { "not connected" } else { r.failure.clone() } }
+}
+
+/// Notes a request: a sleeping relay wakes up.
+priv fn use_relay(mut r: Relay, now: u64) needs { std.Log } {
+    r.used_at = now
+    if r.status != .Sleeping { return }
+    r.woke_at = now
+    r.wanted = true
+    r.single = false
+    r.retry_at = now
+    set_status(mut r, .Connecting)
+}
+
+priv fn queue_frame(mut r: Relay, move frame: str) { r.frames.push_back(move frame) }
+
+priv fn request_frame(q: Request) -> str {
+    let out: str = ""
+    match q.mode {
+        .Sync { message } => {
+            out = std.json.encode(nostr.ClientMessage.NegOpen {
+                subscription_id: nostr.SubscriptionId.new(q.id), filter: q.filters[0].clone(), initial_message: message.clone()
+            })
+        }
+        .Count => out = std.json.encode(nostr.ClientMessage.Count { subscription_id: nostr.SubscriptionId.new(q.id), filter: q.filters[0].clone() })
+        .Live | .Stored { .. } => {
+            out = std.json.encode(nostr.ClientMessage.Req {
+                subscription_id: nostr.SubscriptionId.new(q.id), filters: [filter.clone() for filter in q.filters]
+            })
+        }
+    }
+    out
+}
+
+priv fn close_frame(q: Request) -> str {
+    let id = nostr.SubscriptionId.new(q.id)
+    match q.mode {
+        .Sync { .. } => std.json.encode(nostr.ClientMessage.NegClose(move id))
+        _ => std.json.encode(nostr.ClientMessage.Close(move id))
+    }
+}
+
+/// Sends the `REQ` of a request on the current connection.
+priv fn send_request(mut r: Relay, index: u64) {
+    let frame = request_frame(r.requests[index])
+    r.requests[index].sent = true
+    r.requests[index].eose = false
+    r.requests[index].received = 0
+    r.requests[index].expected = 1
+    queue_frame(mut r, move frame)
+}
+
+priv fn send_publishing(mut r: Relay, index: u64) {
+    r.publishing[index].sent = true
+    let frame = r.publishing[index].frame.clone()
+    queue_frame(mut r, move frame)
+}
+
+priv fn find_request(r: Relay, id: str) -> Option<u64> {
+    for i in 0..r.requests.len() {
+        if r.requests[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reply(mut r: Relay, ticket: Ticket, move answer: Reply) { r.replies.push((ticket, move answer)) }
+
+/// Ends the request at `index`, telling its owner why.
+priv fn end_request(mut r: Relay, index: u64, move refusal: Option<nostr.Relays.Refusal>, complete: bool = false) {
+    let .Ok(q) = try r.requests.remove(index) else { return }
+    let key = r.key
+    reply(mut r, q.ticket, .Ended { from: key, request: q.id.clone(), refusal: move refusal, complete })
+}
+
+priv fn end_publishing(mut r: Relay, index: u64, move refusal: Option<nostr.Relays.Refusal>) {
+    let .Ok(p) = try r.publishing.remove(index) else { return }
+    let key = r.key
+    reply(mut r, p.ticket, .Ok { from: key, event_id: p.event_id, refusal: move refusal })
+}
+
+/// Why a request ends with its connection: what the relay refused until authentication stays
+/// refused, what was sent may have been acted on, and the rest never left.
+priv fn cut_off(retry: Retry, sent: bool, detail: str) -> nostr.Relays.Refusal {
+    match retry {
+        .Waiting { message, .. } => nostr.Relays.Refusal.rejected(message)
+        .First | .Retried => if sent { .ConnectionLost { detail: detail.clone() } } else { .Unreachable { detail: detail.clone() } }
+    }
+}
+
+/// Fails everything that does not outlive a connection.
+priv fn fail_requests(mut r: Relay, detail: str, live_too: bool) {
+    while r.publishing.len() > 0 {
+        let why = cut_off(r.publishing[0].retry, r.publishing[0].sent, detail)
+        end_publishing(mut r, 0, .Some(move why))
+    }
+    let i: u64 = 0
+    while i < r.requests.len() {
+        if live_too || !(r.requests[i].mode is .Live) {
+            let why = cut_off(r.requests[i].retry, r.requests[i].sent, detail)
+            end_request(mut r, i, .Some(move why))
+        } else {
+            i += 1
+        }
+    }
+}
+
+/// Forgets what belongs to one connection.
+priv fn reset_connection(mut r: Relay) {
+    r.epoch += 1
+    r.dialing = .None
+    r.frames.clear()
+    r.challenge = .None
+    r.signing = .None
+    r.awaiting = .None
+    r.authenticated = false
+    r.anonymous = false
+    r.ping = .None
+    r.ping_due = .None
+    for i in 0..r.requests.len() {
+        r.requests[i].sent = false
+        r.requests[i].eose = false
+        // The next connection authenticates anew.
+        r.requests[i].retry = .First
+    }
+}
+
+priv fn settle_attempts(mut r: Relay, failure: Option<str>) {
+    let key = r.key
+    for i in 0..r.connecting.len() {
+        let why: Option<str> = match failure { .Some(text) => .Some(text.clone()), .None => .None }
+        reply(mut r, r.connecting[i], .Connection { from: key, failure: move why })
+    }
+    r.connecting.clear()
+}
+
+/// The connection ends by the client's own will.
+priv fn stop(mut r: Relay, status: Status, detail: str) needs { std.Log } {
+    fail_requests(mut r, detail, status is .Banned | .Removed)
+    reset_connection(mut r)
+    r.wanted = false
+    set_status(mut r, status)
+    settle_attempts(mut r, .Some(detail.clone()))
+    if status == .Stopped { tell_unavailable(mut r) }
+}
+
+/// Live subscriptions stop waiting for stored events of a relay that cannot be reached.
+priv fn tell_unavailable(mut r: Relay) {
+    let key = r.key
+    for i in 0..r.requests.len() {
+        if r.requests[i].mode is .Live && !r.requests[i].eose { reply(mut r, r.requests[i].ticket, .Unavailable { from: key }) }
+    }
+}
+
+/// A connection attempt failed or a connection was lost.
+priv fn lost(mut r: Relay, detail: str, now: u64, entropy: u64) needs { std.Log } {
+    if !r.wanted { return }
+    if r.failure != detail {
+        r.failure = detail.clone()
+        log_relay(.Error, r.url, "Connection failed.", detail)
+    }
+    fail_requests(mut r, detail, false)
+    reset_connection(mut r)
+    let retry: Option<u64> = if r.single { .None } else { next_delay(mut r, now, entropy) }
+    match retry {
+        .Some(delay) => {
+            r.retry_at = now.saturating_add(delay)
+            set_status(mut r, .Disconnected)
+        }
+        .None => {
+            r.wanted = false
+            set_status(mut r, .Stopped)
+        }
+    }
+    settle_attempts(mut r, .Some(detail.clone()))
+    tell_unavailable(mut r)
+}
+
+priv fn next_delay(mut r: Relay, now: u64, entropy: u64) -> Option<u64> {
+    if r.backoff is .None { return .None }
+    let driver: Option<schedule.Driver> = std.mem.replace(mut r.backoff, .None)
+    let delay: Option<u64> = .None
+    if move driver is .Some(d) {
+        let running = d
+        if running.step(now, entropy, .None) is .Continue { delay_ns, .. } { delay = .Some(delay_ns) }
+        r.backoff = .Some(move running)
+    }
+    delay
+}
+
+/// Admission does not let the relay connect: nothing is retried.
+priv fn refused(mut r: Relay) needs { std.Log } {
+    r.single = true
+    lost(mut r, "refused by the admission policy", 0, 0)
+}
+
+/// Whether the driver should start a connection attempt now.
+priv fn wants_dial(r: Relay, now: u64) -> bool {
+    r.wanted && r.dialing is .None && r.status != .Connected && now >= r.retry_at
+}
+
+/// An attempt starts; answers when it has to be given up.
+priv fn dial_started(mut r: Relay, now: u64) -> Option<u64> needs { std.Log } {
+    r.stats.attempts += 1
+    r.changed = true
+    let deadline: Option<u64> = if r.single {
+        .Some(r.single_until)
+    } else if r.settings.connect_timeout is .Some(limit) {
+        .Some(now.saturating_add(limit))
+    } else {
+        .None
+    }
+    r.dialing = .Some(deadline ?? std.u64.MAX)
+    set_status(mut r, .Connecting)
+    deadline
+}
+
+/// The connection is open: authentication comes with the relay's challenge; subscriptions and
+/// unsent events go out in the order they were made.
+priv fn connected(mut r: Relay, now: u64, at: nostr.Timestamp) needs { std.Log } {
+    r.dialing = .None
+    r.single = false
+    r.failure = ""
+    r.stats.connections += 1
+    r.stats.connected_at = .Some(at)
+    r.changed = true
+    r.used_at = now
+    r.ping_at = now
+    if r.backoff is .Some(_) { reset_backoff(mut r) }
+    set_status(mut r, .Connected)
+    settle_attempts(mut r, .None)
+    for i in 0..r.requests.len() { send_request(mut r, i) }
+    for i in 0..r.publishing.len() { send_publishing(mut r, i) }
+}
+
+priv fn reset_backoff(mut r: Relay) {
+    let driver: Option<schedule.Driver> = std.mem.replace(mut r.backoff, .None)
+    if move driver is .Some(d) {
+        let running = d
+        running.reset()
+        r.backoff = .Some(move running)
+    }
+}
+
+/// What a command does. `now` is the time it arrives.
+priv fn apply(mut r: Relay, move command: Command, now: u64) needs { std.Log } {
+    match move command {
+        .Connect => {
+            if r.status is .Banned | .Removed { return }
+            r.single = false
+            if r.status == .Connected || r.dialing is .Some(_) {
+                r.wanted = true
+                return
+            }
+            r.wanted = true
+            r.retry_at = now
+            set_status(mut r, .Connecting)
+        }
+        .Disconnect => {
+            if r.status is .Banned | .Removed | .Stopped { return }
+            stop(mut r, .Stopped, "disconnected")
+        }
+        .Ban => if r.status != .Removed { stop(mut r, .Banned, "banned") }
+        .Remove => stop(mut r, .Removed, "removed")
+        .TryConnect { ticket, deadline } => try_connect(mut r, ticket, deadline, now)
+        .Publish { ticket, event_id, frame } => publish(mut r, ticket, event_id, move frame, now)
+        .Open { ticket, id, filters, mode } => open_request(mut r, ticket, move id, move filters, move mode, now)
+        .Close { id } => close_request(mut r, id)
+        .Withdraw { ticket } => r.publishing.retain { p => p.ticket != ticket }
+        .Reissue { id } => {
+            if find_request(r, id) is .Some(i) && r.status == .Connected && r.requests[i].mode is .Live && r.requests[i].sent {
+                queue_frame(mut r, close_frame(r.requests[i]))
+                send_request(mut r, i)
+            }
+        }
+        .Send { frame } => if r.status == .Connected {
+            for i in 0..r.requests.len() {
+                if r.requests[i].mode is .Sync { .. } && frame.contains(r.requests[i].id) { r.requests[i].expected += 1 }
+            }
+            queue_frame(mut r, move frame)
+        }
+        .Signed { epoch, event } => if epoch == r.epoch { signed(mut r, move event, now) }
+        .Dialed => {}
+    }
+}
+
+priv fn try_connect(mut r: Relay, ticket: Ticket, deadline: u64, now: u64) needs { std.Log } {
+    let key = r.key
+    let failure: Option<str> = match r.status {
+        .Banned => .Some("banned")
+        .Removed => .Some("removed")
+        .Connected => .None
+        _ => {
+            r.connecting.push(ticket)
+            if !r.wanted {
+                r.wanted = true
+                r.single = true
+                // A single attempt ends when its caller stops waiting.
+                r.single_until = deadline
+                r.retry_at = now
+                set_status(mut r, .Connecting)
+            }
+            return
+        }
+    }
+    reply(mut r, ticket, .Connection { from: key, failure: move failure })
+}
+
+priv fn publish(mut r: Relay, ticket: Ticket, event_id: nostr.EventId, move frame: str, now: u64) needs { std.Log } {
+    use_relay(mut r, now)
+    let refusal: Option<nostr.Relays.Refusal> = if r.publishing.len() >= MAX_QUEUE {
+        .Some(.Unreachable { detail: "too many unanswered events" })
+    } else if refusal_now(r, now) is .Some(why) {
+        .Some(why.clone())
+    } else {
+        out_of_reach(r, now, r.settings.publish_timeout)
+    }
+    if refusal is .Some(_) {
+        let key = r.key
+        reply(mut r, ticket, .Ok { from: key, event_id, refusal: move refusal })
+        return
+    }
+    let deadline = deadline_after(now, r.settings.publish_timeout)
+    r.publishing.push(Publishing { ticket, event_id, frame: move frame, deadline })
+    if r.status == .Connected { send_publishing(mut r, r.publishing.len() - 1) }
+}
+
+priv fn deadline_after(now: u64, timeout: Option<u64>) -> Option<u64> {
+    match timeout { .Some(limit) => .Some(now.saturating_add(limit)), .None => .None }
+}
+
+/// The matchers of a filter check; NIP-50 `search` is left to the relay.
+priv fn matchers_of(filters: [nostr.Filter]) -> Vec<nostr.Filter.Matcher> {
+    let out: Vec<nostr.Filter.Matcher> = []
+    for filter in filters {
+        let checked = filter.clone()
+        checked.search = .None
+        out.push(checked.matcher())
+    }
+    out
+}
+
+priv fn open_request(mut r: Relay, ticket: Ticket, move id: str, move filters: Vec<nostr.Filter>, move mode: Mode, now: u64) needs { std.Log } {
+    use_relay(mut r, now)
+    let live = mode is .Live
+    let refusal: Option<nostr.Relays.Refusal> = if r.requests.len() >= MAX_QUEUE {
+        .Some(.Unreachable { detail: "too many open requests" })
+    } else if live && !(r.status is .Banned | .Removed) {
+        // A subscription waits for the relay, however long it takes.
+        .None
+    } else if refusal_now(r, now) is .Some(why) {
+        .Some(why.clone())
+    } else {
+        let patience: Option<u64> = match mode {
+            .Stored { .. } | .Count => r.settings.fetch_timeout
+            .Sync { patience, .. } => .Some(patience)
+            .Live => .None
+        }
+        out_of_reach(r, now, patience)
+    }
+    if refusal is .Some(_) {
+        let key = r.key
+        reply(mut r, ticket, .Ended { from: key, request: move id, refusal: move refusal })
+        return
+    }
+    let timed = mode is .Stored { .. } | .Count
+    let checked = r.settings.filter_check != .Trust && mode is .Live | .Stored { .. }
+    let matchers: Vec<nostr.Filter.Matcher> = if checked { matchers_of(filters.view_of()) } else { [] }
+    let deadline: Option<u64> = if timed { deadline_after(now, r.settings.fetch_timeout) } else { .None }
+    r.requests.push(Request { ticket, id: move id, filters: move filters, matchers: move matchers, mode: move mode, deadline })
+    if r.status == .Connected {
+        send_request(mut r, r.requests.len() - 1)
+    } else if live && (r.status is .Stopped | .Disconnected | .Initialized || !r.failure.is_empty()) {
+        let key = r.key
+        reply(mut r, ticket, .Unavailable { from: key })
+    }
+}
+
+priv fn close_request(mut r: Relay, id: str) {
+    let .Some(i) = find_request(r, id) else { return }
+    if r.requests[i].sent && !(r.requests[i].mode is .Count) { queue_frame(mut r, close_frame(r.requests[i])) }
+    r.requests.retain { q => q.id != id }
+}
+
+/// When [[overdue]] has something to say: while an authentication is waited for, its deadline
+/// replaces the request's own.
+priv fn due(retry: Retry, deadline: Option<u64>) -> u64 {
+    match retry {
+        .Waiting { until, .. } => until
+        .First | .Retried => deadline ?? std.u64.MAX
+    }
+}
+
+/// The next instant at which [[tick]] has something to do.
+priv fn next_deadline(r: Relay, now: u64) -> Option<u64> {
+    let next: u64 = std.u64.MAX
+    for p in r.publishing { next = std.num.min(next, due(p.retry, p.deadline)) }
+    for q in r.requests { next = std.num.min(next, due(q.retry, q.deadline)) }
+    if r.awaiting is .Some((_, until)) { next = std.num.min(next, until) }
+    if r.status == .Connected {
+        if r.settings.ping_interval is .Some(_) { next = std.num.min(next, r.ping_at) }
+        if r.requests.len() == 0 && r.publishing.len() == 0 && r.settings.sleep_after is .Some(idle) {
+            next = std.num.min(next, r.used_at.saturating_add(idle))
+        }
+    } else if r.dialing is .Some(limit) {
+        next = std.num.min(next, limit)
+    } else if r.wanted {
+        next = std.num.min(next, if r.single { now } else { r.retry_at })
+    }
+    if next == std.u64.MAX { .None } else { .Some(next) }
+}
+
+/// Runs the timers that are due at `now`. `entropy` feeds the ping nonce and the backoff jitter.
+priv fn tick(mut r: Relay, now: u64, entropy: u64) needs { std.Log } {
+    expire(mut r, now)
+    if r.awaiting is .Some((_, until)) && now >= until {
+        r.awaiting = .None
+        authentication_failed(mut r, "the relay did not answer the authentication")
+    }
+    if r.dialing is .Some(limit) && now >= limit {
+        lost(mut r, "the connection attempt timed out", now, entropy)
+        return
+    }
+    if r.status != .Connected { return }
+    if r.settings.ping_interval is .Some(interval) && now >= r.ping_at {
+        if r.ping is .Some(ping) && !ping.answered {
+            lost(mut r, "the relay did not answer a ping", now, entropy)
+            return
+        }
+        r.ping = .Some(Ping { nonce: entropy, at: now })
+        r.ping_due = .Some(entropy)
+        r.ping_at = now.saturating_add(interval)
+    }
+    if r.settings.sleep_after is .Some(idle) && r.requests.len() == 0 && r.publishing.len() == 0 && now >= r.used_at.saturating_add(idle) {
+        reset_connection(mut r)
+        r.wanted = false
+        set_status(mut r, .Sleeping)
+    }
+}
+
+/// Gives up the requests and events whose time is over.
+priv fn expire(mut r: Relay, now: u64) {
+    let i: u64 = 0
+    while i < r.publishing.len() {
+        let over: Option<nostr.Relays.Refusal> = overdue(r, r.publishing[i].retry, r.publishing[i].sent, r.publishing[i].deadline, now)
+        if over is .Some(_) { end_publishing(mut r, i, move over) } else { i += 1 }
+    }
+    let j: u64 = 0
+    while j < r.requests.len() {
+        let over: Option<nostr.Relays.Refusal> = overdue(r, r.requests[j].retry, r.requests[j].sent, r.requests[j].deadline, now)
+        if over is .Some(_) {
+            if r.requests[j].sent && r.requests[j].mode is .Stored { .. } { queue_frame(mut r, close_frame(r.requests[j])) }
+            end_request(mut r, j, move over)
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// The refusal of a request whose time is over at `now`: the relay's own words while it waited
+/// for an authentication.
+priv fn overdue(r: Relay, retry: Retry, sent: bool, deadline: Option<u64>, now: u64) -> Option<nostr.Relays.Refusal> {
+    match retry {
+        .Waiting { until, message } => if now >= until { .Some(nostr.Relays.Refusal.rejected(message)) } else { .None }
+        .First | .Retried => if deadline is .Some(at) && now >= at { .Some(unanswered(r, sent)) } else { .None }
+    }
+}
+
+/// The answer of the relay to a ping.
+priv fn pong(mut r: Relay, payload: [u8], now: u64, entropy: u64) needs { std.Log } {
+    if r.settings.ping_interval is .None { return }
+    let .Some(ping) = r.ping else { return }
+    if payload.len() != 8 || std.bytes.load_u64_be(payload, 0) != ping.nonce {
+        lost(mut r, "the relay answered a ping with other data", now, entropy)
+        return
+    }
+    if ping.answered { return }
+    r.ping = .Some(Ping { nonce: ping.nonce, at: ping.at, answered: true })
+    r.latency_total += now.saturating_sub(ping.at)
+    r.latency_count += 1
+    // One measurement says little.
+    if r.latency_count >= 3 {
+        r.stats.latency = .Some(std.time.nanos(r.latency_total / r.latency_count))
+        r.changed = true
+    }
+}

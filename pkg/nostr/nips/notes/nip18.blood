@@ -1,0 +1,80 @@
+/// NIP-18: reposts and quotes.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/18.md>
+namespace nostr.nip18
+
+/// A `q` tag: an event or an address the content cites. The kind of a pointer is not written.
+@derive(Eq, Hash, Show)
+pub enum Quote {
+    /// `["q", id, relay?, author?]`
+    Event(nostr.nip19.Event)
+    /// `["q", address, relay?]`
+    Address(nostr.nip19.Address)
+}
+
+pub fn Quote.parse(tag: nostr.Tag) -> Quote fails { nostr.Error } {
+    if tag.name() != "q" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    if (try nostr.EventId.from_hex(tag.field(1)?)) is .Ok(_) { return .Event(nostr.internal.event_pointer(tag, 3)?) }
+    .Address(nostr.internal.address_pointer(tag)?)
+}
+
+impl nostr.ToTag for Quote {
+    fn write_tag(x: Quote, mut w: nostr.Tag.Writer) {
+        match x {
+            .Event(event) => nostr.nip01.write_event_tag(mut w, "q", event.id, nostr.internal.first_relay(event.relays), event.author)
+            .Address(at) => nostr.nip01.write_address_tag(mut w, "q", at.address, nostr.internal.first_relay(at.relays))
+        }
+    }
+}
+
+/// A repost of `event`: kind 6 for a text note, kind 16 for anything else. The event is embedded in
+/// the content unless it is protected (NIP-70).
+pub fn repost(event: nostr.Event, relay: Option<nostr.RelayUrl> = .None) -> nostr.Draft {
+    let note = event.kind == .TextNote
+    let draft = nostr.Draft { kind: if note { .Repost } else { .GenericRepost } }
+    if !event.is_protected() { draft.content = std.json.encode(event) }
+    if !note && event.address() is .Some(address) { draft.tags.push(address) }
+    draft.tags.push(nostr.nip01.Tag.Event { id: event.id, relay: relay.clone(), author: .None })
+    draft.tags.push(event.pubkey)
+    if !note {
+        let number = "${event.kind}"
+        draft.tags.push_row(["k", number])
+    }
+    draft
+}
+
+/// What a repost says about the event it repeats.
+@derive(Eq, Show)
+pub struct Repost {
+    /// Its kind is absent when a generic repost names none.
+    pub event: nostr.nip19.Event
+    /// Present for a replaceable or addressable event: without it, one version is meant.
+    pub address: Option<nostr.Address> = .None
+    /// The event as the content holds it. Nothing about it is checked: call [[nostr.Event.verify]]
+    /// and compare its ID with `event.id`.
+    pub embedded: Option<nostr.Event> = .None
+}
+
+pub fn Repost.parse(event: nostr.Event) -> Repost fails { nostr.Error, std.json.Bad } {
+    let note = event.kind == .Repost
+    if !note && event.kind != .GenericRepost { fail nostr.Error.WrongKind { expected: .Repost, found: event.kind } }
+    let .Some(cited) = event.tags.find("e") else { fail nostr.Error.MissingTag { name: "e" } }
+    let target = nostr.internal.event_pointer(cited, 4)?
+    let authors = event.tags.public_keys()
+    if !authors.is_empty() { target.author = .Some(authors[0]) }
+    target.kind = if note { .Some(.TextNote) } else { kind_of(event.tags) }
+    let address: Option<nostr.Address> = .None
+    let addresses = event.tags.addresses()
+    if !addresses.is_empty() { address = .Some(addresses[0].clone()) }
+    let embedded: Option<nostr.Event> = .None
+    if !event.content.is_empty() {
+        let inner: nostr.Event = std.json.decode(event.content)?
+        embedded = .Some(inner)
+    }
+    Repost { event: target, address, embedded }
+}
+
+priv fn kind_of(tags: nostr.Tags) -> Option<nostr.Kind> {
+    let value = tags.value("k")?
+    (try nostr.Kind.parse(value)).ok()
+}

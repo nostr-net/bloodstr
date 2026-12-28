@@ -1,0 +1,160 @@
+// A filter compiled for matching. Lists are sorted and indexed by a table over the top bits
+// of a 64-bit prefix, so that a lookup looks at about one entry however long the list is,
+// and at no more than a binary search does when the keys are made to share their prefix.
+namespace nostr
+
+/// A [[Filter]] ready to test events; `limit` plays no part.
+pub struct Filter.Matcher {
+    priv ids: Option<Keys32>
+    priv authors: Option<Keys32>
+    /// Sorted.
+    priv kinds: Option<Vec<u16>>
+    priv tags: Vec<TagQuery>
+    priv since: Option<Timestamp>
+    priv until: Option<Timestamp>
+    priv search: Option<str>
+}
+
+/// Where the entries of each value of the top bits start.
+priv struct Buckets {
+    starts: Vec<u32>
+    shift: u64
+}
+
+/// A set of 32-byte keys. They are sorted, so their first 8 bytes, big-endian, are too.
+priv struct Keys32 {
+    keys: Vec<[u8; 32]>
+    buckets: Buckets
+}
+
+/// A set of strings, sorted by hash.
+priv struct Words {
+    words: Vec<(u64, str)>
+    buckets: Buckets
+}
+
+priv struct TagQuery {
+    name: TagLetter
+    values: Words
+}
+
+/// An index for `len` entries; `prefix(i)` must not decrease with `i`.
+priv fn buckets(len: u64, prefix: (u64) -> u64) -> Buckets {
+    let bits: u64 = 1
+    while (1 << bits) < len { bits += 1 }
+    let shift = 64 - bits
+    let starts: Vec<u32> = Vec.with_capacity((1 << bits) + 1)
+    let at: u64 = 0
+    for bucket in 0..(1 << bits) + 1 {
+        while at < len && (prefix(at) >> shift) < bucket { at += 1 }
+        starts.push(at.to_u32())
+    }
+    Buckets { starts, shift }
+}
+
+priv fn keys32(move keys: Vec<[u8; 32]>) -> Keys32 {
+    keys.sort_by { a, b => std.slice.cmp(a, b) }
+    let index = buckets(keys.len()) { i => std.bytes.load_u64_be(keys[i], 0) }
+    Keys32 { keys, buckets: index }
+}
+
+priv fn Keys32.contains(set: Keys32, key: [u8; 32]) -> bool {
+    let bucket = std.bytes.load_u64_be(key, 0) >> set.buckets.shift
+    let lo = set.buckets.starts[bucket].to_u64()
+    let hi = set.buckets.starts[bucket + 1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match std.slice.cmp(set.keys[mid], key) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return true
+        }
+    }
+    false
+}
+
+priv fn words(values: [str]) -> Words {
+    let words: Vec<(u64, str)> = [(std.hash.mix64(Hash.hash(value)), value.clone()) for value in values]
+    words.sort_by { a, b => a.0.cmp(b.0).then(std.text.cmp(a.1, b.1)) }
+    let index = buckets(words.len()) { i => words[i].0 }
+    Words { words, buckets: index }
+}
+
+priv fn Words.contains(set: Words, word: str) -> bool {
+    let hash = std.hash.mix64(Hash.hash(word))
+    let bucket = hash >> set.buckets.shift
+    let lo = set.buckets.starts[bucket].to_u64()
+    let hi = set.buckets.starts[bucket + 1].to_u64()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        match set.words[mid].0.cmp(hash).then(std.text.cmp(set.words[mid].1, word)) {
+            .Less => lo = mid + 1
+            .Greater => hi = mid
+            .Equal => return true
+        }
+    }
+    false
+}
+
+/// Compiles the filter; do it once and test many events.
+pub fn Filter.matcher(f: Filter) -> Filter.Matcher {
+    let ids: Option<Keys32> = match f.ids { .Some(ids) => .Some(keys32([id.bytes for id in ids])), .None => .None }
+    let authors: Option<Keys32> = match f.authors { .Some(authors) => .Some(keys32([a.bytes for a in authors])), .None => .None }
+    let kinds: Option<Vec<u16>> = match f.kinds {
+        .Some(kinds) => {
+            let numbers = [k.to_u16() for k in kinds]
+            numbers.sort()
+            .Some(numbers)
+        }
+        .None => .None
+    }
+    let tags: Vec<TagQuery> = []
+    f.tags.for_each { name, values => tags.push(TagQuery { name, values: words(values.view_of()) }) }
+    Filter.Matcher { ids, authors, kinds, tags, since: f.since, until: f.until, search: f.search.clone() }
+}
+
+priv fn has_kind(kinds: [u16], kind: u16) -> bool {
+    let lo: u64 = 0
+    let hi = kinds.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if kinds[mid] == kind { return true }
+        if kinds[mid] < kind { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Whether every queried tag has a tag of the event with one of its values.
+priv fn tags_match(queries: [TagQuery], tags: Tags) -> bool {
+    if queries.is_empty() { return true }
+    let missing = queries.len()
+    // One bit per query already satisfied; there are at most 52 letters.
+    let done: u64 = 0
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        let .Some(letter) = tag.letter() else { continue }
+        let .Some(value) = tag.value() else { continue }
+        for q in 0..queries.len() {
+            if queries[q].name != letter { continue }
+            if (done >> q) & 1 == 0 && queries[q].values.contains(value) {
+                done |= 1 << q
+                missing -= 1
+                if missing == 0 { return true }
+            }
+            break
+        }
+    }
+    false
+}
+
+/// Whether the event passes the filter.
+pub fn Filter.Matcher.matches(m: Filter.Matcher, event: Event) -> bool {
+    if m.ids is .Some(ids) && !ids.contains(event.id.bytes) { return false }
+    if m.authors is .Some(authors) && !authors.contains(event.pubkey.bytes) { return false }
+    if m.kinds is .Some(kinds) && !has_kind(kinds.view_of(), event.kind.to_u16()) { return false }
+    if m.since is .Some(since) && event.created_at < since { return false }
+    if m.until is .Some(until) && event.created_at > until { return false }
+    if !tags_match(m.tags.view_of(), event.tags) { return false }
+    if m.search is .Some(text) { return (try std.text.find_fold_from(event.content, text, 0)) is .Ok(_) }
+    true
+}

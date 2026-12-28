@@ -1,0 +1,69 @@
+namespace nostr
+
+/// What an author writes. Its JSON is what NIP-07 and NIP-46 call an event to sign; they
+/// need `created_at` to be set.
+@derive(Eq, Show, std.Json)
+pub struct Draft {
+    pub kind: Kind
+    pub content: str = ""
+    pub tags: Tags = Tags.new()
+    /// The current time when absent.
+    @std.Json(omit_empty)
+    pub created_at: Option<Timestamp> = .None
+}
+
+/// Signs the draft as the owner of `keys`.
+pub fn Draft.sign(move d: Draft, keys: Keys) -> Event needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let rumor = unsigned(move d, keys.public_key())
+    let sig = keys.sign(rumor.id.bytes)?
+    signed(move rumor, sig)
+}
+
+/// The unsigned event of `author`, with its ID.
+pub fn Draft.to_rumor(d: Draft, author: PublicKey) -> Rumor needs { std.sys.Clock } { unsigned(d.clone(), author) }
+
+priv fn unsigned(move d: Draft, author: PublicKey) -> Rumor needs { std.sys.Clock } {
+    let created_at = match d.created_at { .Some(at) => at, .None => Timestamp.now() }
+    let id = EventId.compute(author, created_at, d.kind, d.tags, d.content)
+    Rumor { id, pubkey: author, created_at, kind: d.kind, tags: move d.tags, content: move d.content }
+}
+
+priv fn signed(move r: Rumor, sig: Signature) -> Event {
+    Event { id: r.id, pubkey: r.pubkey, created_at: r.created_at, kind: r.kind, tags: move r.tags, content: move r.content, sig }
+}
+
+/// NIP-59's unsigned event. `id` is the hash of the other fields: decoding computes a missing
+/// one and refuses a wrong one.
+@derive(Eq, Hash, Show)
+pub struct Rumor {
+    pub id: EventId
+    /// Author.
+    pub pubkey: PublicKey
+    pub created_at: Timestamp
+    pub kind: Kind
+    pub tags: Tags
+    pub content: str
+}
+
+impl std.Json for Rumor {
+    fn to_json(x: Rumor, mut out: [u8], mut at: u64) {
+        put_bytes(mut out, mut at, b"{\"id\":")
+        put_hex(mut out, mut at, x.id.bytes)
+        put_fields(x.pubkey, x.created_at, x.kind, x.tags, x.content, mut out, mut at)
+        put_bytes(mut out, mut at, b"}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Rumor fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Rumor fails { std.json.Bad } {
+        let start = at
+        let f = read_event_fields(bytes, mut at)?
+        let pubkey = f.pubkey ?? fail json_missing("pubkey")
+        let created_at = f.created_at ?? fail json_missing("created_at")
+        let kind = f.kind ?? fail json_missing("kind")
+        let tags = move f.tags ?? fail json_missing("tags")
+        let content = move f.content ?? fail json_missing("content")
+        let id = EventId.compute(pubkey, created_at, kind, tags, content)
+        if f.id is .Some(given) { if given != id { fail json_expected(start, "an event with the ID of its fields") } }
+        Rumor { id, pubkey, created_at, kind, tags, content }
+    }
+    fn absent() -> Rumor fails { std.json.Bad } { fail json_missing("a rumor") }
+}

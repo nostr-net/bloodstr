@@ -1,0 +1,179 @@
+// `blossom:` URIs (BUD-10).
+namespace nostr.blossom
+
+/// A blob by its hash, with hints on where to find it. `Show` writes the `blossom:` URI.
+@derive(Eq)
+pub struct Uri {
+    pub sha256: nostr.Sha256Hash
+    /// File extension without the dot, not empty.
+    pub extension: str = "bin"
+    /// Server hints (`xs`): domains or URLs.
+    pub servers: Vec<str> = []
+    /// Author hints (`as`): their server lists (BUD-03) may lead to the blob.
+    pub authors: Vec<nostr.PublicKey> = []
+    /// Bytes (`sz`), never 0.
+    pub size: Option<u64> = .None
+}
+
+@derive(Copy, Eq)
+pub enum Uri.Error {
+    /// Not a `blossom:` URI.
+    MissingScheme
+    MissingExtension
+    InvalidHash
+    /// `sz` is not a positive number.
+    InvalidSize
+    /// `as` is not a public key.
+    InvalidAuthor
+    /// A broken percent escape.
+    InvalidQuery
+}
+
+impl Show for Uri.Error {
+    fn show(x: Uri.Error, mut s: str) {
+        s.push(match x {
+            .MissingScheme => "not a `blossom:` URI"
+            .MissingExtension => "the URI has no file extension"
+            .InvalidHash => "the URI has no SHA-256 hash"
+            .InvalidSize => "the size in the URI is not a positive number"
+            .InvalidAuthor => "an author in the URI is not a public key"
+            .InvalidQuery => "the query of the URI is malformed"
+        })
+    }
+}
+
+/// Parses `blossom:<sha256>.<extension>[?xs=..&as=..&sz=..]`; other parameters are ignored.
+pub fn Uri.parse(text: str) -> Uri fails { Uri.Error } {
+    if !text.starts_with("blossom:") { fail .MissingScheme }
+    // As in any URL, a `#` ends the query.
+    let end = text.find("#") ?? text.len()
+    let body: view str = text[8..end]
+    let mark = body.find("?") ?? body.len()
+    let path: view str = body[..mark]
+    let dot = path.find(".") catch { _ => fail Uri.Error.MissingExtension }
+    if dot + 1 == path.len() { fail .MissingExtension }
+    let sha256 = nostr.Sha256Hash.from_hex(path[..dot]) catch { _ => fail Uri.Error.InvalidHash }
+    let uri = Uri { sha256, extension: path[dot + 1..].clone() }
+    if mark == body.len() { return uri }
+    let query: view str = body[mark + 1..]
+    let at: u64 = 0
+    loop {
+        let param = std.url.next_param(query, mut at) catch {
+            std.NotFound { .. } => return uri
+            std.Malformed { .. } => fail Uri.Error.InvalidQuery
+        }
+        match param.key {
+            "xs" => uri.servers.push(param.value.clone())
+            "as" => uri.authors.push(nostr.PublicKey.parse(param.value) catch { _ => fail Uri.Error.InvalidAuthor })
+            "sz" => {
+                let size = std.num.parse_u64(param.value) catch { _ => fail Uri.Error.InvalidSize }
+                if size == 0 { fail .InvalidSize }
+                uri.size = .Some(size)
+            }
+            _ => ()
+        }
+    }
+}
+
+impl Show for Uri {
+    fn show(x: Uri, mut s: str) {
+        s.push("blossom:${x.sha256}.${x.extension}")
+        let separator = "?"
+        for server in x.servers {
+            s.push(separator)
+            s.push("xs=")
+            std.url.encode_form(mut s, server)
+            separator = "&"
+        }
+        for author in x.authors {
+            s.push(separator)
+            s.push("as=${author.to_hex()}")
+            separator = "&"
+        }
+        if x.size is .Some(size) {
+            s.push(separator)
+            s.push("sz=$size")
+        }
+    }
+}
+
+/// The URLs to try, in BUD-10's order: the URI's server hints, then the authors' servers, then the
+/// fallbacks, without immediate repeats. A hint without a scheme is tried over HTTPS, then HTTP.
+pub fn Uri.candidates(uri: Uri, author_servers: [nostr.Url], fallback_servers: [nostr.Url] = []) -> Vec<nostr.Url> {
+    let name = "${uri.sha256}."
+    std.url.encode_component(mut name, uri.extension)
+    let path = "/$name"
+    let candidates: Vec<nostr.Url> = []
+    for hint in uri.servers {
+        if hint.contains("://") {
+            let .Ok(server) = try nostr.Url.parse(hint) else { continue }
+            match server.query() {
+                .Some(query) => {
+                    let reference = "$path?$query"
+                    add_candidate(mut candidates, resolve(server, reference))
+                }
+                .None => add_candidate(mut candidates, resolve(server, path))
+            }
+        } else {
+            for scheme in ["https", "http"] {
+                let text = "$scheme://$hint/$name"
+                if (try nostr.Url.parse(text)) is .Ok(url) { add_candidate(mut candidates, .Some(move url)) }
+            }
+        }
+    }
+    for server in author_servers { add_candidate(mut candidates, resolve(server, path)) }
+    for server in fallback_servers { add_candidate(mut candidates, resolve(server, path)) }
+    candidates
+}
+
+priv fn resolve(server: nostr.Url, reference: str) -> Option<nostr.Url> {
+    match try std.url.resolve(server.as_str(), reference) {
+        .Ok(parts) => .Some(nostr.Url { parts: move parts })
+        .Err(_) => .None
+    }
+}
+
+/// Appends the candidate unless it repeats the last one.
+priv fn add_candidate(mut candidates: Vec<nostr.Url>, move candidate: Option<nostr.Url>) {
+    let .Some(url) = move candidate else { return }
+    if !candidates.is_empty() && candidates[candidates.len() - 1] == url { return }
+    candidates.push(move url)
+}
+
+/// Downloads the blob from the first of [[Uri.candidates]] that serves it with the right hash and
+/// size. Nothing is authorized, and a redirect may lead anywhere as long as the URL keeps the hash.
+pub fn Uri.download(uri: Uri, author_servers: [nostr.Url], fallback_servers: [nostr.Url] = [], options: Options = .{}) -> Vec<u8>
+    needs { http.Client } fails { Error } {
+    let failures: Vec<Error> = []
+    for candidate in uri.candidates(author_servers, fallback_servers) {
+        match try fetch(uri, candidate, options) {
+            .Ok(data) => return data
+            .Err(e) => failures.push(move e)
+        }
+    }
+    fail .Unresolved { failures }
+}
+
+priv fn fetch(uri: Uri, url: nostr.Url, options: Options) -> Vec<u8> needs { http.Client } fails { Error } {
+    let hex = uri.sha256.to_hex()
+    let req = http.ClientRequest { method: .Get, url: url.as_str().to_owned(), timeout: options.timeout, max_response_bytes: std.u64.MAX }
+    let followed: u64 = 0
+    loop {
+        let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+        defer http.Client.close_body_quiet(move body)
+        if http.is_redirect(status) && headers.contains("Location") {
+            if followed == MAX_REDIRECTS { fail .TooManyRedirects }
+            followed += 1
+            req.url = redirect_target(req.url, headers)?.href()
+            continue
+        }
+        if status < 200 || status >= 300 { fail refusal(status, headers) }
+        if !req.url.contains(hex) { fail .RedirectWithoutHash { url: req.url.clone() } }
+        let data = read_body(mut body, uri.size ?? std.u64.MAX)?
+        if uri.size is .Some(size) {
+            if data.len() != size { fail .SizeMismatch { expected: size, len: data.len() } }
+        }
+        if nostr.Sha256Hash.digest(data.view_of()) != uri.sha256 { fail .HashMismatch { expected: uri.sha256 } }
+        return data
+    }
+}

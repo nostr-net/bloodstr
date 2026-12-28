@@ -1,0 +1,224 @@
+namespace nostr.nip34
+
+priv const OWNER: str = "68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272"
+priv const REPOSITORY: str = "30617:68d81165918100b7da43fc28f7d1fc12554466e1115886b9e7bb326f65ec4272:rust-nostr"
+priv const CURRENT: str = "b1fa697b5cd42fbb6ec9fef9009609200387e0b4"
+priv const PARENT: str = "c88d901b42ff8389330d6d5d4044cf1d196696f3"
+priv const ROOT: str = "59429cfc6cb35b0a1ddace73b5a5c5ed57b8f5ca"
+priv const EVENT: str = "70b09cb6f4f6b2b8c3d2b6f0bbf8f4f6ca1d9c1df4d5f85f0dbb2a7a9c7c4f21"
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+priv fn repository() -> nostr.Address fails { nostr.Error } { nostr.Address.parse(REPOSITORY)? }
+
+priv fn commit(hex: str) -> nostr.Sha1Hash fails { nostr.Error } { nostr.Sha1Hash.from_hex(hex)? }
+
+test "a repository announcement" {
+    let announced = Repository {
+        identifier: "test",
+        name: .Some("Test nostr repository"),
+        description: .Some("Long desc"),
+        clone_urls: [nostr.Url.parse("https://github.com/nostrdevkit/nostr.git")?],
+        relays: [nostr.RelayUrl.parse("wss://example.com")?, nostr.RelayUrl.parse("wss://example.org")?],
+        euc: .Some(commit("aa231c4c6a5777dc89b42207b499891a344add5c")?),
+        maintainers: [nostr.PublicKey.from_hex(OWNER)?],
+    }
+    let draft = announced.to_draft()
+    assert draft.kind == .GitRepoAnnouncement
+    assert draft.content == ""
+    assert draft.tags == nostr.Tags.from_rows([
+        ["d", "test"],
+        ["name", "Test nostr repository"],
+        ["description", "Long desc"],
+        ["clone", "https://github.com/nostrdevkit/nostr.git"],
+        ["relays", "wss://example.com", "wss://example.org"],
+        ["r", "aa231c4c6a5777dc89b42207b499891a344add5c", "euc"],
+        ["maintainers", OWNER],
+    ])?
+    assert Repository.parse(event_of(draft))? == announced
+}
+
+test "values of an announcement that do not parse are skipped" {
+    let tags = nostr.Tags.from_rows([["d", "x"], ["web"], ["clone", "no url"], ["maintainers", "abc"], ["r", ROOT], ["r", "z", "euc"]])?
+    let parsed = Repository.parse(event_of(nostr.Draft { kind: .GitRepoAnnouncement, tags }))?
+    assert parsed == Repository { identifier: "x" }
+    assert (try Repository.parse(event_of(nostr.Draft { kind: .GitRepoAnnouncement }))) is .Err(.MissingTag { .. })
+}
+
+test "the state of a repository" {
+    let state = State { identifier: "test", head: .Some("main"), branches: [Ref { name: "main", commit: commit(ROOT)? }], tags: [Ref { name: "v1", commit: commit(PARENT)? }] }
+    let draft = state.to_draft()
+    assert draft.kind == .RepoState
+    assert draft.tags == nostr.Tags.from_rows([["d", "test"], ["refs/heads/main", ROOT], ["refs/tags/v1", PARENT], ["HEAD", "ref: refs/heads/main"]])?
+    assert State.parse(event_of(draft))? == state
+}
+
+test "a branch named like a ref keeps its whole name" {
+    let state = State { identifier: "test", branches: [Ref { name: "refs/heads/main", commit: commit(ROOT)? }] }
+    assert State.parse(event_of(state.to_draft()))? == state
+}
+
+test "an issue" {
+    let issue = Issue { repository: repository()?, content: "My issue content", subject: .Some("My issue subject"), labels: ["bug"] }
+    let draft = issue.to_draft()
+    assert draft.kind == .GitIssue
+    assert draft.content == "My issue content"
+    assert draft.tags == nostr.Tags.from_rows([["a", REPOSITORY], ["p", OWNER], ["subject", "My issue subject"], ["t", "bug"]])?
+    assert Issue.parse(event_of(draft))? == issue
+}
+
+test "a patch" {
+    let patch = Patch {
+        repository: repository()?,
+        content: "<patch>",
+        euc: .Some(commit(ROOT)?),
+        commit: .Some(Patch.Commit {
+            id: commit(CURRENT)?,
+            parent: commit(PARENT)?,
+            committer: Patch.Committer { name: .Some("Yuki Kishimoto"), email: .Some("yukikishimoto@protonmail.com"), time: nostr.Timestamp.from_secs(1739794763) },
+        }),
+        labels: ["root"],
+    }
+    let draft = patch.to_draft()
+    assert draft.kind == .GitPatch
+    assert draft.content == "<patch>"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["a", REPOSITORY],
+        ["p", OWNER],
+        ["r", ROOT],
+        ["r", CURRENT],
+        ["commit", CURRENT],
+        ["parent-commit", PARENT],
+        ["commit-pgp-sig", ""],
+        ["committer", "Yuki Kishimoto", "yukikishimoto@protonmail.com", "1739794763", "0"],
+        ["t", "root"],
+    ])?
+    assert Patch.parse(event_of(draft))? == patch
+}
+
+test "a cover letter is a patch labelled cover-letter" {
+    let text = cover_letter(commit(ROOT)?, 2, "t", "d")
+    assert text == "From 59429cfc6cb35b0a1ddace73b5a5c5ed57b8f5ca Mon Sep 17 00:00:00 2001\nSubject: [PATCH 0/2] t\n\nd"
+    let letter = Patch { repository: repository()?, content: text, euc: .Some(commit(ROOT)?), labels: ["cover-letter", "root"] }
+    let draft = letter.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([["a", REPOSITORY], ["p", OWNER], ["r", ROOT], ["t", "cover-letter"], ["t", "root"]])?
+    assert Patch.parse(event_of(draft))? == letter
+}
+
+test "the committer offset is a signed 32-bit number" {
+    for offset in ["0", "+60", "-90", "2147483647", "-2147483648", "", "-", "+", "-+1", "1.5", "2147483648", "-2147483649"] {
+        let tags = nostr.Tags.from_rows([
+            ["a", REPOSITORY], ["commit", CURRENT], ["parent-commit", PARENT], ["committer", "n", "e", "1", offset.clone()],
+        ])?
+        let parsed = Patch.parse(event_of(nostr.Draft { kind: .GitPatch, tags }))?
+        let valid = offset == "0" || offset == "+60" || offset == "-90" || offset == "2147483647" || offset == "-2147483648"
+        assert parsed.commit.is_some() == valid
+    }
+}
+
+test "a pull request" {
+    let request = PullRequest {
+        repository: repository()?,
+        content: "Please merge",
+        commit: commit(CURRENT)?,
+        clone_urls: [nostr.Url.parse("https://github.com/nostrdevkit/nostr.git")?],
+        euc: .Some(commit(ROOT)?),
+        subject: .Some("Feature"),
+        labels: ["enhancement"],
+        branch: .Some("feature"),
+        root_patch: .Some(nostr.EventId.from_hex(EVENT)?),
+        merge_base: .Some(commit(PARENT)?),
+    }
+    let draft = request.to_draft()
+    assert draft.kind == .GitPullRequest
+    assert draft.tags == nostr.Tags.from_rows([
+        ["a", REPOSITORY], ["p", OWNER], ["r", ROOT], ["subject", "Feature"], ["t", "enhancement"], ["c", CURRENT],
+        ["clone", "https://github.com/nostrdevkit/nostr.git"], ["branch-name", "feature"], ["e", EVENT], ["merge-base", PARENT],
+    ])?
+    assert PullRequest.parse(event_of(draft))? == request
+}
+
+test "a pull request update" {
+    let update = PullRequest.Update {
+        repository: repository()?,
+        pull_request: nostr.EventId.from_hex(EVENT)?,
+        author: nostr.PublicKey.from_hex(OWNER)?,
+        commit: commit(CURRENT)?,
+        clone_urls: [nostr.Url.parse("https://github.com/nostrdevkit/nostr.git")?],
+        merge_base: .Some(commit(PARENT)?),
+    }
+    let draft = update.to_draft()
+    assert draft.kind == .GitPullRequestUpdate
+    assert draft.content == ""
+    assert draft.tags == nostr.Tags.from_rows([
+        ["a", REPOSITORY], ["p", OWNER], ["E", EVENT], ["P", OWNER], ["c", CURRENT],
+        ["clone", "https://github.com/nostrdevkit/nostr.git"], ["merge-base", PARENT],
+    ])?
+    assert PullRequest.Update.parse(event_of(draft))? == update
+}
+
+test "a status of merged patches" {
+    let status = Status {
+        state: .Applied,
+        root: nostr.EventId.from_hex(EVENT)?,
+        content: "done",
+        revision: .Some(nostr.EventId { bytes: [2; 32] }),
+        people: [nostr.PublicKey.from_hex(OWNER)?],
+        repository: .Some(repository()?),
+        euc: .Some(commit(ROOT)?),
+        merge_commit: .Some(commit(PARENT)?),
+        applied_as: [commit(CURRENT)?, commit(PARENT)?],
+    }
+    let draft = status.to_draft()
+    assert draft.kind == .GitStatusApplied
+    assert draft.tags == nostr.Tags.from_rows([
+        ["e", EVENT, "", "root"], ["e", "0202020202020202020202020202020202020202020202020202020202020202", "", "reply"], ["p", OWNER],
+        ["a", REPOSITORY], ["r", ROOT], ["merge-commit", PARENT], ["r", PARENT], ["applied-as-commits", CURRENT, PARENT],
+        ["r", CURRENT], ["r", PARENT],
+    ])?
+    assert Status.parse(event_of(draft))? == status
+    let bare = Status { state: .Draft, root: nostr.EventId.from_hex(EVENT)?, merge_commit: .Some(commit(PARENT)?) }
+    assert Status.parse(event_of(bare.to_draft()))? == bare
+    assert (try Status.parse(event_of(nostr.Draft { kind: .GitStatusOpen }))) is .Err(.MissingTag { .. })
+}
+
+test "a grasp list keeps the order of its servers" {
+    let preferred: Vec<nostr.RelayUrl> = [nostr.RelayUrl.parse("wss://a.example.com")?, nostr.RelayUrl.parse("wss://b.example.com")?]
+    let draft = grasp_list(preferred)
+    assert draft.kind == .GitUserGraspList
+    assert draft.tags == nostr.Tags.from_rows([["g", "wss://a.example.com"], ["g", "wss://b.example.com"]])?
+    assert grasp_servers(event_of(draft))? == preferred
+}
+
+test "any patch survives the round trip" {
+    let words = ["", "a", "Yuki Kishimoto", "cover-letter"]
+    let address = repository()?
+    let hashes = [commit(ROOT)?, commit(CURRENT)?, commit(PARENT)?]
+    verify.property(name: "nip34_patch_round_trip", trials: 200) { mut t =>
+        let patch = Patch { repository: address.clone(), content: words[t.pick(4)].clone() }
+        if t.pick(2) == 1 { patch.euc = .Some(hashes[0]) }
+        if t.pick(2) == 1 {
+            let committer = Patch.Committer { time: nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000)), offset_minutes: t.uint_span(0, 1440).to_i32() - 720 }
+            if t.pick(2) == 1 { committer.name = .Some(words[1 + t.pick(3)].clone()) }
+            if t.pick(2) == 1 { committer.email = .Some(words[1 + t.pick(3)].clone()) }
+            let change = Patch.Commit { id: hashes[1], parent: hashes[2], committer }
+            if t.pick(2) == 1 { change.pgp_signature = .Some(words[1 + t.pick(3)].clone()) }
+            patch.commit = .Some(change)
+        }
+        for _ in 0..t.uint_span(0, 3) { patch.labels.push(words[t.pick(2)].clone()) }
+        match try Patch.parse(event_of(patch.to_draft())) {
+            .Ok(back) => back == patch
+            .Err(_) => false
+        }
+    }
+}

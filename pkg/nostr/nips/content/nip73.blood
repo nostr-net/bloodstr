@@ -1,0 +1,255 @@
+/// NIP-73: IDs of content outside of Nostr, in `i` and `k` tags.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/73.md>
+namespace nostr.nip73
+
+priv const HASHTAG: str = "#"
+priv const GEOHASH: str = "geo:"
+priv const OSM_NODE: str = "osm:node:"
+priv const OSM_WAY: str = "osm:way:"
+priv const OSM_RELATION: str = "osm:relation:"
+priv const COUNTRY: str = "iso3166:"
+priv const BOOK: str = "isbn:"
+priv const PODCAST_FEED: str = "podcast:guid:"
+priv const PODCAST_EPISODE: str = "podcast:item:guid:"
+priv const PODCAST_PUBLISHER: str = "podcast:publisher:guid:"
+priv const MOVIE: str = "isan:"
+priv const PAPER: str = "doi:"
+priv const TRANSACTION: str = ":tx:"
+priv const ADDRESS: str = ":address:"
+
+/// The ID of something outside of Nostr. `Show` writes the form an `i` tag holds.
+@derive(Eq, Hash)
+pub enum ExternalId {
+    Url(nostr.Url)
+    Hashtag(str)
+    Geohash(str)
+    OsmNode(str)
+    OsmWay(str)
+    OsmRelation(str)
+    /// An ISO 3166 country or subdivision code.
+    Country(str)
+    /// An ISBN without hyphens.
+    Book(str)
+    PodcastFeed(str)
+    PodcastEpisode(str)
+    PodcastPublisher(str)
+    /// An ISAN without the version part.
+    Movie(str)
+    /// A DOI.
+    Paper(str)
+    /// The chain ID is a number.
+    BlockchainTransaction { chain: str, chain_id: Option<str> = .None, hash: str }
+    BlockchainAddress { chain: str, chain_id: Option<str> = .None, address: str }
+}
+
+/// What has no known prefix must be a URL.
+pub fn ExternalId.parse(text: str) -> ExternalId fails { nostr.Error } {
+    if after(text, HASHTAG) is .Some(v) { return .Hashtag(v.to_owned()) }
+    if after(text, GEOHASH) is .Some(v) { return .Geohash(v.to_owned()) }
+    if after(text, OSM_NODE) is .Some(v) { return .OsmNode(v.to_owned()) }
+    if after(text, OSM_WAY) is .Some(v) { return .OsmWay(v.to_owned()) }
+    if after(text, OSM_RELATION) is .Some(v) { return .OsmRelation(v.to_owned()) }
+    if after(text, COUNTRY) is .Some(v) { return .Country(v.to_owned()) }
+    if after(text, BOOK) is .Some(v) { return .Book(v.to_owned()) }
+    if after(text, PODCAST_FEED) is .Some(v) { return .PodcastFeed(v.to_owned()) }
+    if after(text, PODCAST_EPISODE) is .Some(v) { return .PodcastEpisode(v.to_owned()) }
+    if after(text, PODCAST_PUBLISHER) is .Some(v) { return .PodcastPublisher(v.to_owned()) }
+    if after(text, MOVIE) is .Some(v) { return .Movie(v.to_owned()) }
+    if after(text, PAPER) is .Some(v) { return .Paper(v.to_owned()) }
+    if on_chain(text, TRANSACTION) is .Some(found) {
+        let (chain, chain_id, hash) = found
+        return .BlockchainTransaction { chain, chain_id, hash }
+    }
+    if on_chain(text, ADDRESS) is .Some(found) {
+        let (chain, chain_id, address) = found
+        return .BlockchainAddress { chain, chain_id, address }
+    }
+    let url = nostr.Url.parse(text) catch { _ => fail nostr.Error.InvalidTag { name: "i" } }
+    .Url(url)
+}
+
+priv fn after(text: str, prefix: str) -> Option<view str> from { text } {
+    if text.starts_with(prefix) { .Some(text[prefix.len()..]) } else { .None }
+}
+
+/// `<chain>[:<chain ID>]<separator><value>`; a URL, whose head has a `/`, is none.
+priv fn on_chain(text: str, separator: str) -> Option<(str, Option<str>, str)> {
+    let at = (try text.find(separator)).ok()?
+    let head: view str = text[..at]
+    if head.contains("/") { return .None }
+    let colon: Option<u64> = (try head.find(":")).ok()
+    let end = colon ?? head.len()
+    if end == 0 { return .None }
+    let chain: view str = head[..end]
+    let chain_id: Option<str> = match colon {
+        .Some(from) if from + 1 < head.len() => {
+            let id: view str = head[from + 1..]
+            .Some(id.to_owned())
+        }
+        _ => .None
+    }
+    let value: view str = text[at + separator.len()..]
+    .Some((chain.to_owned(), chain_id, value.to_owned()))
+}
+
+priv fn push_prefixed(mut s: str, prefix: str, value: str) {
+    s.push(prefix)
+    s.push(value)
+}
+
+priv fn push_on_chain(mut s: str, chain: str, chain_id: Option<str>, separator: str, value: str) {
+    s.push(chain)
+    if chain_id is .Some(id) {
+        s.push(":")
+        s.push(id)
+    }
+    push_prefixed(mut s, separator, value)
+}
+
+impl Show for ExternalId {
+    fn show(x: ExternalId, mut s: str) {
+        match x {
+            .Url(url) => s.push(url.as_str())
+            .Hashtag(value) => push_prefixed(mut s, HASHTAG, value)
+            .Geohash(value) => push_prefixed(mut s, GEOHASH, value)
+            .OsmNode(value) => push_prefixed(mut s, OSM_NODE, value)
+            .OsmWay(value) => push_prefixed(mut s, OSM_WAY, value)
+            .OsmRelation(value) => push_prefixed(mut s, OSM_RELATION, value)
+            .Country(value) => push_prefixed(mut s, COUNTRY, value)
+            .Book(value) => push_prefixed(mut s, BOOK, value)
+            .PodcastFeed(value) => push_prefixed(mut s, PODCAST_FEED, value)
+            .PodcastEpisode(value) => push_prefixed(mut s, PODCAST_EPISODE, value)
+            .PodcastPublisher(value) => push_prefixed(mut s, PODCAST_PUBLISHER, value)
+            .Movie(value) => push_prefixed(mut s, MOVIE, value)
+            .Paper(value) => push_prefixed(mut s, PAPER, value)
+            .BlockchainTransaction { chain, chain_id, hash } => push_on_chain(mut s, chain, chain_id, TRANSACTION, hash)
+            .BlockchainAddress { chain, chain_id, address } => push_on_chain(mut s, chain, chain_id, ADDRESS, address)
+        }
+    }
+}
+
+/// The class of an external ID, as a `k` tag names it.
+@derive(Eq, Hash)
+pub enum Kind {
+    Url
+    Hashtag
+    Geohash
+    Osm
+    Country
+    Book
+    PodcastFeed
+    PodcastEpisode
+    PodcastPublisher
+    Movie
+    Paper
+    /// `<chain>:tx`
+    BlockchainTransaction(str)
+    /// `<chain>:address`
+    BlockchainAddress(str)
+}
+
+pub fn Kind.parse(text: str) -> Kind fails { nostr.Error } {
+    match text {
+        "web" => .Url
+        "#" => .Hashtag
+        "geo" => .Geohash
+        "osm" => .Osm
+        "iso3166" => .Country
+        "isbn" => .Book
+        "podcast:guid" => .PodcastFeed
+        "podcast:item:guid" => .PodcastEpisode
+        "podcast:publisher:guid" => .PodcastPublisher
+        "isan" => .Movie
+        "doi" => .Paper
+        _ => {
+            if chain_of(text, ":tx") is .Some(chain) { return .BlockchainTransaction(chain) }
+            if chain_of(text, ":address") is .Some(chain) { return .BlockchainAddress(chain) }
+            fail nostr.Error.InvalidTag { name: "k" }
+        }
+    }
+}
+
+/// What precedes `suffix`, when that is a chain name.
+priv fn chain_of(text: str, suffix: str) -> Option<str> {
+    if !text.ends_with(suffix) { return .None }
+    let chain: view str = text[..text.len() - suffix.len()]
+    if chain.is_empty() || chain.contains(":") { return .None }
+    .Some(chain.to_owned())
+}
+
+impl Show for Kind {
+    fn show(x: Kind, mut s: str) {
+        match x {
+            .Url => s.push("web")
+            .Hashtag => s.push(HASHTAG)
+            .Geohash => s.push("geo")
+            .Osm => s.push("osm")
+            .Country => s.push("iso3166")
+            .Book => s.push("isbn")
+            .PodcastFeed => s.push("podcast:guid")
+            .PodcastEpisode => s.push("podcast:item:guid")
+            .PodcastPublisher => s.push("podcast:publisher:guid")
+            .Movie => s.push("isan")
+            .Paper => s.push("doi")
+            .BlockchainTransaction(chain) => push_prefixed(mut s, chain, ":tx")
+            .BlockchainAddress(chain) => push_prefixed(mut s, chain, ":address")
+        }
+    }
+}
+
+/// The class of the ID.
+pub fn ExternalId.kind(id: ExternalId) -> Kind {
+    match id {
+        .Url(_) => .Url
+        .Hashtag(_) => .Hashtag
+        .Geohash(_) => .Geohash
+        .OsmNode(_) | .OsmWay(_) | .OsmRelation(_) => .Osm
+        .Country(_) => .Country
+        .Book(_) => .Book
+        .PodcastFeed(_) => .PodcastFeed
+        .PodcastEpisode(_) => .PodcastEpisode
+        .PodcastPublisher(_) => .PodcastPublisher
+        .Movie(_) => .Movie
+        .Paper(_) => .Paper
+        .BlockchainTransaction { chain, .. } => .BlockchainTransaction(chain.clone())
+        .BlockchainAddress { chain, .. } => .BlockchainAddress(chain.clone())
+    }
+}
+
+/// The `i` and `k` tags.
+@derive(Eq, Hash)
+pub enum Tag {
+    /// `i`, with an optional URL where the ID can be looked at.
+    Id { id: ExternalId, hint: Option<nostr.Url> = .None }
+    /// `k`
+    Kind(Kind)
+}
+
+pub fn Tag.parse(tag: nostr.Tag) -> Tag fails { nostr.Error } {
+    match tag.name() {
+        "i" => {
+            let id = ExternalId.parse(tag.field(1)?)?
+            let hint: Option<nostr.Url> = match tag.optional(2) { .Some(url) => .Some(nostr.Url.parse(url)?), .None => .None }
+            .Id { id, hint }
+        }
+        "k" => .Kind(Kind.parse(tag.field(1)?)?)
+        _ => fail nostr.Error.UnknownTag { name: tag.name().to_owned() }
+    }
+}
+
+impl nostr.ToTag for Tag {
+    fn write_tag(x: Tag, mut w: nostr.Tag.Writer) {
+        match x {
+            .Id { id, hint } => {
+                w.push("i")
+                w.push("$id")
+                if hint is .Some(url) { w.push(url.as_str()) }
+            }
+            .Kind(kind) => {
+                w.push("k")
+                w.push("$kind")
+            }
+        }
+    }
+}

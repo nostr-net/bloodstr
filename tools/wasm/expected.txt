@@ -1,0 +1,10 @@
+public key: aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4
+npub: npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy
+event: {"id":"71c66c7b4503175057dc2bf5efbb5dfa3e74f73f079e08c27a4d1409f660d61a","pubkey":"aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4","created_at":1700000000,"kind":1,"tags":[["t","nostr"]],"content":"gm #nostr https://example.com nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet","sig":"489773f47c9f2abb9a6b4fbef7d27626b4150877d21e375dcc5febc77dfff63f574579f1569f67263b6fed8b3bd2a6b55692ba3fe7dc4fa7ba73e7c92d69a306"}
+nevent: nevent1qqs8r3nv0dzsx96s2lwzha00hdwl50n57uls08sgcfay69qf7esdvxsvgm62l
+reparsed: equal
+metadata: {"name":"alice","about":"wasm"}
+filter: {"authors":["aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4"],"kinds":[1],"limit":3}
+nip44: AgcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHUssUizul2BMnbRL5kdo957Wv1aA4pFVo/b5cUBXThdeNb769Krg8WFjZw8gEfh1qj72tTgWwPkoEKbr0EU/pEWfAXiHua8bxEU+rjxw7D/kkce/3E8QdOKVyvwjwBR0dxpKglnmwWhfHSYN+e3Ro/XCL0y4oRN1uHVJp8ceIue/rW+8+BY5aZtzLfJ6qwN2hGmPkHBPS3fsUraSQOcvFz7yZ
+nip44 opened: gm #nostr https://example.com nostr:npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet
+tokens: 7

@@ -1,0 +1,78 @@
+// What servers answer (BUD-02, 06, 07, 08) and the payments they ask for.
+namespace nostr.blossom
+
+/// What a server says about a blob it stores (BUD-02).
+@derive(Eq, Show, std.Json)
+pub struct Descriptor {
+    /// Where the blob can be fetched.
+    pub url: nostr.Url
+    pub sha256: nostr.Sha256Hash
+    /// Bytes.
+    pub size: u64
+    /// MIME type.
+    @std.Json(rename: "type")
+    pub mime_type: str
+    pub uploaded: nostr.Timestamp
+    /// NIP-94 file metadata (BUD-08).
+    @std.Json(omit_empty: true)
+    pub nip94: Option<nostr.Tags> = .None
+}
+
+/// Whether a server would accept a blob (BUD-05, BUD-06).
+@derive(Eq, Show)
+pub enum Preflight {
+    Accepted
+    /// The server has no such check.
+    Unsupported
+    /// One of these payments comes first.
+    PaymentRequired(Vec<PaymentRequest>)
+}
+
+/// What a server asks of one payment method (BUD-07).
+@derive(Eq, Show)
+pub struct PaymentRequest {
+    /// The suffix of the `X-{method}` header, lowercase.
+    pub method: str
+    /// A NUT-24 `creqA..` for `cashu`, a BOLT-11 invoice for `lightning`.
+    pub request: str
+}
+
+/// A payment made, sent in the `X-{method}` header. No `Show`: a Cashu token is money.
+@derive(Eq)
+pub struct PaymentProof {
+    pub method: str
+    /// A `cashuB..` token for `cashu`, the preimage in 64 hexadecimal characters for `lightning`.
+    pub proof: str
+}
+
+priv fn PaymentRequest.is_valid(r: PaymentRequest) -> bool {
+    match r.method {
+        "cashu" => r.request.starts_with("creqA")
+        "lightning" => r.request.starts_with("ln") && std.text.is_ascii(r.request)
+        _ => !r.method.is_empty() && !r.request.is_empty()
+    }
+}
+
+/// The `X-{method}` headers of a `402` answer; `.None` without one, or with a malformed one.
+priv fn payment_requests(headers: http.ClientHeaders) -> Option<Vec<PaymentRequest>> {
+    let requests: Vec<PaymentRequest> = []
+    for header in headers.entries() {
+        let name = std.text.ascii_lower_str(header.name)
+        if !name.starts_with("x-") || name == "x-reason" { continue }
+        let .Some(value) = header_text(header.value) else { continue }
+        let method: view str = name[2..]
+        let request = PaymentRequest { method: method.to_owned(), request: move value }
+        if !request.is_valid() { return .None }
+        requests.push(move request)
+    }
+    if requests.is_empty() { .None } else { .Some(requests) }
+}
+
+/// A header value as text, if it is visible ASCII, spaces and tabs.
+priv fn header_text(value: [u8]) -> Option<str> {
+    for b in value { if b != '\t' && (b < ' ' || b >= 127) { return .None } }
+    match try std.text.from_utf8_slice(value) {
+        .Ok(text) => .Some(move text)
+        .Err(_) => .None
+    }
+}

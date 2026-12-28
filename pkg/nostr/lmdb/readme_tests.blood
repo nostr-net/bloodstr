@@ -1,0 +1,20 @@
+/// The code of README.md.
+namespace nostr_lmdb.readme
+
+priv fn example(keys: nostr.Keys) needs { nostr.Store, std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let note = nostr.Draft { kind: .TextNote, content: "hello" }
+    assert nostr.Store.save(note.sign(keys)?)?.is_stored()
+    assert nostr.Store.count(nostr.Filter { kinds: .Some([.TextNote]) })? == 1
+}
+
+test "the README example" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nostr-lmdb-readme")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        provide { nostr.lmdb.Open(dir.path()) } { example(keys)? }
+    }
+}

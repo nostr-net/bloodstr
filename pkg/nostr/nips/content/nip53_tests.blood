@@ -1,0 +1,170 @@
+namespace nostr.nip53
+
+priv const ROOM: str = "30312:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:main-conference-room"
+priv const PUBKEY: str = "f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca"
+priv const EVENT: str = "97aa81798ee6c5637f7b21a411f89e10244e195aa91cb341bf49f718e36c8188"
+
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "roles and statuses keep names they do not know" {
+    assert Role.parse("Host") == .Host
+    assert Role.parse("Moderator") == .Moderator
+    assert Role.parse("Owner") == .Owner
+    assert Role.parse("Invited") == .Custom("Invited")
+    assert Status.parse("live") == .Live
+    assert Status.parse("open") == .Open
+    assert Status.parse("soon") == .Custom("soon")
+}
+
+test "a participant keeps the proof in lowercase hex" {
+    let upper = "AB".repeat(64)
+    let lower = "ab".repeat(64)
+    let tags = nostr.Tags.from_rows([["p", PUBKEY, "", "Host", upper]])?
+    let person = Person.parse(tags.at(0))?
+    assert person.role == .Some(.Host)
+    assert person.relay.is_none()
+    let written = nostr.Tags.new()
+    written.push(person.clone())
+    assert written == nostr.Tags.from_rows([["p", PUBKEY, "", "Host", lower]])?
+}
+
+test "a meeting from the example event" {
+    let event = std.json.decode<nostr.Event>("""
+{
+  "content": "",
+  "created_at": 1687286726,
+  "id": "97aa81798ee6c5637f7b21a411f89e10244e195aa91cb341bf49f718e36c8188",
+  "kind": 30313,
+  "pubkey": "3f770d65d3a764a9c5cb503ae123e62ec7598ad035d836e2a810f3877a745b24",
+  "sig": "997f62ddfc0827c121043074d50cfce7a528e978c575722748629a4137c45b75bdbc84170bedc723ef0a5a4c3daebf1fef2e93f5e2ddb98e5d685d022c30b622",
+  "tags": [
+    ["d", "annual-meeting-2025"],
+    ["a", "30312:f7234bd4c1394dda46d09f35bd384dd30cc552ad5541990f98844fb06676e9ca:main-conference-room", "wss://nostr.example.com"],
+    ["title", "Annual Company Meeting 2025"],
+    ["summary", "Yearly company-wide meeting"],
+    ["image", "https://example.com/meeting.jpg"],
+    ["starts", "1676262123"],
+    ["ends", "1676269323"],
+    ["status", "live"],
+    ["total_participants", "180"],
+    ["current_participants", "175"],
+    ["p", "91cf94e5ca91cf94e5ca91cf94e5ca91cf94e5ca91cf94e5ca91cf94e5ca91cf", "wss://provider1.com/", "Speaker"]
+  ]
+}
+""")?
+    let meeting = Activity.parse(event)?
+    assert meeting.type == .Meeting
+    assert meeting.identifier == "annual-meeting-2025"
+    assert meeting.space == .Some(Link { address: nostr.Address.parse(ROOM)?, relay: .Some(nostr.RelayUrl.parse("wss://nostr.example.com")?) })
+    assert meeting.title == .Some("Annual Company Meeting 2025")
+    assert meeting.status == .Some(.Live)
+    assert meeting.starts == .Some(nostr.Timestamp.from_secs(1676262123))
+    assert meeting.total_participants == .Some(180)
+    assert meeting.current_participants == .Some(175)
+    assert meeting.people.len() == 1
+    assert meeting.people[0].role == .Some(.Speaker)
+    assert meeting.to_draft().kind.to_u16() == 30313
+}
+
+test "an activity is written in a fixed tag order" {
+    let relay = nostr.RelayUrl.parse("wss://one.com")?
+    let pubkey = nostr.PublicKey.from_hex(PUBKEY)?
+    let stream = Activity {
+        identifier: "demo",
+        room: .Some("Hall"),
+        space: .Some(Link { address: nostr.Address.parse(ROOM)?, marker: .Some("root") }),
+        title: .Some("T"),
+        summary: .Some("S"),
+        image: .Some(nostr.Url.parse("https://e.com/i.png")?),
+        hashtags: ["Animation"],
+        streaming: .Some(nostr.Url.parse("https://e.com/s.m3u8")?),
+        recording: .Some(nostr.Url.parse("https://e.com/r.mp4")?),
+        service: .Some(nostr.Url.parse("https://meet.example.com/room")?),
+        endpoint: .Some(nostr.Url.parse("https://api.example.com/room")?),
+        starts: .Some(nostr.Timestamp.from_secs(1)),
+        ends: .Some(nostr.Timestamp.from_secs(2)),
+        status: .Some(.Planned),
+        current_participants: .Some(3),
+        total_participants: .Some(4),
+        relays: [relay.clone(), nostr.RelayUrl.parse("wss://two.com")?],
+        pinned: [nostr.EventId.from_hex(EVENT)?],
+        people: [Person { pubkey, role: .Some(.Host) }, Person { pubkey, relay: .Some(relay), role: .Some(.Custom("Guest")) }],
+    }
+    let draft = stream.to_draft()
+    assert draft.kind == .LiveEvent
+    assert draft.tags == nostr.Tags.from_rows([
+        ["d", "demo"], ["room", "Hall"], ["a", ROOM, "", "root"], ["title", "T"], ["summary", "S"], ["image", "https://e.com/i.png"],
+        ["t", "Animation"], ["streaming", "https://e.com/s.m3u8"], ["recording", "https://e.com/r.mp4"],
+        ["service", "https://meet.example.com/room"], ["endpoint", "https://api.example.com/room"], ["starts", "1"], ["ends", "2"],
+        ["status", "planned"], ["current_participants", "3"], ["total_participants", "4"], ["relays", "wss://one.com", "wss://two.com"],
+        ["pinned", EVENT], ["p", PUBKEY, "", "Host"], ["p", PUBKEY, "wss://one.com", "Guest"],
+    ])?
+    assert Activity.parse(event_of(draft))? == stream
+}
+
+test "tags of an activity that do not parse are skipped" {
+    let tags = nostr.Tags.from_rows([["d", "x"], ["starts", "no"], ["unknown"], ["title"], ["p", "nope", "", "Host"], ["summary", "s"]])?
+    let stream = Activity.parse(event_of(nostr.Draft { kind: .LiveEvent, tags }))?
+    assert stream == Activity { identifier: "x", summary: .Some("s") }
+    assert (try Activity.parse(event_of(nostr.Draft { kind: .LiveEvent }))) is .Err(.MissingTag { .. })
+    assert (try Activity.parse(event_of(nostr.Draft { kind: .TextNote }))) is .Err(.WrongKind { .. })
+}
+
+test "presence in a room, with a raised hand" {
+    let tags = nostr.Tags.from_rows([["a", ROOM, "wss://nostr.example.com", "root"], ["hand", "1"]])?
+    let presence = Presence.parse(event_of(nostr.Draft { kind: nostr.Kind.from_u16(10312), tags: tags.clone() }))?
+    assert presence.hand == .Some(true)
+    assert presence.space.marker == .Some("root")
+    let draft = presence.to_draft()
+    assert draft.kind.to_u16() == 10312
+    assert draft.tags == tags
+}
+
+test "a chat message points at its activity" {
+    let address = nostr.Address { kind: .LiveEvent, pubkey: nostr.PublicKey.from_hex(PUBKEY)?, identifier: "show" }
+    let chat = Chat { activity: Link { address }, content: "hi" }
+    let draft = chat.to_draft()
+    assert draft.kind == .LiveEventMessage
+    assert draft.content == "hi"
+    assert draft.tags == nostr.Tags.from_rows([["a", "30311:$PUBKEY:show"]])?
+    let reply = Chat { activity: chat.activity.clone(), content: "yo", reply: .Some(nostr.EventId.from_hex(EVENT)?) }
+    assert Chat.parse(event_of(reply.to_draft()))? == reply
+}
+
+test "any activity survives the round trip" {
+    let words = ["", "a", "Main Hall", "Größe"]
+    let types: [Activity.Type; 3] = [.Stream, .Space, .Meeting]
+    let statuses: [Status; 3] = [.Live, .Closed, .Custom("soon")]
+    let relay = nostr.RelayUrl.parse("wss://one.com")?
+    let pubkey = nostr.PublicKey.from_hex(PUBKEY)?
+    verify.property(name: "nip53_round_trip", trials: 100) { mut t =>
+        let activity = Activity { type: types[t.pick(3)], identifier: words[t.pick(4)].clone() }
+        if t.pick(2) == 1 { activity.title = .Some(words[t.pick(4)].clone()) }
+        if t.pick(2) == 1 { activity.status = .Some(statuses[t.pick(3)].clone()) }
+        if t.pick(2) == 1 { activity.starts = .Some(nostr.Timestamp.from_secs(t.uint_span(0, 4_000_000_000))) }
+        if t.pick(2) == 1 { activity.current_participants = .Some(t.uint_span(0, 1000)) }
+        for _ in 0..t.uint_span(0, 3) { activity.hashtags.push(words[t.pick(4)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { activity.relays.push(relay.clone()) }
+        for _ in 0..t.uint_span(0, 3) {
+            let person = Person { pubkey }
+            if t.pick(2) == 1 { person.relay = .Some(relay.clone()) }
+            if t.pick(2) == 1 { person.role = .Some(.Speaker) }
+            if t.pick(2) == 1 { person.proof = .Some(nostr.Signature { bytes: [7; 64] }) }
+            activity.people.push(person)
+        }
+        match try Activity.parse(event_of(activity.to_draft())) {
+            .Ok(back) => back == activity
+            .Err(_) => false
+        }
+    }
+}

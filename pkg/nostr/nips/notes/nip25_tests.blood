@@ -1,0 +1,41 @@
+namespace nostr.nip25
+
+test "a reaction to an addressable event tags the event, its address, author and kind" {
+    let article = nostr.internal.event_of(nostr.Draft { kind: .LongFormTextNote, tags: nostr.internal.row(["d", "x"]) })
+    let reaction = Reaction.from_event(article, "+", .Some(nostr.RelayUrl.parse(nostr.internal.RELAY)?))
+    let draft = reaction.to_draft()
+    assert draft.kind == nostr.Kind.Reaction
+    assert draft.content == "+"
+    let id = article.id.to_hex()
+    assert draft.tags == nostr.Tags.from_rows([
+        ["e", id, nostr.internal.RELAY.clone(), nostr.internal.ALICE.clone()],
+        ["a", "30023:${nostr.internal.ALICE}:x", nostr.internal.RELAY.clone()],
+        ["p", nostr.internal.ALICE.clone(), nostr.internal.RELAY.clone()],
+        ["k", "30023"],
+    ])?
+    assert Reaction.parse(nostr.internal.event_of(draft))? == reaction
+}
+
+test "the last e and p tags name the target" {
+    let tags = nostr.Tags.from_rows([["e", nostr.internal.ZERO.clone()], ["p", nostr.internal.ALICE.clone()], ["e", nostr.internal.ONES.clone()], ["p", nostr.internal.BOB.clone()]])?
+    let read = Reaction.parse(nostr.internal.event_of(nostr.Draft { kind: .Reaction, content: "-", tags }))?
+    assert read.target.id == nostr.EventId.from_hex(nostr.internal.ONES)?
+    assert read.target.author == .Some(nostr.PublicKey.from_hex(nostr.internal.BOB)?)
+}
+
+test "a reaction without an e tag is refused" {
+    let bare = nostr.internal.event_of(nostr.Draft { kind: .Reaction, content: "+" })
+    assert (try Reaction.parse(bare)) is .Err(.MissingTag { .. })
+}
+
+test "every reaction reads back" {
+    verify.property(name: "nip25_round_trip") { mut t =>
+        let author: Option<nostr.PublicKey> = if t.bool() { .Some(nostr.internal.draw_pubkey(mut t)) } else { .None }
+        let kind: Option<nostr.Kind> = if t.bool() { .Some(nostr.Kind.from_u16(t.pick(65536).to_u16())) } else { .None }
+        let address: Option<nostr.Address> = if t.bool() { .Some(nostr.internal.draw_address(mut t)) } else { .None }
+        let target = nostr.nip19.Event { id: nostr.internal.draw_id(mut t), author, kind, relays: nostr.internal.draw_relays(mut t) }
+        let reaction = Reaction { content: t.utf8(8), target, address }
+        let back = try Reaction.parse(nostr.internal.event_of(reaction.to_draft()))
+        back is .Ok(read) && read == reaction
+    }
+}

@@ -1,0 +1,107 @@
+/// NIP-77: reconciling the events of a filter with what a client holds.
+namespace nostr.relay
+
+/// Largest reconciliation message in bytes, before hex.
+priv const SYNC_FRAME_BYTES: u64 = 60_000
+
+priv const INVALID_NEGENTROPY: str = "error: invalid negentropy message"
+
+priv fn send_neg_err(mut out: Vec<Output>, id: nostr.SubscriptionId, message: str) {
+    send(mut out, .NegErr { subscription_id: id.clone(), message: message.clone() })
+}
+
+priv fn log_sync_failure(id: nostr.SubscriptionId, error: negentropy.Error) needs { std.Log } {
+    if logs(.Debug) { log(.Debug, "Negentropy reconciliation failed: $error", [.Str("id", id.as_str())]) }
+}
+
+/// Answers the next message of the client; `.None` when `message` is not a reconciliation message.
+priv fn reconcile(responder: negentropy.Responder, id: nostr.SubscriptionId, message: [u8]) -> Option<str>
+    needs { std.Log } {
+    match try responder.reply(message) {
+        .Ok(reply) => .Some(std.enc.hex_str(reply.view_of()))
+        .Err(e) => {
+            log_sync_failure(id, e)
+            .None
+        }
+    }
+}
+
+priv fn hex_bytes(message: str) -> Option<Vec<u8>> {
+    (try std.enc.hex_decode_vec(message)).ok()
+}
+
+priv fn handle_neg_open(
+    rules: Rules,
+    mut session: Session,
+    id: nostr.SubscriptionId,
+    move filter: nostr.Filter,
+    initial_message: str,
+    mut out: Vec<Output>,
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Store.Error } {
+    let limits = rules.limits
+    if !session.queries.allow(std.sys.Clock.now()) { return send_neg_err(mut out, id, "rate-limited: too many queries") }
+    if id.as_str().len() > limits.max_subscription_id_bytes {
+        return send_neg_err(mut out, id, "blocked: subscription ID exceeds max length ${limits.max_subscription_id_bytes}")
+    }
+    // Opening an ID again replaces it and takes no further slot.
+    if session.syncs.len() >= limits.max_sync_subscriptions && sync_index(session, id) is .None {
+        return send_neg_err(mut out, id, "rate-limited: too many negentropy subscriptions")
+    }
+    let filters: Vec<nostr.Filter> = [filter]
+    if authorize(rules, mut session, mut filters, mut out)? is .Some(refusal) { return send_neg_err(mut out, id, refusal) }
+    // Decoded before the store is asked.
+    let .Some(message) = hex_bytes(initial_message) else { return send_neg_err(mut out, id, INVALID_NEGENTROPY) }
+
+    let held: u64 = 0
+    for other in session.syncs {
+        if other.id != id { held = held.saturating_add(other.items) }
+    }
+    let room = limits.max_sync_items.saturating_sub(held)
+    // One more tells an exact fit from a result that was cut off.
+    let most = room.saturating_add(1)
+    for each in mut filters {
+        each.limit = .Some(match each.limit { .Some(limit) => std.num.min(limit, most), .None => most })
+    }
+    let ids = nostr.Store.ids(filters[0])?
+    let count = ids.len()
+    if count > room { return send_neg_err(mut out, id, "rate-limited: too many negentropy items") }
+    if logs(.Debug) { log(.Debug, "Found $count items for negentropy reconciliation.", [.Str("id", id.as_str())]) }
+
+    let items = [negentropy.Item { timestamp: at.secs, id: negentropy.Id { bytes: event_id.bytes } } for (event_id, at) in ids]
+    let storage = negentropy.Storage.from_items(move items)
+    match move try negentropy.Responder.new(move storage, .Some(SYNC_FRAME_BYTES)) {
+        .Ok(responder) => match reconcile(responder, id, message.view_of()) {
+            .Some(reply) => {
+                send(mut out, .NegMsg { subscription_id: id.clone(), message: reply })
+                end_sync(mut session, id)
+                session.syncs.push(Sync { id: id.clone(), responder, items: count })
+            }
+            // The message is the client's: a failure ends this reconciliation only.
+            .None => send_neg_err(mut out, id, INVALID_NEGENTROPY),
+        }
+        .Err(e) => {
+            log_sync_failure(id, e)
+            send_neg_err(mut out, id, INVALID_NEGENTROPY)
+        }
+    }
+}
+
+priv fn handle_neg_msg(mut session: Session, id: nostr.SubscriptionId, message: str, mut out: Vec<Output>)
+    needs { std.sys.Clock, std.Log } {
+    if !session.sync_messages.allow(std.sys.Clock.now()) {
+        return send_neg_err(mut out, id, "rate-limited: too many queries")
+    }
+    let .Some(bytes) = hex_bytes(message) else {
+        // The round trip is lost, so the reconciliation is unusable.
+        end_sync(mut session, id)
+        return send_neg_err(mut out, id, INVALID_NEGENTROPY)
+    }
+    let .Some(i) = sync_index(session, id) else { return send_neg_err(mut out, id, "error: subscription not found") }
+    match reconcile(session.syncs[i].responder, id, bytes.view_of()) {
+        .Some(reply) => send(mut out, .NegMsg { subscription_id: id.clone(), message: reply }),
+        .None => {
+            end_sync(mut session, id)
+            send_neg_err(mut out, id, INVALID_NEGENTROPY)
+        }
+    }
+}

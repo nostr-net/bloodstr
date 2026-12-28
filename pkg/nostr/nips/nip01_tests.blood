@@ -1,0 +1,63 @@
+namespace nostr.nip01
+
+priv const AUTHOR: str = "00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9"
+priv const ID: str = "a3ce0a22c5c25e5a41a17004d38ed2aa8f815dda918c92400c6b611c41acbc78"
+priv const RELAY: str = "wss://relay.damus.io/"
+priv const ADDRESS: str = "30617:00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9:n34"
+
+priv fn parse(fields: Vec<str>) -> Tag fails { nostr.Error } {
+    let tags = nostr.Tags.from_rows([fields.clone()])?
+    Tag.parse(tags.at(0))?
+}
+priv fn failure(fields: Vec<str>) -> Option<nostr.Error> {
+    match try parse(fields) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+/// Parses, compares and writes the tag back.
+priv fn check_tag(fields: Vec<str>, expected: Tag) -> bool fails { nostr.Error } {
+    let parsed = parse(fields)?
+    let tags = nostr.Tags.new()
+    let same = parsed == expected
+    tags.push(parsed)
+    same && tags.at(0).to_vec() == fields
+}
+
+test "the a tag" {
+    let address = nostr.Address.parse(ADDRESS)?
+    let relay = nostr.RelayUrl.parse(RELAY)?
+    assert check_tag(["a", ADDRESS], .Address { address: address.clone(), relay: .None })?
+    assert check_tag(["a", ADDRESS, RELAY], .Address { address, relay: .Some(relay) })?
+    assert failure(["a", "hello"]) == .Some(.InvalidAddress)
+    assert failure(["a"]) == .Some(.MissingField { tag: "a", index: 1 })
+}
+
+test "the e tag" {
+    let id = nostr.EventId.from_hex(ID)?
+    let relay = nostr.RelayUrl.parse(RELAY)?
+    let author = nostr.PublicKey.from_hex(AUTHOR)?
+    assert check_tag(["e", ID], .Event { id, relay: .None, author: .None })?
+    assert check_tag(["e", ID, RELAY], .Event { id, relay: .Some(relay.clone()), author: .None })?
+    assert check_tag(["e", ID, RELAY, AUTHOR], .Event { id, relay: .Some(relay), author: .Some(author) })?
+    assert check_tag(["e", ID, "", AUTHOR], .Event { id, relay: .None, author: .Some(author) })?
+    assert failure(["e", "hello"]) == .Some(.InvalidEventId)
+    assert failure(["e"]) == .Some(.MissingField { tag: "e", index: 1 })
+    // Empty trailing fields are the same as absent ones.
+    assert parse(["e", ID, "", "", ""])? == Tag.Event { id, relay: .None, author: .None }
+}
+
+test "the d tag" {
+    assert check_tag(["d", "raw"], .Identifier("raw"))?
+    assert failure(["d"]) == .Some(.MissingField { tag: "d", index: 1 })
+}
+
+test "the p tag" {
+    let pubkey = nostr.PublicKey.from_hex(AUTHOR)?
+    let relay = nostr.RelayUrl.parse(RELAY)?
+    assert check_tag(["p", AUTHOR], .PublicKey { pubkey, relay: .None })?
+    assert check_tag(["p", AUTHOR, RELAY], .PublicKey { pubkey, relay: .Some(relay) })?
+    assert failure(["p", "hello"]) == .Some(.InvalidPublicKey)
+    assert failure(["p"]) == .Some(.MissingField { tag: "p", index: 1 })
+}
+
+test "other tags are not NIP-01's" {
+    assert failure(["t", "x"]) == .Some(.UnknownTag { name: "t" })
+}

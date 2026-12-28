@@ -1,0 +1,160 @@
+/// The event store in a SQLite file or in memory.
+namespace nostr.sqlite
+
+pub struct Options {
+    /// The URL of the relay this store serves, for vanish requests that name relays (NIP-62).
+    pub relay_url: Option<nostr.RelayUrl> = .None
+    /// Whether deletion requests delete (NIP-09).
+    pub apply_deletions: bool = true
+    /// Whether requests to vanish delete and ban their author (NIP-62).
+    pub apply_vanish_requests: bool = true
+}
+
+/// The store in the file at `path`, created when missing and brought to the current schema, with
+/// every rule on.
+///
+///     provide { nostr.sqlite.Open("events.sqlite") } { app()? }
+pub layer Open(path: str): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { nostr.Store.Error } {
+    let db: Connection = open_file(path)?
+    defer close(move db)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
+        save_event(db, event, Options {})?
+    }
+    fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } { stored_status(db, id)? }
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } { stored_event(db, id)? }
+    fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } { stored_events(db, filter)? }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { stored_count(db, filter)? }
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        stored_ids(db, filter)?
+    }
+    fn delete(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { delete_stored(db, filter)? }
+    fn clear() fails { nostr.Store.Error } { clear_stored(db)? }
+}
+
+/// [[Open]] with options of its own.
+///
+///     provide { nostr.sqlite.OpenWith("events.sqlite", relay_url: .Some(url)) } { serve()? }
+pub layer OpenWith(path: str, options: Options): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sys.Random }
+    fails { nostr.Store.Error }
+{
+    let db: Connection = open_file(path)?
+    defer close(move db)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(db, event, options)? }
+    fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } { stored_status(db, id)? }
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } { stored_event(db, id)? }
+    fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } { stored_events(db, filter)? }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { stored_count(db, filter)? }
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        stored_ids(db, filter)?
+    }
+    fn delete(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } { delete_stored(db, filter)? }
+    fn clear() fails { nostr.Store.Error } { clear_stored(db)? }
+}
+
+/// The store in a new database in memory, with every rule on.
+pub layer Memory: nostr.Store needs { std.sys.Clock, std.sys.Random } fails { nostr.Store.Error } {
+    let db: Connection = open_memory()?
+    defer close_memory(move db)
+
+    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { save_event(db, event, Options {})? }
+    }
+    fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { stored_status(db, id)? }
+    }
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { stored_event(db, id)? }
+    }
+    fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { stored_events(db, filter)? }
+    }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { stored_count(db, filter)? }
+    }
+    fn ids(filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)> fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { stored_ids(db, filter)? }
+    }
+    fn delete(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { delete_stored(db, filter)? }
+    }
+    fn clear() fails { nostr.Store.Error } { provide { std.sys.Fs.Empty } { clear_stored(db)? } }
+}
+
+priv fn close_memory(move db: Connection) {
+    provide { std.sys.Fs.Empty } { close(move db) }
+}
+
+priv fn store_error(f: Failure) -> nostr.Store.Error {
+    let kind: nostr.Store.Error.Kind = match f {
+        .Backend(_) => .Backend
+        .Corrupt(_) => .Corrupt
+        .Newer { .. } => .NewerSchema
+        .Unsupported(_) => .Unsupported
+    }
+    nostr.Store.Error { kind, detail: describe(f) }
+}
+
+// Two functions, not an argument: a layer's initializer can pass no variant and provide nothing yet.
+priv fn open_file(path: str) -> Connection needs { std.sys.Fs, std.sys.Random } fails { nostr.Store.Error } {
+    open_events(.Some(path.clone()))?
+}
+
+priv fn open_memory() -> Connection needs { std.sys.Random } fails { nostr.Store.Error } {
+    provide { std.sys.Fs.Empty } { open_events(.None)? }
+}
+
+priv fn open_events(path: Option<str>) -> Connection
+    needs { std.sys.Fs, std.sys.Random } fails { nostr.Store.Error }
+{
+    // Foreign keys stay off: the engine cascades by scanning, so both tables are deleted by hand.
+    open_database(path, [EVENTS_SCHEMA, VANISHED_SCHEMA], false) catch { f => fail store_error(f) }
+}
+
+priv fn in_store<T>(move result: Result<T, Failure>) -> T fails { nostr.Store.Error } {
+    match move result {
+        .Ok(value) => move value
+        .Err(f) => fail store_error(f)
+    }
+}
+
+priv fn save_event(db: Connection, event: nostr.Event, options: Options) -> nostr.Store.Outcome
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    // Rejected without waiting for the database.
+    if event.kind.is_ephemeral() { return .Rejected(.Ephemeral) }
+    let now = nostr.Timestamp.now()
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => save(mut c, event, options, now)? } })?
+}
+
+priv fn stored_status(db: Connection, id: nostr.EventId) -> nostr.Store.Status needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => status_of(mut c, id)? } })?
+}
+
+priv fn stored_event(db: Connection, id: nostr.EventId) -> Option<nostr.Event> needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => event_of(mut c, id)? } })?
+}
+
+priv fn stored_events(db: Connection, filter: nostr.Filter) -> Vec<nostr.Event> needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => select(mut c, filter)? } })?
+}
+
+priv fn stored_count(db: Connection, filter: nostr.Filter) -> u64 needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => count_matching(mut c, filter)? } })?
+}
+
+priv fn stored_ids(db: Connection, filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now()
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => ids_of(mut c, filter, now)? } })?
+}
+
+priv fn delete_stored(db: Connection, filter: nostr.Filter) -> u64 needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => delete_matching(mut c, filter)? } })?
+}
+
+priv fn clear_stored(db: Connection) needs { std.sys.Fs } fails { nostr.Store.Error } {
+    in_store(try { std.sync.Mutex.with(db.db) { mut c => clear_all(mut c)? } })?
+}

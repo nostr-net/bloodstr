@@ -1,0 +1,216 @@
+namespace negentropy
+
+priv fn filled(byte: u8) -> Id { Id { bytes: [byte; 32] } }
+
+priv fn seq_id(seq: u64) -> Id {
+    let bytes: [u8; 32] = [0; 32]
+    for i in 0..8 {
+        bytes[i] = (seq >> (i * 8)).to_u8()
+    }
+    Id { bytes }
+}
+
+priv fn storage_of(entries: [(u64, u8)]) -> Storage {
+    Storage.from_items([Item { timestamp: e.0, id: filled(e.1) } for e in entries])
+}
+
+priv fn server_error(query: [u8]) -> Option<Error> fails { Error } {
+    let server = Responder.new(storage_of([(0, 0xaa)]))?
+    match try server.reply(query) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv fn client_error(reply: [u8]) -> Option<Error> fails { Error } {
+    let client = Initiator.new(storage_of([]))?
+    let difference = Difference {}
+    match try client.reconcile(reply, mut difference) {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+test "reconciliation set" {
+    let client = Initiator.new(storage_of([(0, 0xaa), (1, 0xbb)]))?
+    let relay = Responder.new(storage_of([(0, 0xaa), (2, 0xcc), (3, 0x11), (5, 0x22), (10, 0x33)]))?
+    let answer = relay.reply(client.initiate())?
+
+    let difference = Difference {}
+    let next = client.reconcile(answer, mut difference)?
+    assert next.is_none()
+    assert difference.have == [filled(0xbb)]
+    difference.need.sort()
+    let want: Vec<Id> = [filled(0x11), filled(0x22), filled(0x33), filled(0xcc)]
+    assert difference.need == want
+}
+
+test "id list longer than message" {
+    // A count of 2^34 ids with none following must not reserve room for them.
+    let huge: [u8; 9] = [0x61, 0x00, 0x00, 0x02, 0xc0, 0x80, 0x80, 0x80, 0x00]
+    assert server_error(huge)? == .Some(.Truncated)
+    assert client_error(huge)? == .Some(.Truncated)
+
+    // One id short.
+    let query: Vec<u8> = [0x61, 0x00, 0x00, 0x02, 0x02]
+    query.push_bytes(filled(0xbb).bytes)
+    assert server_error(query)? == .Some(.Truncated)
+}
+
+test "malformed input gives a typed error" {
+    let empty: Vec<u8> = []
+    assert server_error(empty)? == .Some(.Truncated)
+    assert server_error(b"\x70")? == .Some(.InvalidVersion { byte: 0x70 })
+    assert server_error(b"\x61\x00\x00\x03")? == .Some(.UnknownMode { mode: 3 })
+    assert server_error(b"\x61\x00\x21")? == .Some(.Truncated)
+    let long: Vec<u8> = [0x61, 0x00, 0x21]
+    long.push_bytes(filled(7).bytes)
+    long.push(7)
+    assert server_error(long)? == .Some(.IdTooLong { len: 33 })
+}
+
+test "a responder answers another protocol version with its own, an initiator refuses it" {
+    let server = Responder.new(storage_of([]))?
+    let want: Vec<u8> = [0x61]
+    assert server.reply(b"\x62\x01\x02")? == want
+    assert client_error(b"\x62")? == .Some(.UnsupportedVersion { byte: 0x62 })
+}
+
+test "a frame limit under 4096 bytes is refused" {
+    let client = try Initiator.new(storage_of([]), .Some(4095))
+    assert client is .Err(.FrameLimitTooSmall { limit: 4095 })
+    let server = try Responder.new(storage_of([]), .Some(0))
+    assert server is .Err(.FrameLimitTooSmall { limit: 0 })
+    let smallest = try Responder.new(storage_of([]), .Some(MIN_FRAME_LIMIT))
+    assert smallest is .Ok(_)
+}
+
+test "errors read as sentence fragments" {
+    assert "${Error.UnknownMode { mode: 7 }}" == "unknown range mode 7"
+    assert "${Error.InvalidVersion { byte: 0x70 }}" == "invalid protocol version byte 0x70"
+    assert "${Error.FrameLimitTooSmall { limit: 1 }}" == "frame limit of 1 bytes, under 4096"
+}
+
+/// Runs a full sync between two frame-limited parties and returns every id the initiator reported.
+priv fn sync(initiator_items: Vec<Item>, responder_items: Vec<Item>, initiator_limit: Option<u64>, responder_limit: Option<u64>) -> Difference fails { Error } {
+    let initiator = Initiator.new(Storage.from_items(initiator_items.clone()), initiator_limit)?
+    let responder = Responder.new(Storage.from_items(responder_items.clone()), responder_limit)?
+    let difference = Difference {}
+    let message = initiator.initiate()
+    let rounds: u64 = 0
+    loop {
+        rounds += 1
+        assert rounds < 1000
+        let response = responder.reply(message)?
+        assert response.len() <= (responder_limit ?? std.u64.MAX)
+        let .Some(next) = initiator.reconcile(response, mut difference)? else { break }
+        assert next.len() <= (initiator_limit ?? std.u64.MAX)
+        message = next
+    }
+    difference.have.sort()
+    difference.have.dedup()
+    difference.need.sort()
+    difference.need.dedup()
+    difference
+}
+
+priv fn push_item(mut items: Vec<Item>, timestamp: u64, mut seq: u64) -> Id {
+    let id = seq_id(seq)
+    seq += 1
+    items.push(Item { timestamp, id })
+    id
+}
+
+// https://github.com/nostrdevkit/negentropy/issues/15: a frame size cut used to end the sync with
+// items missing, because the remaining range was fingerprinted from the wrong index.
+test "frame size limit cut reports all differences" {
+    let seq: u64 = 1
+    let client_only: Vec<Id> = []
+    let server_only: Vec<Id> = []
+    let client: Vec<Item> = []
+    let server: Vec<Item> = []
+
+    // Shared by both sides.
+    for i in 0..1500 {
+        let id = push_item(mut client, 1000 + i * 10, mut seq)
+        server.push(Item { timestamp: 1000 + i * 10, id })
+    }
+    // Only the server holds these.
+    for i in 0..15 {
+        server_only.push(push_item(mut server, 1000 + i * 1000 + 5, mut seq))
+    }
+    // Only the client holds these, at timestamps shared between them.
+    for b in 0..2 {
+        for j in 0..35 {
+            client_only.push(push_item(mut client, 1000 + b * 1000 + 201 + j % 8, mut seq))
+        }
+    }
+    // Shared by both sides.
+    for j in 0..40 {
+        let id = push_item(mut client, 15900 + j * 2, mut seq)
+        server.push(Item { timestamp: 15900 + j * 2, id })
+    }
+    server_only.push(push_item(mut server, 15999, mut seq))
+    // Only the client holds these, above everything the server holds.
+    for i in 0..110 {
+        client_only.push(push_item(mut client, 50000 + i * 10, mut seq))
+    }
+    client_only.sort()
+    server_only.sort()
+
+    let forward = sync(client, server, .Some(4096), .Some(4767))?
+    assert forward.have == client_only
+    assert forward.need == server_only
+    // With the responder holding the newest items: each side's fix covers only its own cuts.
+    let backward = sync(server, client, .Some(4096), .Some(4767))?
+    assert backward.have == server_only
+    assert backward.need == client_only
+}
+
+priv fn draw_limit(mut t: std.Tape) -> Option<u64> {
+    if t.bool() { .None } else { .Some(t.uint_span(MIN_FRAME_LIMIT, 8000)) }
+}
+
+test "a sync finds exactly the difference of two sets" {
+    verify.property(name: "sync_difference", trials: 60) { mut t =>
+        let client: Vec<Item> = []
+        let server: Vec<Item> = []
+        let client_only: Vec<Id> = []
+        let server_only: Vec<Id> = []
+        let spread = t.uint_span(1, 1000)
+        let count = t.uint_span(0, 600)
+        for seq in 0..count {
+            let item = Item { timestamp: (t.draw<u8>().to_u64() * 4) % spread, id: seq_id(seq) }
+            match t.pick(8) {
+                0 => {
+                    client.push(item)
+                    client_only.push(item.id)
+                }
+                1 => {
+                    server.push(item)
+                    server_only.push(item.id)
+                }
+                _ => {
+                    client.push(item)
+                    server.push(item)
+                }
+            }
+        }
+        client_only.sort()
+        server_only.sort()
+        match try sync(client, server, draw_limit(mut t), draw_limit(mut t)) {
+            .Ok(difference) => difference.have == client_only && difference.need == server_only
+            .Err(_) => false
+        }
+    }
+}
+
+test "no message traps either side" {
+    verify.property(name: "arbitrary_message", trials: 1000) { mut t =>
+        let message: Vec<u8> = [0x61]
+        message.push_bytes(t.bytes(200))
+        let _ = try server_error(message)
+        let _ = try client_error(message)
+        true
+    }
+}

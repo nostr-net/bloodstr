@@ -1,0 +1,150 @@
+/// `REQ` and `COUNT` (NIP-01, NIP-45), and who may read what.
+namespace nostr.relay
+
+/// The start of an `EVENT` frame of subscription `id`; see [[event_frame]].
+priv fn frame_prefix(id: nostr.SubscriptionId) -> str { "[\"EVENT\",${std.json.encode(id)}," }
+
+/// The `EVENT` frame of an event given as JSON.
+priv fn event_frame(prefix: str, event: str) -> str {
+    let frame = str.with_capacity(prefix.len() + event.len() + 1)
+    frame.push(prefix)
+    frame.push(event)
+    frame.push("]")
+    frame
+}
+
+@derive(Copy, Eq)
+priv enum Access { Allowed, NeedsAuth, Forbidden }
+
+/// Whether `filter` can match a gift wrap. An empty list of kinds matches nothing, but is refused
+/// all the same: a store is not trusted with this.
+priv fn selects_gift_wraps(filter: nostr.Filter) -> bool {
+    match filter.kinds {
+        .Some(kinds) => kinds.is_empty() || kinds.contains(.GiftWrap) || kinds.contains(.GiftWrapEphemeral)
+        .None => true
+    }
+}
+
+priv fn gift_wrap_access(rules: Rules, session: Session, filters: [nostr.Filter]) -> Access {
+    if rules.gift_wraps is .Anyone { return .Allowed }
+    for filter in filters {
+        if !selects_gift_wraps(filter) { continue }
+        let .Some(public_key) = session.public_key else { return .NeedsAuth }
+        let .Some(values) = filter.tags.get_view(nostr.TagLetter.P) else { return .Forbidden }
+        if values.len() != 1 || values[0] != public_key.to_hex() { return .Forbidden }
+    }
+    .Allowed
+}
+
+/// Whether the client may ask for `filters`, after the policy has had its say on each: `.Some` is
+/// the text to refuse with.
+priv fn authorize(rules: Rules, mut session: Session, mut filters: Vec<nostr.Filter>, mut out: Vec<Output>) -> Option<str>
+    needs { Policy, std.sys.Random } fails { Error } {
+    if covers_reads(rules.auth) && session.public_key is .None {
+        send_challenge(mut session, mut out)?
+        return .Some("auth-required: you must auth")
+    }
+    for filter in mut filters {
+        match Policy.read(mut filter, policy_context(session)) {
+            .Accept => (),
+            .Refuse { prefix, message } => return .Some(policy_reply(mut session, prefix, message, mut out)?),
+        }
+        // A value written twice asks for nothing more.
+        filter = filter.deduped()
+    }
+    // Policies may widen filters, so their final forms are authorized.
+    match gift_wrap_access(rules, session, filters.view_of()) {
+        .Allowed => .None
+        .NeedsAuth => {
+            send_challenge(mut session, mut out)?
+            .Some("auth-required: you must auth")
+        }
+        .Forbidden => .Some("error: you cannot request another user's gift wrap")
+    }
+}
+
+priv fn handle_req(
+    rules: Rules,
+    mut session: Session,
+    id: nostr.SubscriptionId,
+    move filters: Vec<nostr.Filter>,
+    size: u64,
+    mut out: Vec<Output>,
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Store.Error } {
+    let limits = rules.limits
+    if id.as_str().len() > limits.max_subscription_id_bytes {
+        return send_closed(mut out, id, "blocked: subscription ID exceeds max length ${limits.max_subscription_id_bytes}")
+    }
+    if !session.queries.allow(std.sys.Clock.now()) { return send_closed(mut out, id, "rate-limited: too many queries") }
+    if session.subscriptions.len() >= limits.max_subscriptions && subscription_index(session, id) is .None {
+        return send_closed(mut out, id, "rate-limited: too many REQs")
+    }
+    // Before the policy and the store see them.
+    if filters.len() > limits.max_filters { return send_closed(mut out, id, "blocked: too many filters") }
+    if !subscription_fits(session, id, size, limits.max_subscription_bytes) {
+        return send_closed(mut out, id,
+            "rate-limited: active subscriptions exceed max size ${limits.max_subscription_bytes} bytes")
+    }
+    if authorize(rules, mut session, mut filters, mut out)? is .Some(refusal) { return send_closed(mut out, id, refusal) }
+
+    // How many IDs were asked for, when every filter names some.
+    let wanted: Option<u64> = .Some(0)
+    let max = limits.max_results
+    for filter in mut filters {
+        let named = named_ids(filter)
+        let limit: u64 = match filter.limit {
+            .Some(limit) => std.num.min(limit, max)
+            .None => {
+                if named is .Some(n) && n > max { return send_closed(mut out, id, "blocked: requested too many event IDs") }
+                named ?? max
+            }
+        }
+        filter.limit = .Some(limit)
+        wanted = match (wanted, named) {
+            (.Some(total), .Some(n)) => .Some(total + n)
+            _ => .None
+        }
+    }
+
+    let events = query(filters.view_of())?
+    let found = events.len()
+    if logs(.Debug) { log(.Debug, "Found $found events for subscription '$id'") }
+    let prefix = frame_prefix(id)
+    let now = nostr.Timestamp.now()
+    for event in events {
+        if !event.is_expired(now) { out.push(.Send(event_frame(prefix, std.json.encode(event)))) }
+    }
+    send(mut out, .Eose { subscription_id: id.clone(), hints: .None })
+    // Every requested ID is served: nothing is left to wait for.
+    if wanted == .Some(found) { return send_closed(mut out, id, "") }
+    let matchers = [filter.matcher() for filter in filters]
+    subscribe(mut session, Subscription { id: id.clone(), prefix, matchers, from: session.horizon, size })
+}
+
+priv fn named_ids(filter: nostr.Filter) -> Option<u64> {
+    match filter.ids { .Some(ids) => .Some(ids.len()), .None => .None }
+}
+
+/// The stored events matching any of the filters, each once, newest first.
+priv fn query(filters: [nostr.Filter]) -> Vec<nostr.Event> needs { nostr.Store } fails { nostr.Store.Error } {
+    if filters.len() == 1 { return nostr.Store.query(filters[0])? }
+    let events: Vec<nostr.Event> = []
+    for filter in filters { events.append_move(nostr.Store.query(filter)?) }
+    events.sort()
+    events.dedup_by { a, b => a.id == b.id }
+    events
+}
+
+priv fn handle_count(
+    rules: Rules,
+    mut session: Session,
+    id: nostr.SubscriptionId,
+    move filter: nostr.Filter,
+    mut out: Vec<Output>,
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random } fails { Error, nostr.Store.Error } {
+    if !session.queries.allow(std.sys.Clock.now()) { return send_closed(mut out, id, "rate-limited: too many queries") }
+    let filters: Vec<nostr.Filter> = [filter]
+    if authorize(rules, mut session, mut filters, mut out)? is .Some(refusal) { return send_closed(mut out, id, refusal) }
+    let count = nostr.Store.count(filters[0])?
+    send(mut out, .Count { subscription_id: id.clone(), count })
+}

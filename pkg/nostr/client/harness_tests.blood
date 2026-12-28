@@ -1,0 +1,437 @@
+/// Scripted relays behind a hosted transport: a test runs on one thread and on virtual time, and
+/// time only moves while the client waits.
+namespace nostr.client
+
+/// One relay as a test scripts it, and what it saw.
+priv struct FakeRelay {
+    url: nostr.RelayUrl
+    events: Vec<nostr.Event> = []
+    /// Refuses connections.
+    down: bool = false
+    /// Every upgrade request is answered with this HTTP status instead of 101, unless zero.
+    upgrade_status: u16 = 0
+    /// Accepts a connection and never finishes it.
+    slow: bool = false
+    /// Reads and answers nothing.
+    silent: bool = false
+    /// The connection ends when the client says anything.
+    hang_up_on_request: bool = false
+    auth_reads: bool = false
+    auth_writes: bool = false
+    /// Every authentication is refused.
+    refuse_auth: bool = false
+    /// Demands authentication without ever sending a challenge.
+    no_challenge: bool = false
+    /// `OK` false with this message.
+    refuse_events: str = ""
+    /// `REQ` and `COUNT` are answered with `CLOSED` and this message.
+    refuse_requests: str = ""
+    /// `NEG-OPEN` is answered with this notice.
+    negentropy_notice: str = ""
+    /// After `good_downloads` batches, a `REQ` for IDs ends in `CLOSED` with this message.
+    download_end: Option<str> = .None
+    good_downloads: u64 = 0
+    /// Such a `REQ` also leaves out the events asked for.
+    withholds: bool = false
+    /// Frames sent after the stored events of a `REQ`, before its `EOSE`.
+    injected: Vec<str> = []
+    /// `EOSE` is not sent.
+    hold_eose: bool = false
+    /// Every frame of every client, in order.
+    received: Vec<str> = []
+    /// Connections opened so far.
+    opened: u64 = 0
+    links: Vec<FakeLink> = Vec.new_linear()
+}
+
+/// One connection, seen from the relay.
+priv struct FakeLink {
+    pipe: wsocket.Pipe
+    pending: bool = true
+    authenticated: bool = false
+    challenge: str
+    subscriptions: Vec<FakeSubscription> = []
+    reconciliations: Vec<FakeReconciliation> = []
+}
+
+priv struct FakeSubscription {
+    id: nostr.SubscriptionId
+    filters: Vec<nostr.Filter>
+}
+
+priv struct FakeReconciliation {
+    id: nostr.SubscriptionId
+    session: negentropy.Responder
+}
+
+/// What one connection attempt asked for.
+priv struct Dial {
+    url: nostr.RelayUrl
+    proxy: Option<std.sys.SocketAddr>
+    headers: Vec<(str, str)>
+}
+
+priv struct FakeNet {
+    relays: Vec<FakeRelay> = Vec.new_linear()
+    dials: Vec<Dial> = []
+}
+
+priv const A: str = "wss://a.example"
+priv const B: str = "wss://b.example"
+
+priv fn url(text: str) -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse(text)? }
+
+priv fn new_net(urls: [str]) -> std.sync.Shared<std.sync.Mutex<FakeNet>> fails { nostr.Error } {
+    let parsed: Vec<nostr.RelayUrl> = []
+    for text in urls { parsed.push(url(text)?) }
+    let relays: Vec<FakeRelay> = Vec.new_linear()
+    for at in parsed { relays.push_linear(FakeRelay { url: at.clone() }) }
+    std.sync.Shared.new_mutex(FakeNet { relays })
+}
+
+priv fn release_pipe(move link: FakeLink) {
+    let FakeLink { pipe, pending: _, authenticated: _, challenge: _, subscriptions: _, reconciliations: _ } = move link
+    pipe.release()
+}
+
+priv fn drop_fake_relay(move relay: FakeRelay) {
+    let FakeRelay {
+        url: _, events: _, down: _, upgrade_status: _, slow: _, silent: _, hang_up_on_request: _, auth_reads: _, auth_writes: _, refuse_auth: _, no_challenge: _, refuse_events: _, refuse_requests: _, download_end: _, good_downloads: _, withholds: _,
+        negentropy_notice: _, injected: _, hold_eose: _, received: _, opened: _, links,
+    } = move relay
+    links.drain_with { move link => release_pipe(move link) }
+}
+
+priv fn drop_net(move net: FakeNet) {
+    let FakeNet { relays, dials: _ } = move net
+    relays.drain_with { move relay => drop_fake_relay(move relay) }
+}
+
+priv fn close_net(move net: std.sync.Shared<std.sync.Mutex<FakeNet>>) {
+    net.release_mutex_with { move n => drop_net(move n) }
+}
+
+priv fn index_in(net: FakeNet, at: nostr.RelayUrl) -> Option<u64> {
+    for i in 0..net.relays.len() {
+        if net.relays[i].url == at { return .Some(i) }
+    }
+    .None
+}
+
+/// Changes the script of the relay at `text`.
+priv fn script(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, change: (mut FakeRelay) -> ()) fails { nostr.Error } {
+    let at = url(text)?
+    net.with_mutex { mut n => if index_in(n, at) is .Some(i) { change(mut n.relays[i]) } }
+}
+
+priv fn keep_event(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, event: nostr.Event) fails { nostr.Error } {
+    script(net, text) { mut r => r.events.push(event.clone()) }?
+}
+
+priv fn frames_of(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str) -> Vec<str> fails { nostr.Error } {
+    let at = url(text)?
+    net.with_mutex { mut n =>
+        match index_in(n, at) {
+            .Some(i) => [f.clone() for f in n.relays[i].received]
+            .None => []
+        }
+    }
+}
+
+/// How many frames of `text` start with `prefix`.
+priv fn count_frames(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, prefix: str) -> u64 fails { nostr.Error } {
+    let n: u64 = 0
+    for frame in frames_of(net, text)? { if frame.starts_with(prefix) { n += 1 } }
+    n
+}
+
+priv fn connections_of(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str) -> u64 fails { nostr.Error } {
+    let at = url(text)?
+    net.with_mutex { mut n =>
+        match index_in(n, at) {
+            .Some(i) => n.relays[i].opened
+            .None => 0
+        }
+    }
+}
+
+/// Ends every connection of the relay from its side.
+priv fn hang_up(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str) fails { nostr.Error } {
+    script(net, text) { mut r =>
+        for i in 0..r.links.len() { r.links[i].pipe.end(.Closed) }
+    }?
+}
+
+/// Sends a raw frame on every connection of the relay.
+priv fn push_frame(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, frame: str) fails { nostr.Error } {
+    script(net, text) { mut r =>
+        for i in 0..r.links.len() { r.links[i].pipe.deliver(.Text(frame.clone())) }
+    }?
+}
+
+/// The relay gets an event from elsewhere: it keeps it and sends it to matching subscriptions.
+priv fn announce_event(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, event: nostr.Event) fails { nostr.Error } {
+    script(net, text) { mut r =>
+        r.events.push(event.clone())
+        deliver_live(r, event)
+    }?
+}
+
+priv fn matches_any(filters: [nostr.Filter], event: nostr.Event) -> bool {
+    for filter in filters {
+        if filter.matcher().matches(event) { return true }
+    }
+    false
+}
+
+priv fn deliver_live(r: FakeRelay, event: nostr.Event) {
+    for i in 0..r.links.len() {
+        for sub in r.links[i].subscriptions {
+            if !matches_any(sub.filters.view_of(), event) { continue }
+            r.links[i].pipe.deliver(.Text(std.json.encode(nostr.RelayMessage.Event { subscription_id: sub.id.clone(), event: event.clone() })))
+        }
+    }
+}
+
+priv fn matching(events: [nostr.Event], filters: [nostr.Filter]) -> Vec<nostr.Event> {
+    let out: Vec<nostr.Event> = []
+    for filter in filters {
+        let found: Vec<nostr.Event> = [e.clone() for e in events if filter.matcher().matches(e)]
+        found.sort()
+        if filter.limit is .Some(limit) { found.truncate(limit) }
+        for event in found { if !out.contains(event) { out.push(event.clone()) } }
+    }
+    out
+}
+
+priv fn frame(message: nostr.RelayMessage) -> str { std.json.encode(message) }
+
+priv fn ok_frame(event_id: nostr.EventId, accepted: bool, message: str) -> str {
+    frame(.Ok { event_id, accepted, message: message.clone() })
+}
+
+/// The answers to one frame of the connection `l`.
+priv fn answers(mut r: FakeRelay, l: u64, message: nostr.ClientMessage) -> Vec<str> {
+    let out: Vec<str> = []
+    match message {
+        .Req { subscription_id, filters } => {
+            if r.auth_reads && !r.links[l].authenticated {
+                out.push(frame(.Closed { subscription_id: subscription_id.clone(), message: "auth-required: log in" }))
+            } else if !r.refuse_requests.is_empty() {
+                out.push(frame(.Closed { subscription_id: subscription_id.clone(), message: r.refuse_requests.clone() }))
+            } else if filters.len() == 1 && filters[0].ids is .Some(_) && r.download_end is .Some(end) {
+                let closes = r.good_downloads == 0
+                if !closes { r.good_downloads -= 1 }
+                if !closes || !r.withholds {
+                    for event in matching(r.events.view_of(), filters.view_of()) {
+                        out.push(frame(.Event { subscription_id: subscription_id.clone(), event: event.clone() }))
+                    }
+                }
+                if closes {
+                    out.push(frame(.Closed { subscription_id: subscription_id.clone(), message: end.clone() }))
+                } else {
+                    out.push(frame(.Eose { subscription_id: subscription_id.clone(), hints: .None }))
+                }
+            } else {
+                for event in matching(r.events.view_of(), filters.view_of()) {
+                    out.push(frame(.Event { subscription_id: subscription_id.clone(), event: event.clone() }))
+                }
+                for extra in r.injected { out.push(extra.replace("SUB", subscription_id.as_str())) }
+                if !r.hold_eose { out.push(frame(.Eose { subscription_id: subscription_id.clone(), hints: .None })) }
+                r.links[l].subscriptions.retain { sub => sub.id != subscription_id }
+                r.links[l].subscriptions.push(FakeSubscription { id: subscription_id.clone(), filters: filters.clone() })
+            }
+        }
+        .Count { subscription_id, filter } => {
+            if !r.refuse_requests.is_empty() {
+                out.push(frame(.Closed { subscription_id: subscription_id.clone(), message: r.refuse_requests.clone() }))
+            } else {
+                let count = [e.clone() for e in r.events if filter.matcher().matches(e)].len()
+                out.push(frame(.Count { subscription_id: subscription_id.clone(), count }))
+            }
+        }
+        .Event(event) => {
+            if r.auth_writes && !r.links[l].authenticated {
+                out.push(ok_frame(event.id, false, "auth-required: log in"))
+            } else if !r.refuse_events.is_empty() {
+                out.push(ok_frame(event.id, false, r.refuse_events))
+            } else if r.events.contains(event) {
+                out.push(ok_frame(event.id, true, "duplicate: already have this event"))
+            } else {
+                out.push(ok_frame(event.id, true, ""))
+                if !event.kind.is_ephemeral() { r.events.push(event.clone()) }
+                deliver_live(r, event)
+            }
+        }
+        .Close(id) => r.links[l].subscriptions.retain { sub => sub.id != id }
+        .Auth(event) => {
+            if !r.refuse_auth && (try event.verify()) is .Ok(_) && nostr.nip42.answers(event, r.url, r.links[l].challenge) {
+                r.links[l].authenticated = true
+                out.push(ok_frame(event.id, true, ""))
+            } else {
+                out.push(ok_frame(event.id, false, "restricted: not you"))
+            }
+        }
+        .NegOpen { subscription_id, filter, initial_message } => {
+            if !r.negentropy_notice.is_empty() {
+                out.push(frame(.Notice(r.negentropy_notice.clone())))
+            } else if !r.refuse_requests.is_empty() {
+                out.push(frame(.NegErr { subscription_id: subscription_id.clone(), message: r.refuse_requests.clone() }))
+            } else {
+                let items: Vec<negentropy.Item> = [
+                    negentropy.Item { timestamp: e.created_at.secs, id: negentropy.Id { bytes: e.id.bytes } }
+                    for e in r.events if filter.matcher().matches(e)
+                ]
+                let storage = negentropy.Storage.from_items(move items)
+                if (try negentropy.Responder.new(move storage)) is .Ok(session) {
+                    r.links[l].reconciliations.push(FakeReconciliation { id: subscription_id.clone(), session: move session })
+                    negentropy_answer(r, l, subscription_id, initial_message, mut out)
+                }
+            }
+        }
+        .NegMsg { subscription_id, message: payload } => negentropy_answer(r, l, subscription_id, payload, mut out)
+        .NegClose(id) => r.links[l].reconciliations.retain { open => open.id != id }
+    }
+    out
+}
+
+priv fn negentropy_answer(r: FakeRelay, l: u64, id: nostr.SubscriptionId, payload: str, mut out: Vec<str>) {
+    let decoded: Option<Vec<u8>> = try std.enc.hex_decode_vec(payload)
+    let .Some(bytes) = decoded else { return }
+    for open in r.links[l].reconciliations {
+        if open.id != id { continue }
+        if (try open.session.reply(bytes.view_of())) is .Ok(next) {
+            out.push(frame(.NegMsg { subscription_id: id.clone(), message: std.enc.hex_str(next.view_of()) }))
+        }
+    }
+}
+
+/// Moves every connection forward; whether anything happened.
+priv fn serve(mut net: FakeNet) -> bool {
+    let progressed = false
+    for i in 0..net.relays.len() {
+        let l: u64 = 0
+        while l < net.relays[i].links.len() {
+            if serve_link(mut net.relays[i], l) { progressed = true }
+            if net.relays[i].links[l].pipe.is_released() {
+                if (try net.relays[i].links.swap_remove(l)) is .Ok(gone) { release_pipe(move gone) }
+            } else {
+                l += 1
+            }
+        }
+    }
+    progressed
+}
+
+priv fn serve_link(mut r: FakeRelay, l: u64) -> bool {
+    let progressed = false
+    if r.links[l].pending && !r.slow {
+        r.links[l].pending = false
+        r.links[l].pipe.connected()
+        if (r.auth_reads || r.auth_writes) && !r.no_challenge {
+            r.links[l].pipe.deliver(.Text(frame(.Auth { challenge: r.links[l].challenge.clone() })))
+        }
+        progressed = true
+    }
+    while r.links[l].pipe.take() is .Some(message) {
+        progressed = true
+        match message {
+            .Text(text) => {
+                r.received.push(text.clone())
+                if r.hang_up_on_request {
+                    r.links[l].pipe.end(.Closed)
+                    continue
+                }
+                if r.silent { continue }
+                if (try std.json.decode<nostr.ClientMessage>(text)) is .Ok(request) {
+                    for answer in answers(mut r, l, request) { r.links[l].pipe.deliver(.Text(answer.clone())) }
+                }
+            }
+            .Close(_) => r.links[l].pipe.end(.Closed)
+            _ => {}
+        }
+    }
+    progressed
+}
+
+priv fn upgrade_status_of(net: FakeNet, at: nostr.RelayUrl) -> u16 {
+    match index_in(net, at) { .Some(i) => net.relays[i].upgrade_status, .None => 0 }
+}
+
+priv fn open_link(mut net: FakeNet, at: nostr.RelayUrl) -> Option<wsocket.Conn> {
+    let .Some(i) = index_in(net, at) else { return .None }
+    if net.relays[i].down { return .None }
+    let (client, pipe) = wsocket.Conn.piped()
+    net.relays[i].opened += 1
+    let challenge = "challenge-${net.relays[i].opened}"
+    net.relays[i].links.push_linear(FakeLink { pipe, challenge })
+    .Some(move client)
+}
+
+/// The transport of the fake network. Time moves only when the relays have nothing to do.
+pub layer Transport.Fake(move net: std.sync.Shared<std.sync.Mutex<FakeNet>>): Transport needs { std.sim.ClockCtrl } {
+    defer close_net(move net)
+
+    fn connect(url: nostr.RelayUrl, config: wsocket.Config) -> wsocket.Conn fails { wsocket.Error } {
+        net.with_mutex { mut n => n.dials.push(Dial { url: url.clone(), proxy: config.proxy, headers: config.headers.clone() }) }
+        let status = net.with_mutex { mut n => upgrade_status_of(n, url) }
+        if status != 0 { fail wsocket.Error.Status { status } }
+        match move net.with_mutex({ mut n => open_link(mut n, url) }) {
+            .Some(conn) => conn
+            .None => fail wsocket.Error.NoAddress { host: "$url" }
+        }
+    }
+    fn is_hosted() -> bool { true }
+    fn turn(timeout: std.time.Duration) {
+        if !net.with_mutex({ mut n => serve(mut n) }) && timeout.ns > 0 { std.sim.ClockCtrl.advance(timeout.ns.to_u64()) }
+    }
+}
+
+/// Virtual time and no network: what a client over [[Transport.Fake]] runs in.
+priv bundle Virtual = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimClock, std.sim.SimNet, std.sim.SimPoll,
+    std.sys.Random.Live, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null,
+}
+
+/// Sets the wall clock to a date, so that events have a plausible `created_at`.
+priv fn set_date() needs { std.sim.ClockCtrl } { std.sim.ClockCtrl.set_wall_base(1_700_000_000_000_000_000) }
+
+priv fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() }
+
+priv fn seconds(n: u64) -> std.time.Duration { std.time.seconds(n.to_i64()) }
+
+/// Runs the client's relays for `d` of virtual time.
+priv fn run_for(client: Client, d: std.time.Duration) needs { Services } fails { Error } {
+    let changes = client.status_changes()?
+    defer changes.close()
+    let until = std.sys.Clock.now() + nanoseconds(d)
+    while changes.next(.Some(until)) is .Some(_) {}
+}
+
+priv fn status_of(client: Client, text: str) -> Status fails { nostr.Error, Error } {
+    let .Some(info) = client.relay(url(text)?) else { fail Error.UnknownRelay { url: url(text)? } }
+    info.status
+}
+
+priv fn note(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let draft = nostr.Draft { kind: .TextNote, content: content.clone() }
+    draft.sign(keys)?
+}
+
+priv fn kind_filter(kind: nostr.Kind) -> nostr.Filter { nostr.Filter { kinds: .Some([kind]) } }
+
+/// The next update of a subscription within ten virtual seconds.
+priv fn next_of(mut sub: nostr.Relays.Subscription) -> Option<nostr.Relays.Update>
+    needs { nostr.Relays, std.sys.Clock } fails { nostr.Relays.Error } {
+    sub.next(.Some(std.sys.Clock.now() + 10_000_000_000))?
+}
+
+priv fn content_of(update: Option<nostr.Relays.Update>) -> str {
+    match update {
+        .Some(.Event { event, .. }) => event.content.clone()
+        .Some(.CaughtUp) => "<caught up>"
+        .Some(.Closed { refusal, .. }) => "<closed: $refusal>"
+        .Some(.Lagged { missed }) => "<lagged $missed>"
+        .None => "<nothing>"
+    }
+}

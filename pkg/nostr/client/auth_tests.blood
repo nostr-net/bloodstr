@@ -1,0 +1,224 @@
+/// NIP-42: answering a relay's challenge, and what waits for the answer.
+namespace nostr.client
+
+/// The messages logged under the client's target.
+priv layer Capture(move into: std.sync.Shared<std.sync.Mutex<Vec<str>>>): std.Log {
+    defer close_lines(move into)
+
+    fn enabled(_level: std.log.Level, _target: str) -> bool { true }
+    fn emit(_level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, _fields: [std.log.Field]) {
+        if target == "nostr.client" { into.with_mutex { mut lines => lines.push(msg.clone()) } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field])
+        -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) {
+        let _ = std.log.SpanOpen.into_parts(move open)
+    }
+}
+
+priv fn close_lines(move lines: std.sync.Shared<std.sync.Mutex<Vec<str>>>) {
+    lines.release_mutex_with { move all => let _ = move all }
+}
+
+priv fn logged(lines: view std.sync.Shared<std.sync.Mutex<Vec<str>>>, message: str) -> bool {
+    lines.with_mutex { mut all => all.contains(message.clone()) }
+}
+
+test "with a signer, a subscription refused until authentication is sent again" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.auth_reads = true }?
+        let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer close_lines(move lines)
+        provide { Transport.Fake(net.share()), Capture(lines.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "members only")?)?
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: [A]) { client =>
+                    provide { Live(client) } {
+                        let found = nostr.Relays.fetch([kind_filter(.TextNote)])?
+                        assert [e.content.clone() for e in found] == ["members only"]
+                    }
+                }?
+            }
+            assert count_frames(net, A, "[\"AUTH\"")? == 1
+            assert count_frames(net, A, "[\"REQ\"")? == 2
+            assert logged(lines, "Authenticated.")
+        }
+    }
+}
+
+test "a subscription that needed authentication is sent again on every new connection" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.auth_reads = true }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "stored")?)?
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: [A], reconnect: .Some(seconds(3))) { client =>
+                    provide { Live(client) } {
+                        let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                        defer sub.close()
+                        assert content_of(next_of(mut sub)?) == "stored"
+                        assert content_of(next_of(mut sub)?) == "<caught up>"
+                        hang_up(net, A)?
+                        keep_event(net, A, note(keys, "after the restart")?)?
+                        assert content_of(next_of(mut sub)?) == "after the restart"
+                    }
+                }?
+            }
+            assert count_frames(net, A, "[\"REQ\"")? == 4
+        }
+    }
+}
+
+test "with a signer, an event refused until authentication is published" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.auth_writes = true }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: [A]) { client =>
+                    provide { Live(client) } { assert nostr.Relays.publish(note(keys, "signed in")?)?.is_accepted() }
+                }?
+            }
+            assert count_frames(net, A, "[\"AUTH\"")? == 1
+            assert count_frames(net, A, "[\"EVENT\"")? == 2
+        }
+    }
+}
+
+test "without a signer, what needs authentication is refused with the relay's words" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r =>
+            r.auth_reads = true
+            r.auth_writes = true
+        }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let event = note(keys, "anonymous")?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let published = try nostr.Relays.publish(event)
+                    assert published is .Ok(receipt) && !receipt.is_accepted()
+                        && "${receipt.refused[0].refusal}".contains("auth-required: log in")
+                    let fetched = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert fetched is .Err(.Failed { .. })
+                }
+            }?
+            assert count_frames(net, A, "[\"AUTH\"")? == 0
+        }
+    }
+}
+
+test "a refused authentication fails what waited for it" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r =>
+            r.auth_writes = true
+            r.refuse_auth = true
+        }?
+        let lines: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex([])
+        defer close_lines(move lines)
+        provide { Transport.Fake(net.share()), Capture(lines.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let event = note(keys, "turned away")?
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: [A]) { client =>
+                    provide { Live(client) } {
+                        let started = now()
+                        assert !nostr.Relays.publish(event)?.is_accepted()
+                        assert now() - started < 5_000_000_000
+                    }
+                }?
+            }
+            assert logged(lines, "Cannot authenticate.")
+        }
+    }
+}
+
+test "a relay that demands authentication without a challenge is given up after auth_timeout" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r =>
+            r.auth_reads = true
+            r.no_challenge = true
+        }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            provide { nostr.Signer.Local(keys.duplicate()), Admission.Signing } {
+                run(relays: [A], auth_timeout: seconds(3)) { client =>
+                    let _ = client.wait_connected(seconds(1))?
+                    provide { Live(client) } {
+                        let started = now()
+                        let fetched = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                        assert fetched is .Err(.Failed { .. })
+                        assert now() - started >= 3_000_000_000 && now() - started < 4_000_000_000
+                    }
+                }?
+            }
+        }
+    }
+}
+
+test "every client authenticates with the signer around it, on every new connection" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        for at in [A, B] { script(net, at) { mut r => r.auth_reads = true }? }
+        provide { Transport.Fake(net.share()) } {
+            let first = nostr.Keys.generate()?
+            defer first.wipe()
+            let second = nostr.Keys.generate()?
+            defer second.wipe()
+            provide { nostr.Signer.Local(first.duplicate()), Admission.Signing } {
+                run(relays: [A]) { client =>
+                    provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 0 }
+                    provide { nostr.Signer.Local(second.duplicate()), Admission.Signing } {
+                        run(relays: [B]) { other =>
+                            provide { Live(other) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 0 }
+                        }?
+                    }
+                    // Removed and added again, the relay is asked anew.
+                    client.remove_relay(url(A)?)?
+                    let _ = client.add_relay(url(A)?)?
+                    provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 0 }
+                }?
+            }
+            assert ["$k" for k in authors_of(net, A)?] == ["${first.public_key()}", "${first.public_key()}"]
+            assert ["$k" for k in authors_of(net, B)?] == ["${second.public_key()}"]
+        }
+    }
+}
+
+/// Who signed the authentications a relay received.
+priv fn authors_of(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str) -> Vec<nostr.PublicKey>
+    fails { nostr.Error } {
+    let out: Vec<nostr.PublicKey> = []
+    for sent in frames_of(net, text)? {
+        if (try std.json.decode<nostr.ClientMessage>(sent)) is .Ok(.Auth(event)) { out.push(event.pubkey) }
+    }
+    out
+}

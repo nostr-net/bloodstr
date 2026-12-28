@@ -1,0 +1,388 @@
+/// Which relays a request goes to: the ones it names, the outbox model's (NIP-65, NIP-17), or the
+/// ones the client reads from and writes to.
+namespace nostr.client
+
+/// Keys whose relay lists are asked for in one request.
+priv const KEYS_PER_REQUEST: u64 = 500
+/// Keys one round of the background refresh looks after.
+priv const KEYS_PER_ROUND: u64 = 512
+/// Keys remembered for the background refresh.
+priv const MAX_TRACKED_KEYS: u64 = 100_000
+/// The longest wait before the first round of the background refresh, while the client is still
+/// being set up.
+priv const FIRST_REFRESH: std.time.Duration = std.time.seconds(60)
+
+priv fn role_targets(c: Hub, roles: Roles) -> Vec<Target> {
+    c.table.with { mut table => [target_of(entry) for entry in table if has_any(entry.roles, roles)] }
+}
+
+/// The relay at `url`, added without roles if it is new.
+priv fn reach(c: Hub, url: nostr.RelayUrl, mut failures: Vec<nostr.Relays.Failure>) -> Option<Target>
+    needs { Admission, std.sys.Net, std.sys.Poll } {
+    let added: Result<bool, Error> = try add_relay(c, url, RelayOptions { roles: Roles.NONE, connect: false })
+    if added is .Err(e) {
+        failures.push(unreachable(url, "$e"))
+        return .None
+    }
+    // A relay this request added has not been asked to connect yet.
+    if added is .Ok(true) && (try connect_relay(c, url)) is .Err(e) {
+        failures.push(unreachable(url, "$e"))
+        return .None
+    }
+    find_entry(c, url)
+}
+
+priv fn reach_all(c: Hub, urls: [nostr.RelayUrl], mut targets: Vec<Target>, mut failures: Vec<nostr.Relays.Failure>)
+    needs { Admission, std.sys.Net, std.sys.Poll } {
+    for url in urls {
+        let .Some(target) = move reach(c, url, mut failures) else { continue }
+        if url_of(targets.view_of(), target.key) is .None { targets.push(move target) }
+    }
+}
+
+/// The relays an event is published to.
+priv fn publish_targets(c: Hub, event: nostr.Event, to: Option<[nostr.RelayUrl]>, mut failures: Vec<nostr.Relays.Failure>) -> Vec<Target>
+    needs { Services } {
+    // The outbox learns from the event, wherever it goes.
+    if (try nostr.Outbox.learn(event, .None)) is .Err(e) { outbox_failed(e) }
+    let targets: Vec<Target> = []
+    if to is .Some(urls) {
+        reach_all(c, urls, mut targets, mut failures)
+    } else if nostr.Outbox.is_enabled() {
+        reach_all(c, outbox_relays_for(c, event).view_of(), mut targets, mut failures)
+        // Private messages go nowhere but to the recipient's inbox relays.
+        if !event.kind.is_gift_wrap() {
+            for target in role_targets(c, Roles.WRITE) {
+                if url_of(targets.view_of(), target.key) is .None { targets.push(target.clone()) }
+            }
+        }
+    } else {
+        targets = role_targets(c, Roles.WRITE)
+    }
+    targets
+}
+
+priv fn add_urls(mut urls: Vec<nostr.RelayUrl>, more: [nostr.RelayUrl]) {
+    for url in more {
+        if !urls.contains(url) { urls.push(url.clone()) }
+    }
+}
+
+priv fn relays_of_keys(keys: [nostr.PublicKey], selection: nostr.Outbox.Selection) -> Vec<nostr.RelayUrl>
+    needs { nostr.Outbox, std.Log } {
+    let urls: Vec<nostr.RelayUrl> = []
+    for key in keys { add_urls(mut urls, best_relays(key, selection).view_of()) }
+    urls
+}
+
+priv fn best_relays(key: nostr.PublicKey, selection: nostr.Outbox.Selection) -> Vec<nostr.RelayUrl> needs { nostr.Outbox, std.Log } {
+    match move try nostr.Outbox.relays(key, selection) {
+        .Ok(urls) => urls
+        .Err(e) => {
+            outbox_failed(e)
+            []
+        }
+    }
+}
+
+priv fn outbox_failed(e: nostr.Outbox.Error) needs { std.Log } {
+    if std.Log.enabled(.Error, LOG) {
+        let why = "$e"
+        std.Log.log(.Error, LOG, "The outbox failed.", [.Str("error", why)])
+    }
+}
+
+/// Where the outbox model sends an event: the author's write relays, the read relays of the keys it
+/// tags, and the relays they were seen on. A gift wrap goes to the recipient's inbox relays.
+priv fn outbox_relays_for(c: Hub, event: nostr.Event) -> Vec<nostr.RelayUrl> needs { Services } {
+    let limits = c.outbox.relays
+    let recipients: Vec<nostr.PublicKey> = event.tags.public_keys()
+    if event.kind.is_gift_wrap() {
+        // Only the `p` tags: the author of a gift wrap is random.
+        refresh(c, recipients.view_of(), [.PrivateMessages])
+        let selection = nostr.Outbox.Selection { private_messages: limits.private_messages, allowed: limits.allowed }
+        return relays_of_keys(recipients.view_of(), selection)
+    }
+    let follows = event.kind == .FollowList
+    let involved: Vec<nostr.PublicKey> = [event.pubkey]
+    if !follows { for key in recipients { if !involved.contains(key) { involved.push(key) } } }
+    refresh(c, involved.view_of(), [.ReadWrite])
+
+    let author = nostr.Outbox.Selection { write: limits.write, hints: limits.hints, delivered: limits.delivered, allowed: limits.allowed }
+    let urls = relays_of_keys([event.pubkey], author)
+    // The keys of a follow list are not addressed by it.
+    if !follows {
+        let tagged = nostr.Outbox.Selection { read: limits.read, hints: limits.hints, delivered: limits.delivered, allowed: limits.allowed }
+        add_urls(mut urls, relays_of_keys(recipients.view_of(), tagged).view_of())
+    }
+    urls
+}
+
+/// The relays a fetch, count or subscription asks, each with its filters.
+priv fn read_targets(c: Hub, filters: [nostr.Filter], to: Option<[nostr.RelayUrl]>, mut failures: Vec<nostr.Relays.Failure>)
+    -> (Vec<Target>, Vec<Vec<nostr.Filter>>) needs { Services } {
+    let targets: Vec<Target> = []
+    if to is .Some(urls) {
+        reach_all(c, urls, mut targets, mut failures)
+    } else if nostr.Outbox.is_enabled() {
+        let own: Vec<Vec<nostr.Filter>> = []
+        for filter in filters {
+            for share in outbox_split(c, filter) {
+                let .Some(target) = move reach(c, share.url, mut failures) else { continue }
+                add_filter(mut targets, mut own, move target, share.filter)
+            }
+        }
+        return (targets, own)
+    } else {
+        targets = role_targets(c, Roles.READ)
+    }
+    let own: Vec<Vec<nostr.Filter>> = [[filter.clone() for filter in filters] for _ in 0..targets.len()]
+    (targets, own)
+}
+
+priv fn add_filter(mut targets: Vec<Target>, mut own: Vec<Vec<nostr.Filter>>, move target: Target, filter: nostr.Filter) {
+    for i in 0..targets.len() {
+        if targets[i].key != target.key { continue }
+        if !own[i].contains(filter) { own[i].push(filter.clone()) }
+        return
+    }
+    targets.push(move target)
+    own.push([filter.clone()])
+}
+
+/// One relay and the part of a filter it serves.
+priv struct Share {
+    url: nostr.RelayUrl
+    filter: nostr.Filter
+}
+
+/// Whether a filter needs the relays of private messages: it asks for gift wraps, or names keys
+/// in `#p` without saying which kinds.
+priv fn wants_private_relays(filter: nostr.Filter) -> bool {
+    match filter.kinds {
+        .Some(kinds) if !kinds.is_empty() => kinds.contains(.GiftWrap) || kinds.contains(.GiftWrapEphemeral)
+        _ => filter.tags.contains(nostr.TagLetter.P)
+    }
+}
+
+/// The relays that serve a filter by the keys it names, after refreshing their relay lists.
+priv fn outbox_split(c: Hub, filter: nostr.Filter) -> Vec<Share> needs { Services } {
+    let private = wants_private_relays(filter)
+    let lists: Vec<nostr.Outbox.List> = [.ReadWrite]
+    if private { lists.push(.PrivateMessages) }
+    refresh(c, filter.public_keys().view_of(), lists.view_of())
+    let shares = split_filter(filter, private, c.outbox.relays)
+    if shares.len() > 0 { return shares }
+    // Not about keys, or no relay is known for them.
+    [Share { url: target.url.clone(), filter: filter.clone() } for target in role_targets(c, Roles.READ)]
+}
+
+/// The relays and the keys each of them was picked for.
+priv struct Picked {
+    url: nostr.RelayUrl
+    keys: Vec<nostr.PublicKey>
+}
+
+priv fn pick(mut picked: Vec<Picked>, keys: [nostr.PublicKey], selection: nostr.Outbox.Selection) needs { nostr.Outbox, std.Log } {
+    for key in keys {
+        for url in move best_relays(key, selection) { pick_one(mut picked, move url, key) }
+    }
+}
+
+priv fn pick_one(mut picked: Vec<Picked>, move url: nostr.RelayUrl, key: nostr.PublicKey) {
+    for i in 0..picked.len() {
+        if picked[i].url != url { continue }
+        if !picked[i].keys.contains(key) { picked[i].keys.push(key) }
+        return
+    }
+    picked.push(Picked { url: move url, keys: [key] })
+}
+
+/// The relays to ask for events of or about `keys`: `main`, hints, the relays that delivered
+/// them and, for private messages, their inbox relays.
+priv fn pick_relays(keys: [nostr.PublicKey], main: nostr.Outbox.Selection, private: bool, limits: nostr.Outbox.Selection) -> Vec<Picked>
+    needs { nostr.Outbox, std.Log } {
+    let picked: Vec<Picked> = []
+    pick(mut picked, keys, main)
+    pick(mut picked, keys, nostr.Outbox.Selection { hints: limits.hints, allowed: limits.allowed })
+    pick(mut picked, keys, nostr.Outbox.Selection { delivered: limits.delivered, allowed: limits.allowed })
+    if private { pick(mut picked, keys, nostr.Outbox.Selection { private_messages: limits.private_messages, allowed: limits.allowed }) }
+    for i in 0..picked.len() { picked[i].keys.sort() }
+    picked
+}
+
+/// Splits a filter by the relays that serve the keys it names; empty when there are none.
+priv fn split_filter(filter: nostr.Filter, private: bool, limits: nostr.Outbox.Selection) -> Vec<Share> needs { nostr.Outbox, std.Log } {
+    // The `#p` values that are public keys.
+    let tagged: Option<Vec<nostr.PublicKey>> = match filter.tags.get_view(nostr.TagLetter.P) {
+        .Some(values) => {
+            let keys: Vec<nostr.PublicKey> = []
+            for value in values {
+                if (try nostr.PublicKey.from_hex(value)) is .Ok(key) && !keys.contains(key) { keys.push(key) }
+            }
+            .Some(move keys)
+        }
+        .None => .None
+    }
+    if filter.authors is .Some(authors) {
+        if tagged is .Some(p) {
+            // Both sides of a conversation: every relay of any of them gets the whole filter.
+            let both: Vec<nostr.PublicKey> = [key for key in authors]
+            for key in p { if !both.contains(key) { both.push(key) } }
+            let all = nostr.Outbox.Selection {
+                read: limits.read, write: limits.write, hints: limits.hints, delivered: limits.delivered,
+                private_messages: if private { limits.private_messages } else { 0 }, allowed: limits.allowed,
+            }
+            return [Share { url: url.clone(), filter: filter.clone() } for url in relays_of_keys(both.view_of(), all)]
+        }
+        let outbox = nostr.Outbox.Selection { write: limits.write, allowed: limits.allowed }
+        let shares: Vec<Share> = []
+        for one in pick_relays(authors.view_of(), outbox, private, limits) {
+            let own = filter.clone()
+            own.authors = .Some(one.keys.clone())
+            shares.push(Share { url: one.url.clone(), filter: move own })
+        }
+        return shares
+    }
+    let .Some(p) = tagged else { return [] }
+    let inbox = nostr.Outbox.Selection { read: limits.read, allowed: limits.allowed }
+    let shares: Vec<Share> = []
+    for one in pick_relays(p.view_of(), inbox, private, limits) {
+        let own = filter.clone()
+        own.tags.insert(nostr.TagLetter.P, [key.to_hex() for key in one.keys])
+        shares.push(Share { url: one.url.clone(), filter: move own })
+    }
+    shares
+}
+
+// ---------------------------------------------------------------- relay lists
+
+/// The public keys requests named, per list, with a cursor for the background refresh.
+priv struct Tracked {
+    keys: [Vec<nostr.PublicKey>; 2] = [Vec.new(), Vec.new()]
+    known: [std.BTreeMap<nostr.PublicKey, ()>; 2] = [std.BTreeMap.new(), std.BTreeMap.new()]
+    cursor: [u64; 2] = [0, 0]
+}
+
+priv fn list_index(list: nostr.Outbox.List) -> u64 {
+    match list { .ReadWrite => 0, .PrivateMessages => 1 }
+}
+
+priv fn remember(c: Hub, keys: [nostr.PublicKey], lists: [nostr.Outbox.List]) {
+    c.tracked.with { mut t =>
+        for list in lists {
+            let i = list_index(list)
+            for key in keys {
+                if t.keys[i].len() >= MAX_TRACKED_KEYS { break }
+                if t.known[i].contains(key) { continue }
+                t.known[i].insert(key, ())
+                t.keys[i].push(key)
+            }
+        }
+    }
+}
+
+/// The next `KEYS_PER_ROUND` remembered keys of a list, continuing where the last round stopped.
+priv fn next_window(c: Hub, list: nostr.Outbox.List) -> Vec<nostr.PublicKey> {
+    c.tracked.with { mut t =>
+        let i = list_index(list)
+        let total = t.keys[i].len()
+        if total == 0 { return [] }
+        let count = std.num.min(total, KEYS_PER_ROUND)
+        let start = t.cursor[i] % total
+        t.cursor[i] = (start + count) % total
+        [t.keys[i][(start + offset) % total] for offset in 0..count]
+    }
+}
+
+/// The keys with a list of `lists` that was not looked for recently.
+priv fn outdated(keys: [nostr.PublicKey], lists: [nostr.Outbox.List]) -> Vec<nostr.PublicKey> needs { nostr.Outbox, std.Log } {
+    let out: Vec<nostr.PublicKey> = []
+    for key in keys {
+        for list in lists {
+            let fresh = match try nostr.Outbox.freshness(key, list) {
+                .Ok(freshness) => freshness == .Fresh
+                .Err(e) => {
+                    outbox_failed(e)
+                    true
+                }
+            }
+            if !fresh {
+                out.push(key)
+                break
+            }
+        }
+    }
+    out
+}
+
+/// Asks the read and discovery relays for the relay lists of `keys` that are outdated.
+priv fn refresh(c: Hub, keys: [nostr.PublicKey], lists: [nostr.Outbox.List]) needs { Services } {
+    if keys.is_empty() || !nostr.Outbox.is_enabled() { return }
+    if c.outbox.refresh is .Some(_) { remember(c, keys, lists) }
+    let stale = outdated(keys, lists)
+    if stale.is_empty() { return }
+    // Requests naming the same keys at once ask only once.
+    while !c.refreshing.acquire_timeout(1, std.time.millis(10)) {
+        if c.hosted { return }
+    }
+    defer c.refreshing.release(1)
+    let still = outdated(stale.view_of(), lists)
+    let from: u64 = 0
+    while from < still.len() {
+        let to = std.num.min(from + KEYS_PER_REQUEST, still.len())
+        refresh_keys(c, still.view_of()[from..to], lists)
+        from = to
+    }
+}
+
+priv fn refresh_keys(c: Hub, keys: [nostr.PublicKey], lists: [nostr.Outbox.List]) needs { Services } {
+    let filter = nostr.Filter {
+        authors: .Some([key for key in keys]),
+        kinds: .Some([list.kind() for list in lists]),
+    }
+    let targets = role_targets(c, Roles.READ.with(Roles.DISCOVERY))
+    if targets.is_empty() { return }
+    let own: Vec<Vec<nostr.Filter>> = [[filter.clone()] for _ in 0..targets.len()]
+    let out = Collected {}
+    // The connections hand every event to the outbox.
+    let collected: Result<bool, Error> = try collect(c, targets.view_of(), own.view_of(), .Stored { limit: max_fetched(c) }, std.u64.MAX, mut out)
+    if collected is .Err(e) {
+        if std.Log.enabled(.Error, LOG) {
+            let why = "$e"
+            std.Log.log(.Error, LOG, "Cannot refresh relay lists.", [.Str("error", why)])
+        }
+        return
+    }
+    for key in keys {
+        // Without any answer the key stays outdated, so that the next request tries again.
+        if out.answered == 0 && !(out.events.any { event => event.pubkey == key }) { continue }
+        for list in lists {
+            if (try nostr.Outbox.mark_checked(key, list)) is .Err(e) { outbox_failed(e) }
+        }
+    }
+}
+
+/// Keeps the relay lists of the keys requests named fresh, until the client stops.
+priv fn refresh_in_background(c: Hub) needs { Services } {
+    // One thread cannot wait here: every request still refreshes what it needs.
+    if c.hosted || !nostr.Outbox.is_enabled() { return }
+    let .Some(interval) = c.outbox.refresh else { return }
+    let pause = std.num.min(nanoseconds(interval), nanoseconds(FIRST_REFRESH))
+    while !c.stopping.wait_timeout(pause) {
+        for list in [nostr.Outbox.List.ReadWrite, .PrivateMessages] { refresh_round(c, list) }
+        pause = nanoseconds(interval)
+    }
+}
+
+priv fn refresh_round(c: Hub, list: nostr.Outbox.List) needs { Services } {
+    let keys = next_window(c, list)
+    // Topped up with what the outbox knows as longest unchecked.
+    if keys.len() < KEYS_PER_ROUND {
+        match move try nostr.Outbox.stale(list, KEYS_PER_ROUND - keys.len()) {
+            .Ok(stale) => for key in stale { if !keys.contains(key) { keys.push(key) } }
+            .Err(e) => outbox_failed(e)
+        }
+    }
+    refresh(c, keys.view_of(), [list])
+}

@@ -1,0 +1,43 @@
+/// NIP-89: the `client` tag naming the application that published an event.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/89.md>
+namespace nostr.nip89
+
+/// The application that published an event: `["client", name, address?, relay?]`.
+@derive(Eq, Hash, Show)
+pub struct Client {
+    pub name: str
+    pub handler: Option<Client.Handler> = .None
+}
+
+/// The application's handler information event (kind 31990).
+@derive(Eq, Hash, Show)
+pub struct Client.Handler {
+    pub address: nostr.Address
+    /// Where the event can be found.
+    pub relay: Option<nostr.RelayUrl> = .None
+}
+
+/// An address or relay hint that does not parse is left out.
+pub fn Client.parse(tag: nostr.Tag) -> Client fails { nostr.Error } {
+    if tag.name() != "client" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let client = Client { name: tag.field(1)?.to_owned() }
+    if tag.get(2) is .Some(text) {
+        if (try nostr.Address.parse(text.to_owned())) is .Ok(address) {
+            let relay: Option<nostr.RelayUrl> = (try tag.relay_url(3)).ok()
+            client.handler = .Some(Client.Handler { address: address.clone(), relay })
+        }
+    }
+    client
+}
+
+impl nostr.ToTag for Client {
+    fn write_tag(x: Client, mut w: nostr.Tag.Writer) {
+        w.push("client")
+        w.push(x.name)
+        if x.handler is .Some(handler) {
+            w.push("${handler.address}")
+            if handler.relay is .Some(relay) { w.push(relay.as_str()) }
+        }
+    }
+}

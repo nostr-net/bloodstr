@@ -1,0 +1,106 @@
+/// Connections whose messages are moved by their host rather than over a socket: a browser, where
+/// the page's `WebSocket` does the dialing, TLS and framing. [[Conn.piped]] gives the connection
+/// and the [[Pipe]] the host drives.
+namespace wsocket;
+
+priv struct PipeState {
+    /// Messages from the peer, not yet read.
+    priv incoming: std.VecDeque<Message>,
+    /// Messages to the peer, not yet taken by the host.
+    priv outgoing: std.VecDeque<Message>,
+    priv connecting: bool = true,
+    /// Why no more messages will come.
+    priv ended: Option<Error> = .None,
+    /// The connection was closed or aborted.
+    priv released: bool = false,
+}
+
+/// The host's end of a piped connection. It must be consumed by [[Pipe.release]].
+pub linear struct Pipe {
+    priv state: std.sync.Shared<std.sync.Mutex<PipeState>>,
+}
+
+/// A client connection that is still being made, and its host end. No call on such a connection
+/// blocks: `recv` and `wait` answer with what the host has delivered.
+pub fn Conn.piped(config: Config = Config {}) -> (Conn, Pipe) {
+    let state = std.sync.Shared.new_mutex(PipeState { incoming: std.VecDeque.new(), outgoing: std.VecDeque.new() })
+    let pipe = Pipe { state: state.share() }
+    (Conn { link: .Piped { state }, slot: std.sync.IoSlot.new(), proto: proto_new(.Client, config, "") }, pipe)
+}
+
+/// Whether the connection is still being made. Only a piped one connects after it was returned.
+pub fn Conn.is_connecting(c: Conn) -> bool {
+    match c.link {
+        .Piped { state } => std.sync.Shared.with_mutex(state) { mut p => p.connecting }
+        .Plain { .. } | .Tls { .. } | .Tls12 { .. } | .Closed => false
+    }
+}
+
+/// Reports the connection as made.
+pub fn Pipe.connected(pipe: Pipe) {
+    std.sync.Shared.with_mutex(pipe.state) { mut p => p.connecting = false }
+}
+
+/// Hands a message of the peer to the connection.
+pub fn Pipe.deliver(pipe: Pipe, move message: Message) {
+    let slot: Option<Message> = .Some(message)
+    std.sync.Shared.with_mutex(pipe.state) { mut p =>
+        if std.mem.replace(mut slot, .None) is .Some(m) { p.incoming.push_back(m) }
+    }
+}
+
+/// Ends the connection: once the delivered messages are read, the next read fails with `why`
+/// (`Closed` for an orderly end).
+pub fn Pipe.end(pipe: Pipe, why: Error) {
+    std.sync.Shared.with_mutex(pipe.state) { mut p =>
+        p.connecting = false
+        if p.ended is .None { p.ended = .Some(why.clone()) }
+    }
+}
+
+/// The next message to send to the peer. A `Close` asks for the closing handshake.
+pub fn Pipe.take(pipe: Pipe) -> Option<Message> {
+    std.sync.Shared.with_mutex(pipe.state) { mut p => p.outgoing.pop_front() }
+}
+
+/// Whether the connection is gone: what `take` still has is the last to send.
+pub fn Pipe.is_released(pipe: Pipe) -> bool {
+    std.sync.Shared.with_mutex(pipe.state) { mut p => p.released }
+}
+
+/// Drops the host's end.
+pub fn Pipe.release(move pipe: Pipe) {
+    let Pipe { state } = move pipe
+    state.release_mutex()
+}
+
+priv fn pipe_send(state: view std.sync.Shared<std.sync.Mutex<PipeState>>, message: Message) {
+    std.sync.Shared.with_mutex(state) { mut p => p.outgoing.push_back(message.clone()) }
+}
+
+priv fn pipe_receive(state: view std.sync.Shared<std.sync.Mutex<PipeState>>, max: u64) -> Option<Message> fails { Error } {
+    let got: Option<Message> = std.sync.Shared.with_mutex(state) { mut p => p.incoming.pop_front() }
+    match move got {
+        .Some(message) => {
+            let size: u64 = match message {
+                .Text(text) => text.len()
+                .Binary(data) | .Ping(data) | .Pong(data) => data.len()
+                .Close(_) => 0
+            }
+            if size > max { fail .TooLarge { len: size, max } }
+            .Some(message)
+        }
+        .None => {
+            if (std.sync.Shared.with_mutex(state) { mut p => p.ended.clone() }) is .Some(why) { fail why }
+            .None
+        }
+    }
+}
+
+priv fn pipe_release(move state: std.sync.Shared<std.sync.Mutex<PipeState>>) {
+    std.sync.Shared.with_mutex(state) { mut p =>
+        p.released = true
+        p.incoming.clear()
+    }
+    state.release_mutex()
+}

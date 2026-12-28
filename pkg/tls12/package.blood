@@ -1,0 +1,13 @@
+/// Blood's cryptography and TLS are EARLY PRE-ALPHA and UNAUDITED. Do not use them in production.
+/// Their APIs will change.
+///
+/// `tls12`: a TLS 1.2 client (ECDHE with AEAD suites only), sans-I/O, plus a stream over
+/// `std.sys.Net`, for servers that cannot speak TLS 1.3. `.Fs` is declared only because `tls`
+/// declares it.
+Package {
+    name: "tls12"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

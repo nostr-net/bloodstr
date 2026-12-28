@@ -1,0 +1,144 @@
+/// Matching a filter against stored events without decoding them.
+namespace nostr.lmdb
+
+/// The accepted values of one `#<letter>` query, sorted.
+priv struct TagValues {
+    letter: u8
+    values: Vec<str>
+}
+
+/// A filter prepared for the stored form. The lists are sorted and without duplicates.
+priv struct Query {
+    ids: Option<Vec<nostr.EventId>>
+    authors: Option<Vec<nostr.PublicKey>>
+    kinds: Option<Vec<u16>>
+    tags: Vec<TagValues>
+    since: u64
+    until: u64
+    /// The NIP-50 text in ASCII lowercase.
+    search: Option<Vec<u8>>
+    limit: u64
+}
+
+priv fn sorted_set<T: Ord + std.Eq + std.Copy>(move values: Vec<T>) -> Vec<T> {
+    let out = values
+    out.sort()
+    out.dedup()
+    move out
+}
+
+priv fn compile(filter: nostr.Filter) -> Query {
+    let tags: Vec<TagValues> = []
+    filter.tags.for_each { name, values =>
+        let sorted = values.clone()
+        sorted.sort()
+        sorted.dedup()
+        tags.push(TagValues { letter: name.to_byte(), values: move sorted })
+    }
+    Query {
+        ids: match filter.ids { .Some(ids) => .Some(sorted_set(ids.clone())), .None => .None }
+        authors: match filter.authors { .Some(keys) => .Some(sorted_set(keys.clone())), .None => .None }
+        kinds: match filter.kinds { .Some(kinds) => .Some(sorted_set([kind.to_u16() for kind in kinds])), .None => .None }
+        tags
+        since: match filter.since { .Some(t) => t.secs, .None => 0 }
+        until: match filter.until { .Some(t) => t.secs, .None => std.u64.MAX }
+        search: match filter.search {
+            .Some(text) => .Some([std.text.ascii_lower(text.byte(i)) for i in 0..text.len()])
+            .None => .None
+        }
+        limit: filter.limit ?? std.u64.MAX
+    }
+}
+
+/// Whether no event can match: an empty list, an empty time window or a limit of 0.
+priv fn matches_nothing(q: Query) -> bool {
+    if q.limit == 0 || q.since > q.until { return true }
+    if q.ids is .Some(ids) && ids.is_empty() { return true }
+    if q.authors is .Some(authors) && authors.is_empty() { return true }
+    if q.kinds is .Some(kinds) && kinds.is_empty() { return true }
+    for tag in q.tags { if tag.values.is_empty() { return true } }
+    false
+}
+
+/// Whether the sorted `values` hold `value`.
+priv fn holds(values: [str], value: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = values.len()
+    while lo < hi {
+        let mid: u64 = lo + (hi - lo) / 2
+        match std.bytes.cmp(values[mid], value) {
+            .Less => lo = mid + 1,
+            .Greater => hi = mid,
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+priv fn tags_match(tags: [TagValues], e: EventView) -> bool {
+    if tags.is_empty() { return true }
+    let missing: u64 = tags.len()
+    // One bit per queried letter already satisfied. There are at most 52 letters.
+    let done: u64 = 0
+    for i in 0..tag_count(e) {
+        let .Some(f) = tag_at(e, i) else { continue }
+        if f.len < 2 { continue }
+        let .Some(letter) = tag_letter(field_at(f, 0)) else { continue }
+        for q in 0..tags.len() {
+            if tags[q].letter != letter { continue }
+            if (done >> q) & 1 == 0 && holds(tags[q].values.view_of(), field_at(f, 1)) {
+                done |= 1 << q
+                missing -= 1
+                if missing == 0 { return true }
+            }
+            break
+        }
+    }
+    false
+}
+
+/// Whether `content` contains the ASCII-lowercase `query`, ignoring ASCII case. Nothing contains
+/// the empty query.
+priv fn contains_folded(content: [u8], query: [u8]) -> bool {
+    if query.is_empty() || query.len() > content.len() { return false }
+    let first: u8 = query[0]
+    for at in 0..content.len() - query.len() + 1 {
+        if std.text.ascii_lower(content[at]) != first { continue }
+        let n: u64 = 1
+        while n < query.len() && std.text.ascii_lower(content[at + n]) == query[n] { n += 1 }
+        if n == query.len() { return true }
+    }
+    false
+}
+
+/// NIP-50: the content, else the value of a `title`, `description`, `subject` or `name` tag.
+priv fn search_match(e: EventView, query: [u8]) -> bool {
+    if contains_folded(content_of(e), query) { return true }
+    for i in 0..tag_count(e) {
+        let .Some(f) = tag_at(e, i) else { continue }
+        if f.len < 2 { continue }
+        let name: [u8] = field_at(f, 0)
+        let searched: bool = std.bytes.eq(name, b"title") || std.bytes.eq(name, b"description")
+            || std.bytes.eq(name, b"subject") || std.bytes.eq(name, b"name")
+        if searched && contains_folded(field_at(f, 1), query) { return true }
+    }
+    false
+}
+
+priv fn wanted<T: Ord>(set: Option<Vec<T>>, value: T) -> bool {
+    match set {
+        .Some(values) => (try values.binary_search(value)) is .Ok(_)
+        .None => true
+    }
+}
+
+/// Whether the stored event passes every condition of the query.
+priv fn matches(q: Query, e: EventView) -> bool {
+    if q.ids is .Some(_) && !wanted(q.ids, event_id_of(e)) { return false }
+    if q.authors is .Some(_) && !wanted(q.authors, nostr.PublicKey { bytes: array_32(pubkey_of(e)) }) { return false }
+    if !wanted(q.kinds, e.kind) { return false }
+    if e.created_at < q.since || e.created_at > q.until { return false }
+    if !tags_match(q.tags.view_of(), e) { return false }
+    if q.search is .Some(text) { return search_match(e, text.view_of()) }
+    true
+}

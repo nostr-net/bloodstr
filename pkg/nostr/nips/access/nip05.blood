@@ -1,0 +1,133 @@
+/// NIP-05: `name@domain` internet identifiers for public keys. Fetching is the caller's, and
+/// must not follow redirects.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/05.md>
+namespace nostr.nip05
+
+@derive(Eq)
+pub enum Error {
+    /// Not `name@domain` or a bare domain name.
+    InvalidIdentifier
+    /// The `nostr.json` document is not JSON.
+    InvalidDocument { cause: std.json.Bad }
+    /// The document has no valid key for the name.
+    NotListed
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidIdentifier => s.push("not a `name@domain` identifier")
+            .InvalidDocument { cause } => s.push("invalid nostr.json: $cause")
+            .NotListed => s.push("the domain lists no key for the name")
+        }
+    }
+}
+
+/// A `name@domain` identifier. A bare domain stands for `_@domain`.
+@derive(Eq, Ord, Hash)
+pub struct Identifier {
+    priv name: str
+    priv domain: str
+    priv url: nostr.Url
+}
+
+pub fn Identifier.parse(text: str) -> Identifier fails { Error } {
+    let name: view str = "_"
+    let domain: view str = text
+    if (try text.find("@")) is .Ok(at) {
+        name = text[..at]
+        domain = text[at + 1..]
+    }
+    if !is_local_part(name) || !is_host_name(domain) { fail .InvalidIdentifier }
+    // With both parts checked, the URL can only be the well-known one of this domain.
+    let parsed = try nostr.Url.parse("https://$domain/.well-known/nostr.json?name=$name")
+    let .Ok(url) = move parsed else { fail .InvalidIdentifier }
+    // An IP address is no domain.
+    if url.domain().is_none() { fail .InvalidIdentifier }
+    Identifier { name: name.to_owned(), domain: domain.to_owned(), url }
+}
+
+/// Letters, digits, `-`, `_` and `.`.
+priv fn is_local_part(name: str) -> bool {
+    if name.is_empty() { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' { return false }
+    }
+    true
+}
+
+/// Dot-separated labels of letters, digits and inner `-`.
+priv fn is_host_name(domain: str) -> bool {
+    let start: u64 = 0
+    for i in 0..=domain.len() {
+        if i < domain.len() && domain.byte(i) != '.' {
+            let b = domain.byte(i)
+            if !std.text.is_ascii_alnum(b) && b != '-' { return false }
+            continue
+        }
+        if i == start || domain.byte(start) == '-' || domain.byte(i - 1) == '-' { return false }
+        start = i + 1
+    }
+    true
+}
+
+pub fn Identifier.name(id: Identifier) -> view str { id.name }
+pub fn Identifier.domain(id: Identifier) -> view str { id.domain }
+/// Where to `GET` the `nostr.json` document.
+pub fn Identifier.url(id: Identifier) -> view nostr.Url { id.url }
+
+impl Show for Identifier {
+    fn show(x: Identifier, mut s: str) {
+        s.push(x.name)
+        s.push("@")
+        s.push(x.domain)
+    }
+}
+
+/// What a `nostr.json` document says about one identifier.
+@derive(Eq)
+pub struct Profile {
+    pub public_key: nostr.PublicKey
+    pub relays: Vec<nostr.RelayUrl> = []
+    /// Where the NIP-46 remote signer of this key listens.
+    pub nip46_relays: Vec<nostr.RelayUrl> = []
+}
+
+/// Reads the document fetched from [[Identifier.url]]. The identifier belongs to a key when
+/// the profile's `public_key` is that key. A relay list with a bad entry counts as empty.
+pub fn Identifier.profile(id: Identifier, document: str) -> Profile fails { Error } {
+    let json = std.json.decode<std.json.Value>(document) catch { bad => fail Error.InvalidDocument { cause: bad } }
+    let .Some(public_key) = key_of(json, id.name) else { fail .NotListed }
+    let hex = public_key.to_hex()
+    // NIP-46 puts `relays` straight under `nip46`; older documents list them per key.
+    let nip46_relays: Vec<nostr.RelayUrl> = []
+    if json.get_view("nip46") is .Some(signer) {
+        nip46_relays = relay_urls(match signer.get_view("relays") {
+            .Some(list) => .Some(list)
+            .None => signer.get_view(hex)
+        })
+    }
+    let relays: Vec<nostr.RelayUrl> = []
+    if json.get_view("relays") is .Some(by_key) { relays = relay_urls(by_key.get_view(hex)) }
+    Profile { public_key, relays, nip46_relays }
+}
+
+priv fn key_of(json: std.json.Value, name: str) -> Option<nostr.PublicKey> {
+    let hex = json.get_view("names")?.get_view(name)?.as_str_view()?
+    (try nostr.PublicKey.from_hex(hex)).ok()
+}
+
+priv fn relay_urls(value: Option<view std.json.Value>) -> Vec<nostr.RelayUrl> {
+    let relays: Vec<nostr.RelayUrl> = []
+    let .Some(list) = value else { return relays }
+    for i in 0..list.len() {
+        let .Some(item) = list.at_view(i) else { return [] }
+        let .Some(text) = item.as_str_view() else { return [] }
+        let parsed = try nostr.RelayUrl.parse(text)
+        let .Ok(url) = move parsed else { return [] }
+        relays.push(move url)
+    }
+    relays
+}

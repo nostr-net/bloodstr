@@ -1,0 +1,14 @@
+/// Makes the `Authorization` header that signs one HTTP request, and checks it as the server does (NIP-98).
+namespace examples.http_auth
+
+pub fn main() fails { nostr.Error, nostr.nip98.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let request = nostr.nip98.Request { url: nostr.Url.parse("https://example.com/upload")?, method: .Post }
+
+        let header = provide { nostr.Signer.Local(nostr.Keys.generate()?) } { request.authorization()? }
+        std.sys.Stdio.write_out("Authorization: $header\n")?
+
+        let author = request.verify(header, nostr.Timestamp.now())?
+        std.sys.Stdio.write_out("signed by $author\n")?
+    }
+}

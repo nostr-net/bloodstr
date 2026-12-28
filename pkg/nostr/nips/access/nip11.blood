@@ -1,0 +1,110 @@
+/// NIP-11: the relay information document. A relay serves it over HTTP at its own address;
+/// read and write it with `std.json`. Fetching is the caller's.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/11.md>
+namespace nostr.nip11
+
+/// What a request for the document sends as `Accept`.
+pub const MEDIA_TYPE: str = "application/nostr+json"
+
+/// Where to `GET` the document of `relay`: its address over HTTP.
+pub fn url(relay: nostr.RelayUrl) -> nostr.Url fails { nostr.Error } {
+    // `ws` becomes `http` and `wss` becomes `https`.
+    let address: view str = relay.as_str()
+    nostr.Url.parse("http${address[2..]}")?
+}
+
+/// What a relay says about itself.
+@derive(Eq, std.Json)
+pub struct Document {
+    @std.Json(omit_empty)
+    pub name: Option<str> = .None
+    @std.Json(omit_empty)
+    pub description: Option<str> = .None
+    /// The operator's key.
+    @std.Json(omit_empty)
+    pub pubkey: Option<nostr.PublicKey> = .None
+    /// The relay's own key.
+    @std.Json(rename: "self", omit_empty)
+    pub self_pubkey: Option<nostr.PublicKey> = .None
+    @std.Json(omit_empty)
+    pub contact: Option<str> = .None
+    @std.Json(omit_empty)
+    pub supported_nips: Option<Vec<u16>> = .None
+    @std.Json(omit_empty)
+    pub software: Option<str> = .None
+    @std.Json(omit_empty)
+    pub version: Option<str> = .None
+    @std.Json(omit_empty)
+    pub limitation: Option<Limitation> = .None
+    @std.Json(omit_empty)
+    pub payments_url: Option<nostr.Url> = .None
+    @std.Json(omit_empty)
+    pub fees: Option<Fees> = .None
+    @std.Json(omit_empty)
+    pub icon: Option<nostr.Url> = .None
+    @std.Json(omit_empty)
+    pub banner: Option<nostr.Url> = .None
+    @std.Json(omit_empty)
+    pub terms_of_service: Option<nostr.Url> = .None
+}
+
+/// Limits the relay puts on clients. Lengths are in bytes, except `max_content_length`,
+/// which counts characters.
+@derive(Eq, std.Json)
+pub struct Limitation {
+    @std.Json(omit_empty)
+    pub max_message_length: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub max_subscriptions: Option<u32> = .None
+    /// The largest `limit` of a filter.
+    @std.Json(omit_empty)
+    pub max_limit: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub max_subid_length: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub max_event_tags: Option<u32> = .None
+    @std.Json(omit_empty)
+    pub max_content_length: Option<u32> = .None
+    /// NIP-13 leading zero bits.
+    @std.Json(omit_empty)
+    pub min_pow_difficulty: Option<u8> = .None
+    @std.Json(omit_empty)
+    pub auth_required: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub payment_required: Option<bool> = .None
+    @std.Json(omit_empty)
+    pub restricted_writes: Option<bool> = .None
+    /// How many seconds in the past `created_at` may lie.
+    @std.Json(omit_empty)
+    pub created_at_lower_limit: Option<u64> = .None
+    /// How many seconds in the future `created_at` may lie.
+    @std.Json(omit_empty)
+    pub created_at_upper_limit: Option<u64> = .None
+    /// The `limit` of a filter that has none.
+    @std.Json(omit_empty)
+    pub default_limit: Option<u32> = .None
+}
+
+@derive(Eq, std.Json)
+pub struct Fees {
+    @std.Json(omit_empty)
+    pub admission: Vec<Fee> = []
+    @std.Json(omit_empty)
+    pub subscription: Vec<Fee> = []
+    @std.Json(omit_empty)
+    pub publication: Vec<Fee> = []
+}
+
+@derive(Eq, std.Json)
+pub struct Fee {
+    pub amount: u64
+    /// Such as `msats`.
+    pub unit: str
+    /// Seconds the payment lasts.
+    @std.Json(omit_empty)
+    pub period: Option<u64> = .None
+    /// The kinds the payment allows to publish.
+    @std.Json(omit_empty)
+    pub kinds: Option<Vec<nostr.Kind>> = .None
+}

@@ -1,0 +1,57 @@
+/// What a relay asks before it takes an event or answers a query.
+namespace nostr.relay
+
+/// The program's say in what a relay stores and serves. A policy of your own wraps another and
+/// overrides what it decides:
+///
+///     layer Members(members: ..): Policy needs { Policy } {
+///         fn write(event: nostr.Event, context: Policy.Context) -> Policy.Write { .. }
+///         ..
+///     }
+///     provide { Policy.Open, Members(..) } { .. }
+///
+/// Both are asked by the workers, so a slow answer holds back only the later messages of the same
+/// connection.
+pub shareable service Policy default Policy.Open {
+    /// Asked about an event that passed every check of the relay, before it is stored.
+    fn write(event: nostr.Event, context: Policy.Context) -> Policy.Write
+    /// Asked about each filter of a `REQ`, `COUNT` or `NEG-OPEN`, which it may narrow or widen.
+    fn read(mut filter: nostr.Filter, context: Policy.Context) -> Policy.Read
+}
+
+/// Accepts every event and query.
+pub layer Policy.Open: Policy {
+    fn write(_event: nostr.Event, _context: Policy.Context) -> Policy.Write { .Accept }
+    fn read(mut _filter: nostr.Filter, _context: Policy.Context) -> Policy.Read { .Accept }
+}
+
+/// Who is asking.
+pub struct Policy.Context {
+    /// The address of the connection.
+    pub peer: std.sys.SocketAddr
+    /// The key the client authenticated with (NIP-42).
+    pub public_key: Option<nostr.PublicKey>
+}
+
+/// The answer about an event.
+@derive(Eq)
+pub enum Policy.Write {
+    Accept
+    /// `OK` false with `<prefix>: <message>`. With `.AuthRequired` the client is also challenged.
+    Refuse { prefix: nostr.RelayMessage.Prefix, message: str }
+    /// `OK` true with `<prefix>: <message>`, but the event is neither stored nor sent on.
+    Ignore { prefix: nostr.RelayMessage.Prefix, message: str }
+}
+
+/// The answer about a filter.
+@derive(Eq)
+pub enum Policy.Read {
+    Accept
+    /// `CLOSED` (or `NEG-ERR`) with `<prefix>: <message>`. With `.AuthRequired` the client is also
+    /// challenged.
+    Refuse { prefix: nostr.RelayMessage.Prefix, message: str }
+}
+
+/// An empty memory store, a policy that accepts everything, no peer addresses and no log: what a
+/// test provides besides the host and the tasks.
+pub bundle Defaults = { nostr.Store.Memory, Policy.Open, Peers.Unknown, std.Log.Null }

@@ -1,0 +1,163 @@
+/// Signers and wallets on relays that do not confirm, or that end subscriptions.
+namespace nostr.client
+
+priv bundle UnreliableWorld = { std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks, std.Log.Null, AuthPrompt.Ignore }
+
+priv fn some_relay() -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse("wss://relay.example.com")? }
+
+/// Relays that answer every publication with `refusal` and never deliver anything.
+priv layer Relays.Unconfirming(refusal: nostr.Relays.Refusal): nostr.Relays needs { std.sys.Clock } {
+    // Never released: acquiring it is a pause.
+    let pause: std.sync.Semaphore = std.sync.Semaphore.new(0)
+
+    fn publish_to(event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt fails { nostr.Relays.Error } {
+        let receipt = nostr.Relays.Receipt { id: event.id }
+        let url = some_relay() catch { _ => fail nostr.Relays.Error.NoRelays }
+        receipt.refused.push(nostr.Relays.Failure { relay: url, refusal: refusal.clone() })
+        receipt
+    }
+    fn fetch_from(_filters: [nostr.Filter], _to: Option<[nostr.RelayUrl]>) -> Vec<nostr.Event> { [] }
+    fn count(_filter: nostr.Filter) -> u64 { 0 }
+    fn subscribe_to(_filters: [nostr.Filter], _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Subscription {
+        nostr.Relays.Subscription.new(1)
+    }
+    fn receive(_id: u64, deadline: Option<u64>) -> Option<nostr.Relays.Update> {
+        while (deadline ?? 0) > std.sys.Clock.now() { let _ = pause.acquire_timeout(1, std.time.millis(1)) }
+        .None
+    }
+    fn unsubscribe(_id: u64) {}
+}
+
+/// The outcome of a payment and of a signer request when a relay answers publications with `refusal`.
+priv fn outcomes(refusal: nostr.Relays.Refusal) -> (str, str)
+    needs { std.sys.Clock, std.sys.Random, AuthPrompt } fails { nostr.Error } {
+    let wallet = nostr.Keys.generate()?
+    defer wallet.wipe()
+    let app = nostr.Keys.generate()?
+    defer app.wipe()
+    let url = some_relay()?
+    provide { Relays.Unconfirming(refusal.clone()) } {
+        let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+        let paid: str = provide { Wallet.Live(move uri, .{ timeout: std.time.millis(20), cipher: .Some(.Nip44) }) } {
+            match (try Wallet.pay_keysend(.{ amount: 5, pubkey: "02ab" })) {
+                .Ok(_) => "paid"
+                .Err(e) => match e { .TimedOut => "unknown", .Unavailable { .. } => "unsent", _ => "other" }
+            }
+        }
+        let remote = Remote { signer: wallet.public_key(), relays: [url.clone()], timeout: std.time.millis(20) }
+        let asked: str = match move try ask(remote, app, .Ping) {
+            .Ok(_) => "answered"
+            .Err(e) => match e { .TimedOut => "unknown", .Unavailable { .. } => "unsent", _ => "other" }
+        }
+        (paid, asked)
+    }
+}
+
+test "a request a relay may have delivered is not reported as unsent" {
+    provide { UnreliableWorld } {
+        let silent: nostr.Relays.Refusal = .TimedOut
+        let lost: nostr.Relays.Refusal = .ConnectionLost { detail: "reset" }
+        for refusal in [silent, lost] {
+            let (paid, asked) = outcomes(refusal)?
+            assert paid == "unknown" && asked == "unknown"
+        }
+        let refused = nostr.Relays.Refusal.rejected("blocked: no")
+        let unsent: nostr.Relays.Refusal = .Unreachable { detail: "down" }
+        for refusal in [refused, unsent] {
+            let (paid, asked) = outcomes(refusal)?
+            assert paid == "unsent" && asked == "unsent"
+        }
+    }
+}
+
+test "an invitation is served although no relay confirmed the response" {
+    provide { UnreliableWorld } {
+        provide { Relays.Unconfirming(.TimedOut), nostr.Signer.Local(nostr.Keys.generate()?), Approval.All } {
+            let client = nostr.Keys.generate()?
+            defer client.wipe()
+            let text = "nostrconnect://${client.public_key()}?relay=wss%3A%2F%2Frelay.example.com&secret=s3"
+            let invitation = nostr.nip46.ConnectUri.parse(text)?
+            defer invitation.wipe()
+            serve_invitation(nostr.Keys.generate()?, invitation) { => () }?
+        }
+    }
+}
+
+/// Relays whose first subscription loses all of them (`whole`) or only one, and whose second one
+/// delivers `request`. What is published goes to `published`.
+priv layer Relays.Ending(whole: bool, move request: nostr.Event, published: std.sync.Channel<nostr.Kind>): nostr.Relays
+    needs { std.sys.Clock } {
+    let pause: std.sync.Semaphore = std.sync.Semaphore.new(0)
+    let opened: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    let delivered: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let ended: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn publish_to(event: nostr.Event, _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt {
+        let _ = published.try_send(event.kind)
+        nostr.Relays.Receipt { id: event.id }
+    }
+    fn fetch_from(_filters: [nostr.Filter], _to: Option<[nostr.RelayUrl]>) -> Vec<nostr.Event> { [] }
+    fn count(_filter: nostr.Filter) -> u64 { 0 }
+    fn subscribe_to(_filters: [nostr.Filter], _to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Subscription {
+        nostr.Relays.Subscription.new(opened.fetch_add(1, .SeqCst) + 1)
+    }
+    fn receive(id: u64, deadline: Option<u64>) -> Option<nostr.Relays.Update> fails { nostr.Relays.Error } {
+        let url = some_relay() catch { _ => fail nostr.Relays.Error.NoRelays }
+        if id == 1 {
+            let said = ended.fetch_add(1, .SeqCst)
+            if whole {
+                if said == 0 { return .None }
+                fail nostr.Relays.Error.Closed
+            }
+            if said == 0 { return .Some(.Closed { relay: url, refusal: nostr.Relays.Refusal.rejected("error: gone") }) }
+        } else if !delivered.swap(true, .SeqCst) {
+            return .Some(.Event { event: request.clone(), relay: url })
+        }
+        while (deadline ?? 0) > std.sys.Clock.now() { let _ = pause.acquire_timeout(1, std.time.millis(1)) }
+        .None
+    }
+    fn unsubscribe(_id: u64) {}
+}
+
+test "a served wallet subscribes again when its relays end the subscription" {
+    provide { UnreliableWorld } { assert answers_after_ending(true)? }
+}
+
+test "a served wallet subscribes again when one of its relays ends the subscription" {
+    provide { UnreliableWorld } { assert answers_after_ending(false)? }
+}
+
+/// Whether a served wallet answers the request only a later subscription delivers.
+priv fn answers_after_ending(whole: bool) -> bool
+    needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.Log } fails { nostr.Error, nostr.nip47.Error, Wallet.Error } {
+    let wallet = nostr.Keys.generate()?
+    defer wallet.wipe()
+    let app = nostr.Keys.generate()?
+    defer app.wipe()
+    let url = some_relay()?
+    let uri = nostr.nip47.Uri.new(wallet.public_key(), [url.clone()], app.duplicate())
+    defer uri.wipe()
+    let call: nostr.nip47.Request = .GetInfo
+    let signed = call.sign(uri, .Nip44)?
+    // Dated after the start of the server, which follows.
+    let at = nostr.Timestamp { secs: signed.created_at.secs + 3 }
+    let request = nostr.Draft { kind: signed.kind, content: signed.content.clone(), tags: signed.tags.clone(), created_at: .Some(at) }.sign(app)?
+    let published: std.sync.Channel<nostr.Kind> = std.sync.Channel.new(4)
+    defer published.release()
+    provide { Relays.Ending(whole, move request, published), Wallet.Fake } {
+        serve_until_answered(wallet, app.public_key(), url, published)?
+    }
+}
+
+priv fn serve_until_answered(wallet: nostr.Keys, client: nostr.PublicKey, url: nostr.RelayUrl, published: std.sync.Channel<nostr.Kind>) -> bool
+    needs { nostr.Relays, Wallet, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Wallet.Error } {
+    let answered = false
+    serve_wallet(wallet.duplicate(), client: client, relays: [url.clone()], methods: [.GetInfo]) { =>
+        // The info event comes first.
+        while !answered {
+            let .Ok(kind) = published.recv_timeout(10_000_000_000) else { break }
+            answered = kind == .WalletConnectResponse
+        }
+    }?
+    answered
+}

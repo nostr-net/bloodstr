@@ -1,0 +1,431 @@
+// Transactions: snapshots, the dirty pages of the writer and commit.
+namespace lmdb
+
+/// What a transaction knows about one database handle.
+@derive(Copy)
+priv struct DbState {
+    /// `tree` holds this transaction's view of the database.
+    priv loaded: bool
+    /// The database's record needs writing to the main database at commit.
+    priv dirty: bool
+    priv tree: Tree
+}
+
+priv struct State {
+    priv write: bool
+    priv failed: bool
+    priv changed: bool
+    priv psize: u64
+    /// The snapshot of a reader, or the id this writer commits as.
+    priv txnid: u64
+    priv main: Tree
+    priv free: Tree
+    priv mapsize: u64
+    /// The first page number past the database.
+    priv next_pgno: u64
+    priv max_pages: u64
+    /// Reader slot of this transaction, or `NO_SLOT`.
+    priv slot: u64
+    priv handle: std.SharedRwHandle
+    priv max_readers: u64
+    priv dbs: Vec<DbState>
+    /// Dirty pages (an overflow run is one buffer), `ix` mapping page numbers to them.
+    priv pages: Vec<std.bytes.Bytes>
+    priv ix: Map<u64, u64>
+    priv spare: Vec<u64>
+    /// Pages of the previous snapshot this writer stopped using.
+    priv freed: Vec<u64>
+    /// Pages this writer allocated and then dropped, free to use again.
+    priv loose: Vec<u64>
+    /// Reclaimed free pages, in descending order.
+    priv pool: Vec<u64>
+    /// Transaction ids of the free-list records merged into `pool`.
+    priv reclaimed: Vec<u64>
+    /// Records older than this may be reclaimed; 0 until first needed.
+    priv oldest: u64
+    /// Set while the free list itself is written.
+    priv saving: bool
+    /// Counts modifications, so cursors know when to find their place again.
+    priv seq: u64
+}
+
+/// A read-only snapshot. Keys and values read through it stay borrowed from it. Any number may be
+/// open, in any task, also while a writer works.
+pub linear struct ReadTxn {
+    priv env: std.sync.Shared<Inner>
+    priv map: std.ReadMap
+    priv st: State
+}
+
+/// The one write transaction of an environment: a snapshot and its uncommitted changes. Read
+/// through `as_read`.
+pub linear struct WriteTxn {
+    priv read: ReadTxn
+    /// The writer's lock-file descriptor, holding the `flock` that excludes other writers.
+    priv wlock: Option<std.os.Fd>
+}
+
+priv fn new_state(psize: u64, meta: Meta, write: bool, handle: std.SharedRwHandle, max_readers: u64) -> State {
+    State {
+        write,
+        failed: false,
+        changed: false,
+        psize,
+        txnid: if write { meta.txnid + 1 } else { meta.txnid },
+        main: meta.main,
+        free: meta.free,
+        mapsize: meta.mapsize,
+        next_pgno: meta.last_pg + 1,
+        max_pages: 0,
+        slot: NO_SLOT,
+        handle,
+        max_readers,
+        dbs: [],
+        pages: [],
+        ix: Map.new(),
+        spare: [],
+        freed: [],
+        loose: [],
+        pool: [],
+        reclaimed: [],
+        oldest: 0,
+        saving: false,
+        seq: 0,
+    }
+}
+
+/// A mapping of the data file covering `need` bytes if the file is that long, reusing a kept one.
+priv fn take_map(inner: Inner, need: u64) -> std.ReadMap needs { std.sys.Fs } fails { Error } {
+    let kept: Option<std.ReadMap> = std.sync.Mutex.with(inner.maps) { mut maps => pop_map(mut maps) }
+    match move kept {
+        .Some(m) => {
+            if m.len() >= need { return m }
+            unmap_data(move m)
+        },
+        .None => (),
+    }
+    try {
+        std.sys.Fs.mmap_ro_fd(inner.data)?
+    } catch {
+        e => fail Error.Io(e),
+    }
+}
+
+priv fn pop_map(mut maps: Vec<std.ReadMap>) -> Option<std.ReadMap> {
+    if maps.len() == 0 { return .None }
+    .Some(maps.pop_linear() catch { std.NotFound {} => std.ReadMap.empty() })
+}
+
+/// A reader slot: one this handle already holds, else a newly claimed one.
+priv fn take_slot(inner: Inner, lock: LockFile) -> u64 needs { std.sys.Fs } fails { Error } {
+    let kept: u64 = std.sync.Mutex.with(inner.slots) { mut s => s.pop() catch { std.NotFound {} => NO_SLOT } }
+    if kept != NO_SLOT { return kept }
+    // A descriptor of its own, so that claims exclude each other within one process too.
+    let gate: std.os.Fd = io_open(inner.data_path, .Read)?
+    let claimed: Result<u64, Error> = try { claim_locked(gate, lock, inner.pid)? }
+    std.sys.Fs.close_quiet(move gate)
+    claimed?
+}
+
+/// Claims a slot while `gate`, a descriptor of the data file, holds its `flock`.
+priv fn claim_locked(gate: std.os.Fd, lock: LockFile, pid: u32) -> u64 needs { std.sys.Fs } fails { Error } {
+    io_lock(gate, .Exclusive)?
+    let slot: u64 = claim_slot(lock.handle, lock.max_readers, pid)
+    if slot == NO_SLOT {
+        reap_readers(lock.fd, lock.handle, lock.max_readers, pid)?
+        slot = claim_slot(lock.handle, lock.max_readers, pid)
+    }
+    if slot == NO_SLOT { fail .ReaderLimit { max: lock.max_readers } }
+    slot
+}
+
+priv fn give_slot(inner: Inner, slot: u64) {
+    if inner.lock.len() > 0 {
+        set_slot_txnid(inner.lock[0].handle, slot, IDLE)
+        std.sync.Mutex.with(inner.slots) { mut s => s.push(slot) }
+    }
+}
+
+/// Publishes a snapshot in the reader table and answers its meta page, as C does.
+priv fn pin_snapshot(inner: Inner, lock: LockFile, slot: u64) -> Meta fails { Error } {
+    publish_slot(lock.handle, slot)
+    loop {
+        let txnid: u64 = lock_load64(lock.handle, LOCK_TXNID)
+        set_slot_txnid(lock.handle, slot, txnid)
+        if lock_load64(lock.handle, LOCK_TXNID) != txnid { continue }
+        if mapped_meta(inner.meta, inner.psize, txnid & 1) is .Some(m) && m.txnid == txnid { break m }
+        // The lock file lags behind the data file: a torn meta page, or a writer that died.
+        let m: Meta = newest_meta(inner, std.u64.MAX)?
+        if lock_load64(lock.handle, LOCK_TXNID) != txnid { continue }
+        set_slot_txnid(lock.handle, slot, m.txnid)
+        break m
+    }
+}
+
+priv fn begin_read(inner: Inner) -> (std.ReadMap, State) needs { std.sys.Fs } fails { Error } {
+    let handle: std.SharedRwHandle = std.SharedRwHandle.empty()
+    let max_readers: u64 = 0
+    let slot: u64 = NO_SLOT
+    let locked: bool = inner.lock.len() > 0
+    if locked {
+        handle = inner.lock[0].handle
+        max_readers = inner.lock[0].max_readers
+        slot = take_slot(inner, inner.lock[0])?
+    }
+    errdefer give_slot(inner, slot)
+    let meta: Meta = if locked {
+        pin_snapshot(inner, inner.lock[0], slot)?
+    } else {
+        newest_meta(inner, std.u64.MAX)?
+    }
+    let map: std.ReadMap = take_map(inner, (meta.last_pg + 1) * inner.psize)?
+    errdefer unmap_data(move map)
+    let pages: u64 = map.len() / inner.psize
+    if !meta_fits(meta, pages) { meta = newest_meta(inner, pages)? }
+    let st: State = new_state(inner.psize, meta, false, handle, max_readers)
+    st.slot = slot
+    let used: u64 = (meta.last_pg + 1) * inner.psize
+    if used > inner.map_size.load(.Acquire) { fail .MapTooSmall { used } }
+    (move map, st)
+}
+
+/// Fails `Busy` when a C process has the environment open, or, with `.ForeignReaders`, when one
+/// holds C's writer mutex. Answers true when this handle is the only user and now holds byte 0
+/// exclusively, so that a C process cannot join meanwhile.
+priv fn exclude_c(inner: Inner, lock: LockFile) -> bool needs { std.sys.Fs } fails { Error } {
+    if try_byte_lock(lock.fd, .RangeExclusive { start: 0, len: 1 })? { return true }
+    if posix_locked(lock.inode)? && (!(inner.options.locking is .ForeignReaders) || c_writing(lock.handle)) {
+        fail .Busy
+    }
+    false
+}
+
+priv fn readmit(lock: LockFile) needs { std.sys.Fs } {
+    unlock(lock.fd, .RangeShared { start: 0, len: 1 })
+}
+
+/// Excludes the writers of other tasks and Blood processes, unless the environment takes no locks.
+priv fn lock_writers(inner: Inner) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+    if inner.lock.len() == 0 { return .None }
+    let fd: std.os.Fd = io_open(inner.lock_path, .ReadWrite)?
+    io_lock(fd, .Exclusive) catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    .Some(fd)
+}
+
+priv fn begin_write(inner: Inner) -> (std.ReadMap, Option<std.os.Fd>, State) needs { std.sys.Fs } fails { Error } {
+    if inner.options.access is .ReadOnly { fail .ReadOnly }
+    let handle: std.SharedRwHandle = std.SharedRwHandle.empty()
+    let max_readers: u64 = 0
+    if inner.lock.len() > 0 {
+        handle = inner.lock[0].handle
+        max_readers = inner.lock[0].max_readers
+    }
+    let wlock: Option<std.os.Fd> = lock_writers(inner)?
+    errdefer close_opt(move wlock)
+    if inner.lock.len() > 0 {
+        if exclude_c(inner, inner.lock[0])? { readmit(inner.lock[0]) }
+    }
+    let meta: Meta = newest_meta(inner, std.u64.MAX)?
+    let map: std.ReadMap = take_map(inner, (meta.last_pg + 1) * inner.psize)?
+    errdefer unmap_data(move map)
+    let pages: u64 = map.len() / inner.psize
+    if !meta_fits(meta, pages) { meta = newest_meta(inner, pages)? }
+    // C writers take the snapshot to build on from here.
+    if inner.lock.len() > 0 && lock_load64(inner.lock[0].handle, LOCK_TXNID) != meta.txnid {
+        lock_store64(inner.lock[0].handle, LOCK_TXNID, meta.txnid)
+    }
+    let st: State = new_state(inner.psize, meta, true, handle, max_readers)
+    st.max_pages = inner.map_size.load(.Acquire) / inner.psize
+    if st.next_pgno > st.max_pages { fail .MapTooSmall { used: st.next_pgno * inner.psize } }
+    (move map, move wlock, st)
+}
+
+priv fn close_opt(move fd: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move fd {
+        .Some(f) => std.sys.Fs.close_quiet(move f),
+        .None => (),
+    }
+}
+
+/// A read-only snapshot of the newest commit.
+pub fn Env.begin_read(env: Env) -> ReadTxn needs { std.sys.Fs } fails { Error } {
+    let h: std.sync.Shared<Inner> = env.h.share()
+    let began: Result<(std.ReadMap, State), Error> = std.sync.Shared.with(h) { inner =>
+        try { begin_read(inner)? }
+    }
+    match move began {
+        .Ok((map, st)) => {
+            let txn = ReadTxn { env: h, map, st }
+            load_known(mut txn)
+            txn
+        },
+        .Err(e) => {
+            release(move h)
+            fail e
+        },
+    }
+}
+
+/// The write transaction. It waits for the writer of any task or Blood process to finish, and
+/// fails `Busy` while a C LMDB process has the environment open (see `Locking`).
+pub fn Env.begin_write(env: Env) -> WriteTxn needs { std.sys.Fs } fails { Error } {
+    let h: std.sync.Shared<Inner> = env.h.share()
+    let began: Result<(std.ReadMap, Option<std.os.Fd>, State), Error> = std.sync.Shared.with(h) { inner =>
+        try { begin_write(inner)? }
+    }
+    match move began {
+        .Ok((map, wlock, st)) => {
+            let read = ReadTxn { env: h, map, st }
+            load_known(mut read)
+            WriteTxn { read, wlock }
+        },
+        .Err(e) => {
+            release(move h)
+            fail e
+        },
+    }
+}
+
+/// Ends the snapshot: gives its reader slot and mapping back.
+pub fn ReadTxn.close(move txn: ReadTxn) needs { std.sys.Fs } {
+    let slot: u64 = txn.st.slot
+    let ReadTxn { env, map, st: _ } = txn
+    std.sync.Shared.with(env) { inner =>
+        if slot != NO_SLOT { give_slot(inner, slot) }
+    }
+    // A closure cannot move what it captured, so the mapping goes back through a vector.
+    let held: Vec<std.ReadMap> = Vec.new_linear()
+    held.push_linear(move map)
+    std.sync.Shared.with(env) { inner => keep_map(inner, mut held) }
+    held.drain_with { move m => unmap_data(move m) }
+    release(move env)
+}
+
+priv fn keep_map(inner: Inner, mut held: Vec<std.ReadMap>) {
+    std.sync.Mutex.with(inner.maps) { mut maps => move_maps(mut held, mut maps) }
+}
+
+priv fn move_maps(mut from: Vec<std.ReadMap>, mut to: Vec<std.ReadMap>) {
+    while from.len() > 0 {
+        to.push_linear(from.pop_linear() catch { std.NotFound {} => std.ReadMap.empty() })
+    }
+}
+
+/// The id of the snapshot.
+pub fn ReadTxn.id(txn: ReadTxn) -> u64 { txn.st.txnid }
+
+/// The snapshot with the writer's changes, for reads.
+pub fn WriteTxn.as_read(txn: WriteTxn) -> view ReadTxn { txn.read }
+
+/// Discards the transaction and whatever it wrote.
+pub fn WriteTxn.abort(move txn: WriteTxn) needs { std.sys.Fs } {
+    let WriteTxn { read, wlock } = txn
+    // A writer holds no reader slot, so its lock may go first.
+    close_opt(move wlock)
+    read.close()
+}
+
+/// Makes the changes durable and visible, and ends the transaction. On failure nothing changes.
+pub fn WriteTxn.commit(move txn: WriteTxn) needs { std.sys.Fs } fails { Error } {
+    let out: Result<(), Error> = try { commit_changes(mut txn.read)? }
+    txn.abort()
+    out?
+}
+
+priv fn commit_changes(mut t: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    check_live(t)?
+    if !t.st.changed { return }
+    // Whatever happens below, this transaction cannot be committed a second time.
+    t.st.failed = true
+    write_records(mut t)?
+    save_free_list(mut t)?
+    publish(t)?
+}
+
+/// Writes the records of changed named databases into the main database.
+priv fn write_records(mut t: ReadTxn) fails { Error } {
+    let record = std.bytes.Bytes.new()
+    for i in 1..t.st.dbs.len() {
+        if !t.st.dbs[i].dirty { continue }
+        let name: str = db_name(t, i)
+        record.clear()
+        tree_write(t.st.dbs[i].tree, mut record)
+        let main: Tree = t.st.main
+        tree_put(mut t, mut main, .Builtin(.Lexical), name, record.view_of(), F_SUBDATA)?
+        t.st.main = main
+        t.st.dbs[i].dirty = false
+    }
+}
+
+/// Writes the dirty pages, then the meta page that makes them current.
+priv fn publish(txn: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    let out: Result<(), Error> = std.sync.Shared.with(txn.env) { inner =>
+        try {
+            if inner.lock.len() > 0 {
+                publish_excluding_c(inner, inner.lock[0], txn)?
+            } else {
+                write_out(inner, txn)?
+            }
+        }
+    }
+    out?
+}
+
+priv fn publish_excluding_c(inner: Inner, lock: LockFile, t: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    let held: bool = exclude_c(inner, lock)?
+    let done: Result<(), Error> = try {
+        // A C process may have come, committed and gone since the transaction began.
+        let pages: u64 = io_size(inner.data)? / inner.psize
+        if newest_meta(inner, pages)?.txnid + 1 != t.st.txnid { fail .Busy }
+        write_out(inner, t)?
+    }
+    if held { readmit(lock) }
+    done?
+}
+
+priv fn write_out(inner: Inner, t: ReadTxn) needs { std.sys.Fs } fails { Error } {
+    let psize: u64 = t.st.psize
+    let order: Vec<u64> = []
+    t.st.ix.for_each { pg, _ => order.push(pg) }
+    order.sort()
+    // Neighbouring pages go out in one write.
+    let run = std.bytes.Bytes.new()
+    let at: u64 = 0
+    for pg in order {
+        let slot: u64 = dirty_slot(t, pg)?
+        if run.len() > 0 && (at + run.len() != pg * psize || run.len() >= 1048576) {
+            io_write_at(inner.data, at, run.view_of())?
+            run.clear()
+        }
+        if run.len() == 0 { at = pg * psize }
+        run.push_bytes(t.st.pages[slot].view_of())
+    }
+    if run.len() > 0 { io_write_at(inner.data, at, run.view_of())? }
+    let durability: Durability = inner.options.durability
+    if !(durability is .Deferred) { io_sync(inner.data)? }
+
+    let meta = encode_meta(Meta {
+        mapsize: std.num.max(inner.map_size.load(.Acquire), t.st.next_pgno * psize),
+        free: t.st.free,
+        main: t.st.main,
+        last_pg: t.st.next_pgno - 1,
+        txnid: t.st.txnid,
+    }, t.st.txnid & 1)
+    io_write_at(inner.data, (t.st.txnid & 1) * psize, meta.view_of())?
+    if durability is .Full { io_sync(inner.data)? }
+    if inner.lock.len() > 0 { lock_store64(inner.lock[0].handle, LOCK_TXNID, t.st.txnid) }
+}
+
+priv fn check_live(t: ReadTxn) fails { Error } {
+    if t.st.failed { fail .TxnFailed }
+}
+
+priv fn mark_changed(mut t: ReadTxn) {
+    t.st.changed = true
+    t.st.seq += 1
+}

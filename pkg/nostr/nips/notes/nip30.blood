@@ -1,0 +1,48 @@
+/// NIP-30: custom emoji.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/30.md>
+namespace nostr.nip30
+
+/// `["emoji", shortcode, url, set?]`: the image to show where the content says `:shortcode:`.
+@derive(Eq, Hash, Show)
+pub struct Emoji {
+    /// ASCII letters, digits, `-` and `_`; [[Emoji.parse]] refuses anything else.
+    pub shortcode: str
+    pub url: nostr.Url
+    /// The emoji set (kind 30030) it comes from.
+    pub set: Option<nostr.Address> = .None
+}
+
+pub fn Emoji.parse(tag: nostr.Tag) -> Emoji fails { nostr.Error } {
+    if tag.name() != "emoji" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let shortcode = tag.field(1)?
+    if !is_shortcode(shortcode) { fail nostr.Error.InvalidTag { name: "emoji" } }
+    Emoji { shortcode: shortcode.to_owned(), url: nostr.Url.parse(tag.field(2)?)?, set: tag.optional_address(3)? }
+}
+
+priv fn is_shortcode(text: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '-' && c != '_' { return false }
+    }
+    !text.is_empty()
+}
+
+impl nostr.ToTag for Emoji {
+    fn write_tag(x: Emoji, mut w: nostr.Tag.Writer) {
+        w.push("emoji")
+        w.push(x.shortcode)
+        w.push(x.url.as_str())
+        if x.set is .Some(set) { w.push("$set") }
+    }
+}
+
+/// The valid `emoji` tags, in order.
+pub fn emojis(tags: nostr.Tags) -> Vec<Emoji> {
+    let out: Vec<Emoji> = []
+    for i in 0..tags.len() {
+        let parsed = try Emoji.parse(tags.at(i))
+        if move parsed is .Ok(emoji) { out.push(emoji) }
+    }
+    out
+}

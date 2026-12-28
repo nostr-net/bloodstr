@@ -1,0 +1,50 @@
+namespace nostr.sqlite
+
+test "conformance: outbox" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Outbox("/outbox.db") } { nostr.testing.check_outbox()? }
+        }
+    }
+}
+
+test "conformance: staleness" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, std.sys.MemFs } {
+        provide { nostr.sqlite.Outbox("/outbox.db") } { nostr.testing.check_staleness()? }
+    }
+}
+
+test "conformance: concurrent learning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Outbox("/outbox.db") } { nostr.testing.check_concurrent_outbox()? }
+        }
+    }
+}
+
+priv fn relay_list(keys: nostr.Keys, url: str, at: u64) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let tags = nostr.Tags.from_rows([["r", url.clone()]])?
+    let draft = nostr.Draft { kind: .RelayList, tags, created_at: .Some(nostr.Timestamp.from_secs(at)) }
+    draft.sign(keys)?
+}
+
+priv fn read_relays(public_key: nostr.PublicKey) -> Vec<nostr.RelayUrl> needs { nostr.Outbox } fails { nostr.Outbox.Error } {
+    nostr.Outbox.relays(public_key, nostr.Outbox.Selection { read: 10 })?
+}
+
+test "a file keeps the lists and refuses an older one after reopening" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let newer = relay_list(keys, "wss://newer.example.com", 2000)?
+        let older = relay_list(keys, "wss://older.example.com", 1000)?
+        provide { std.sys.MemFs } {
+            provide { nostr.sqlite.Outbox("/outbox.db") } { nostr.Outbox.learn(newer, .None)? }
+            provide { nostr.sqlite.Outbox("/outbox.db") } {
+                nostr.Outbox.learn(older, .None)?
+                let found = read_relays(keys.public_key())?
+                assert found.len() == 1 && found[0] == nostr.RelayUrl.parse("wss://newer.example.com")?
+            }
+        }
+    }
+}

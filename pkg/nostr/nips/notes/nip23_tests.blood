@@ -1,0 +1,53 @@
+namespace nostr.nip23
+
+test "an article has its metadata in tags" {
+    let article = Article {
+        identifier: "lorem-ipsum",
+        content: "Lorem ipsum",
+        title: .Some("Lorem Ipsum"),
+        image: .Some(nostr.Url.parse("https://example.com/image.jpg")?),
+        summary: .Some("Article summary"),
+        published_at: .Some(nostr.Timestamp.from_secs(1296962229)),
+        hashtags: ["placeholder"],
+    }
+    let draft = article.to_draft()
+    assert draft.kind == nostr.Kind.LongFormTextNote
+    assert draft.content == "Lorem ipsum"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["d", "lorem-ipsum"], ["title", "Lorem Ipsum"], ["image", "https://example.com/image.jpg"],
+        ["summary", "Article summary"], ["published_at", "1296962229"], ["t", "placeholder"],
+    ])?
+    assert Article.parse(nostr.internal.event_of(draft))? == article
+}
+
+test "hashtags are written and read in lowercase" {
+    let article = Article { identifier: "a", content: "", hashtags: ["NoStR", "ΟΔΟΣ"] }
+    assert article.to_draft().tags.hashtags() == ["nostr", "οδος"]
+    let tags = nostr.Tags.from_rows([["d", "a"], ["t", "ÄÖ"]])?
+    assert Article.parse(nostr.internal.event_of(nostr.Draft { kind: .LongFormTextNote, tags }))?.hashtags == ["äö"]
+}
+
+test "an article needs an identifier" {
+    let bare = nostr.internal.event_of(nostr.Draft { kind: .LongFormTextNote, content: "x" })
+    assert (try Article.parse(bare)) is .Err(.MissingTag { .. })
+}
+
+test "every article reads back" {
+    verify.property(name: "nip23_round_trip") { mut t =>
+        let drawn = try nostr.internal.draw_url(mut t)
+        let .Ok(url) = move drawn else { return false }
+        let image: Option<nostr.Url> = if t.bool() { .Some(url.clone()) } else { .None }
+        let published_at: Option<nostr.Timestamp> = if t.bool() { .Some(nostr.internal.draw_time(mut t)) } else { .None }
+        let article = Article {
+            identifier: t.utf8(12),
+            content: t.utf8(24),
+            title: nostr.internal.draw_optional_text(mut t),
+            image,
+            summary: nostr.internal.draw_optional_text(mut t),
+            published_at,
+            hashtags: t.vec(3) { mut t => unicode.lowercase(t.utf8(8)) },
+        }
+        let back = try Article.parse(nostr.internal.event_of(article.to_draft()))
+        back is .Ok(read) && read == article
+    }
+}

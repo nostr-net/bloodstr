@@ -1,0 +1,50 @@
+/// Nostr in a web page, on `wasm32-unknown-unknown` under `glue.js`: the NIP-07 extension as a
+/// `nostr.Signer` and the page's `WebSocket` as the transport of `nostr.client`.
+namespace nostr.browser
+
+/// The imports `glue.js` provides. Those that wait suspend the module (JavaScript Promise
+/// Integration) until the page has an answer.
+pub shareable extern service Page {
+    /// Starts connecting a socket and returns its number; it fails by itself after `timeout_ms`
+    /// (0: never).
+    fn open(url: [u8], timeout_ms: u32) -> u32 = "nostr_ws_open"
+    /// Sends a message on an open socket; `binary` is 0 or 1.
+    fn send(id: u32, binary: u32, data: [u8]) = "nostr_ws_send"
+    /// Closes a socket.
+    fn close(id: u32) = "nostr_ws_close"
+    /// The length of the next socket event, waiting up to `timeout_ms` for one; 0 if there is none.
+    fn next(timeout_ms: u32) -> u32 = "nostr_ws_next"
+    /// Copies and removes the event [[Page.next]] measured: the socket (4 bytes, little endian),
+    /// what happened (1 text, 2 binary, 3 open, 4 closed, 5 failed) and the message.
+    fn take(mut event: [u8]) = "nostr_ws_take"
+    /// Calls `window.nostr` and returns the length of the reply, see [[Window]].
+    fn ask(request: [u8]) -> u32 = "nostr_window_call"
+    /// Copies the reply of the last [[Page.ask]].
+    fn answer(mut reply: [u8]) = "nostr_window_take"
+}
+
+/// `window.nostr` as the signer asks it.
+///
+/// A request is `{"method":"signEvent","args":[..]}`, `method` being a dotted path below
+/// `window.nostr`; an empty one only looks for `window.nostr`. The reply is one of
+/// `{"result":..}`, `{"missing":path}` and `{"error":message}` (the call threw or its promise was
+/// rejected, for example because the user refused).
+pub shareable service Window {
+    fn call(request: str) -> str
+}
+
+/// The real `window.nostr` of the page.
+pub layer Window.Page: Window needs { Page } {
+    fn call(request: str) -> str {
+        let reply: Vec<u8> = Vec.filled(Page.ask(request).to_u64(), 0)
+        Page.answer(mut reply)
+        std.text.from_utf8(reply) catch { std.Malformed { .. } => r#"{"error":"the reply is not UTF-8"}"# }
+    }
+}
+
+/// What a client needs in a page, instead of `std.sys.Host` and `nostr.client.Defaults`:
+/// `provide { nostr.browser.Defaults } { nostr.client.run { client => .. } }`.
+pub bundle Defaults = {
+    Page, Window.Page, Transport, Net.Unavailable, std.sys.Poll.Test, std.sys.Clock.Live, std.sys.Random.Live,
+    std.tasks.PoolTasks, nostr.client.Admission.All, nostr.client.AuthPrompt.Ignore, nostr.Outbox.None, std.Log.Null,
+}

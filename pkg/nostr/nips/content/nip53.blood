@@ -1,0 +1,327 @@
+/// NIP-53: live streams, meeting spaces and their chats.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/53.md>
+namespace nostr.nip53
+
+/// The event announcing presence in a room.
+priv const PRESENCE: nostr.Kind = .Custom(10312)
+priv const SPACE: nostr.Kind = .Custom(30312)
+priv const MEETING: nostr.Kind = .Custom(30313)
+
+/// What a stream or meeting is doing, or whether a space can be entered.
+@derive(Eq, Hash)
+pub enum Status {
+    Planned
+    Live
+    Ended
+    Open
+    Private
+    Closed
+    Custom(str)
+}
+
+pub fn Status.parse(text: str) -> Status from {} {
+    match text {
+        "planned" => .Planned
+        "live" => .Live
+        "ended" => .Ended
+        "open" => .Open
+        "private" => .Private
+        "closed" => .Closed
+        _ => .Custom(text.clone())
+    }
+}
+
+pub fn Status.as_str(s: Status) -> view str {
+    match s {
+        .Planned => "planned"
+        .Live => "live"
+        .Ended => "ended"
+        .Open => "open"
+        .Private => "private"
+        .Closed => "closed"
+        .Custom(value) => value
+    }
+}
+
+impl Show for Status { fn show(x: Status, mut s: str) { s.push(x.as_str()) } }
+
+/// What a participant does, a name to display.
+@derive(Eq, Hash)
+pub enum Role {
+    Host
+    Speaker
+    Participant
+    Moderator
+    Owner
+    Custom(str)
+}
+
+pub fn Role.parse(text: str) -> Role from {} {
+    match text {
+        "Host" => .Host
+        "Speaker" => .Speaker
+        "Participant" => .Participant
+        "Moderator" => .Moderator
+        "Owner" => .Owner
+        _ => .Custom(text.clone())
+    }
+}
+
+pub fn Role.as_str(r: Role) -> view str {
+    match r {
+        .Host => "Host"
+        .Speaker => "Speaker"
+        .Participant => "Participant"
+        .Moderator => "Moderator"
+        .Owner => "Owner"
+        .Custom(value) => value
+    }
+}
+
+impl Show for Role { fn show(x: Role, mut s: str) { s.push(x.as_str()) } }
+
+/// A `p` tag of an activity.
+@derive(Eq, Hash, Show)
+pub struct Person {
+    pub pubkey: nostr.PublicKey
+    pub relay: Option<nostr.RelayUrl> = .None
+    pub role: Option<Role> = .None
+    /// The person's signature over the SHA-256 of the activity's address, agreeing to take part.
+    pub proof: Option<nostr.Signature> = .None
+}
+
+pub fn Person.parse(tag: nostr.Tag) -> Person fails { nostr.Error } {
+    if tag.name() != "p" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let person = Person { pubkey: tag.public_key(1)?, relay: tag.optional_relay_url(2)? }
+    if tag.optional(3) is .Some(role) { person.role = .Some(Role.parse(role.to_owned())) }
+    if tag.optional(4) is .Some(hex) { person.proof = .Some(nostr.Signature.from_hex(hex)?) }
+    person
+}
+
+impl nostr.ToTag for Person {
+    fn write_tag(x: Person, mut w: nostr.Tag.Writer) {
+        w.push("p")
+        w.push_hex(x.pubkey.bytes)
+        let positional = x.role.is_some() || x.proof.is_some()
+        if x.relay is .Some(relay) { w.push(relay.as_str()) } else if positional { w.push("") }
+        if x.role is .Some(role) { w.push(role.as_str()) } else if x.proof.is_some() { w.push("") }
+        if x.proof is .Some(proof) { w.push_hex(proof.bytes) }
+    }
+}
+
+/// An `a` tag: from a meeting or a listener to its space, from a chat message to its activity.
+@derive(Eq, Hash, Show)
+pub struct Link {
+    pub address: nostr.Address
+    pub relay: Option<nostr.RelayUrl> = .None
+    /// Such as `root`.
+    pub marker: Option<str> = .None
+}
+
+pub fn Link.parse(tag: nostr.Tag) -> Link fails { nostr.Error } {
+    if tag.name() != "a" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let link = Link { address: tag.address(1)?, relay: tag.optional_relay_url(2)? }
+    if tag.optional(3) is .Some(marker) { link.marker = .Some(marker.to_owned()) }
+    link
+}
+
+impl nostr.ToTag for Link {
+    fn write_tag(x: Link, mut w: nostr.Tag.Writer) {
+        w.push("a")
+        w.push("${x.address}")
+        if x.relay is .Some(relay) { w.push(relay.as_str()) } else if x.marker.is_some() { w.push("") }
+        if x.marker is .Some(marker) { w.push(marker) }
+    }
+}
+
+/// A live stream (kind 30311), a meeting space (30312) or a meeting in one (30313).
+@derive(Eq, Show)
+pub struct Activity {
+    pub type: Activity.Type = .Stream
+    /// The `d` tag, distinct per activity.
+    pub identifier: str
+    /// Display name of a space.
+    pub room: Option<str> = .None
+    /// The space a meeting is in.
+    pub space: Option<Link> = .None
+    pub title: Option<str> = .None
+    pub summary: Option<str> = .None
+    pub image: Option<nostr.Url> = .None
+    pub hashtags: Vec<str> = []
+    pub streaming: Option<nostr.Url> = .None
+    pub recording: Option<nostr.Url> = .None
+    /// Where a space is entered.
+    pub service: Option<nostr.Url> = .None
+    /// API reporting the state of a space.
+    pub endpoint: Option<nostr.Url> = .None
+    pub starts: Option<nostr.Timestamp> = .None
+    pub ends: Option<nostr.Timestamp> = .None
+    pub status: Option<Status> = .None
+    pub current_participants: Option<u64> = .None
+    pub total_participants: Option<u64> = .None
+    pub relays: Vec<nostr.RelayUrl> = []
+    /// Pinned chat messages.
+    pub pinned: Vec<nostr.EventId> = []
+    pub people: Vec<Person> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Activity.Type { Stream, Space, Meeting }
+
+pub fn Activity.to_draft(x: Activity) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["d", x.identifier])
+    push_text(mut tags, "room", x.room)
+    if x.space is .Some(space) { tags.push(space.clone()) }
+    push_text(mut tags, "title", x.title)
+    push_text(mut tags, "summary", x.summary)
+    push_url(mut tags, "image", x.image)
+    for hashtag in x.hashtags { tags.push_row(["t", hashtag]) }
+    push_url(mut tags, "streaming", x.streaming)
+    push_url(mut tags, "recording", x.recording)
+    push_url(mut tags, "service", x.service)
+    push_url(mut tags, "endpoint", x.endpoint)
+    push_number(mut tags, "starts", x.starts.map { move at => at.secs })
+    push_number(mut tags, "ends", x.ends.map { move at => at.secs })
+    if x.status is .Some(status) { tags.push_row(["status", status.as_str()]) }
+    push_number(mut tags, "current_participants", x.current_participants)
+    push_number(mut tags, "total_participants", x.total_participants)
+    if !x.relays.is_empty() { tags.push(Relays { urls: x.relays.clone() }) }
+    for id in x.pinned { tags.push_row(["pinned", id.to_hex()]) }
+    for person in x.people { tags.push(person.clone()) }
+    let kind: nostr.Kind = match x.type { .Stream => .LiveEvent, .Space => SPACE, .Meeting => MEETING }
+    nostr.Draft { kind, tags }
+}
+
+/// The preferred relays of an activity, all in one tag.
+priv struct Relays {
+    urls: Vec<nostr.RelayUrl>
+}
+
+impl nostr.ToTag for Relays {
+    fn write_tag(x: Relays, mut w: nostr.Tag.Writer) {
+        w.push("relays")
+        for url in x.urls { w.push(url.as_str()) }
+    }
+}
+
+priv fn push_text(mut tags: nostr.Tags, name: str, value: Option<str>) {
+    if value is .Some(text) { tags.push_row([name, text]) }
+}
+
+priv fn push_url(mut tags: nostr.Tags, name: str, value: Option<nostr.Url>) {
+    if value is .Some(url) { tags.push_row([name, url.as_str()]) }
+}
+
+priv fn push_number(mut tags: nostr.Tags, name: str, value: Option<u64>) {
+    if value is .Some(number) {
+        let text = "$number"
+        tags.push_row([name, text])
+    }
+}
+
+/// Reads an activity; the first tag of a name wins, and tags that do not parse are skipped.
+pub fn Activity.parse(event: nostr.Event) -> Activity fails { nostr.Error } {
+    let type: Activity.Type = if event.kind == .LiveEvent {
+        .Stream
+    } else if event.kind == SPACE {
+        .Space
+    } else if event.kind == MEETING {
+        .Meeting
+    } else {
+        fail nostr.Error.WrongKind { expected: .LiveEvent, found: event.kind }
+    }
+    let .Some(identifier) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let activity = Activity {
+        type,
+        identifier: identifier.to_owned(),
+        room: text(event.tags, "room"),
+        title: text(event.tags, "title"),
+        summary: text(event.tags, "summary"),
+        image: url(event.tags, "image"),
+        hashtags: event.tags.hashtags(),
+        streaming: url(event.tags, "streaming"),
+        recording: url(event.tags, "recording"),
+        service: url(event.tags, "service"),
+        endpoint: url(event.tags, "endpoint"),
+    }
+    if event.tags.find("a") is .Some(tag) {
+        if (try Link.parse(tag)) is .Ok(link) { activity.space = .Some(link.clone()) }
+    }
+    if event.tags.find("starts") is .Some(tag) { activity.starts = (try tag.timestamp(1)).ok() }
+    if event.tags.find("ends") is .Some(tag) { activity.ends = (try tag.timestamp(1)).ok() }
+    if event.tags.value("status") is .Some(value) { activity.status = .Some(Status.parse(value.to_owned())) }
+    if event.tags.find("current_participants") is .Some(tag) { activity.current_participants = (try tag.number(1)).ok() }
+    if event.tags.find("total_participants") is .Some(tag) { activity.total_participants = (try tag.number(1)).ok() }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        match tag.name() {
+            "relays" => for at in 1..tag.len() {
+                if (try tag.relay_url(at)) is .Ok(relay) { activity.relays.push(relay.clone()) }
+            }
+            "pinned" => if (try tag.event_id(1)) is .Ok(id) { activity.pinned.push(id) }
+            "p" => if (try Person.parse(tag)) is .Ok(person) { activity.people.push(person.clone()) }
+            _ => {}
+        }
+    }
+    activity
+}
+
+priv fn text(tags: nostr.Tags, name: str) -> Option<str> { tags.value(name).map { move value => value.to_owned() } }
+
+priv fn url(tags: nostr.Tags, name: str) -> Option<nostr.Url> {
+    let value = tags.value(name)?
+    (try nostr.Url.parse(value)).ok()
+}
+
+/// A listener in a space (kind 10312); a user is in one room at a time.
+@derive(Eq, Show)
+pub struct Presence {
+    pub space: Link
+    /// Whether the hand is raised.
+    pub hand: Option<bool> = .None
+}
+
+pub fn Presence.to_draft(p: Presence) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push(p.space.clone())
+    if p.hand is .Some(hand) { tags.push_row(["hand", if hand { "1" } else { "0" }]) }
+    nostr.Draft { kind: PRESENCE, tags }
+}
+
+pub fn Presence.parse(event: nostr.Event) -> Presence fails { nostr.Error } {
+    if event.kind != PRESENCE { fail nostr.Error.WrongKind { expected: PRESENCE, found: event.kind } }
+    let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
+    let presence = Presence { space: Link.parse(tag)? }
+    match event.tags.value("hand") ?? "" {
+        "1" => presence.hand = .Some(true)
+        "0" => presence.hand = .Some(false)
+        _ => {}
+    }
+    presence
+}
+
+/// A message in the chat of an activity (kind 1311).
+@derive(Eq, Show)
+pub struct Chat {
+    pub activity: Link
+    pub content: str
+    /// The message replied to.
+    pub reply: Option<nostr.EventId> = .None
+}
+
+pub fn Chat.to_draft(c: Chat) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push(c.activity.clone())
+    if c.reply is .Some(id) { tags.push(id) }
+    nostr.Draft { kind: .LiveEventMessage, content: c.content.clone(), tags }
+}
+
+pub fn Chat.parse(event: nostr.Event) -> Chat fails { nostr.Error } {
+    if event.kind != .LiveEventMessage { fail nostr.Error.WrongKind { expected: .LiveEventMessage, found: event.kind } }
+    let .Some(tag) = event.tags.find("a") else { fail nostr.Error.MissingTag { name: "a" } }
+    let chat = Chat { activity: Link.parse(tag)?, content: event.content.clone() }
+    if event.tags.find("e") is .Some(parent) { chat.reply = (try parent.event_id(1)).ok() }
+    chat
+}

@@ -1,0 +1,13 @@
+/// `nostr.blossom`: a client of Blossom media servers, which store blobs by their hash over HTTP
+/// and take Nostr events as authorization. Requests go through the ambient `http.Client`, which
+/// must not follow redirects itself (no `http.Client.Redirects`): blob redirects are checked here.
+/// <https://github.com/hzrd149/blossom>
+Package {
+    name: "nostr.blossom"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

@@ -1,0 +1,69 @@
+namespace nostr
+
+/// The SHA-256 of an event's NIP-01 serialization.
+@derive(Copy, Eq, Ord, Hash)
+pub struct EventId { pub bytes: [u8; 32] }
+
+/// The ID of an event with these fields: the hash of
+/// `[0,<pubkey>,<created_at>,<kind>,<tags>,<content>]`.
+pub fn EventId.compute(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tags: Tags, content: str) -> EventId {
+    // Fits without a second pass unless the text holds many escapes.
+    let size = 128 + tags_size_hint(tags) + content.len() + content.len() / 8
+    loop {
+        let out = std.bytes.Bytes.zeroed(size)
+        let at: u64 = 0
+        put_preimage(pubkey, created_at, kind, tags, content, mut out.slice_mut(0, size), mut at)
+        if at <= size { return EventId { bytes: std.crypto.sha256(out.view_of()[..at]) } }
+        size = at
+    }
+}
+
+priv fn put_preimage(pubkey: PublicKey, created_at: Timestamp, kind: Kind, tags: Tags, content: str, mut out: [u8], mut at: u64) {
+    put_bytes(mut out, mut at, b"[0,")
+    put_hex(mut out, mut at, pubkey.bytes)
+    put_bytes(mut out, mut at, b",")
+    put_u64(mut out, mut at, created_at.secs)
+    put_bytes(mut out, mut at, b",")
+    put_u64(mut out, mut at, kind.to_u16().to_u64())
+    put_bytes(mut out, mut at, b",")
+    std.Json.to_json(tags, mut out, mut at)
+    put_bytes(mut out, mut at, b",")
+    std.json.put_str(mut out, mut at, content)
+    put_bytes(mut out, mut at, b"]")
+}
+
+/// Parses hex, NIP-19 `note` or `nevent`, or a NIP-21 `nostr:` URI.
+pub fn EventId.parse(text: str) -> EventId fails { Error } {
+    if is_bech32_of(text, "note", "NOTE") || is_bech32_of(text, "nevent", "NEVENT") { return EventId.from_bech32(text)? }
+    if text.starts_with("nostr:") { return EventId.from_nostr_uri(text)? }
+    EventId.from_hex(text)?
+}
+
+/// Parses 64 hex characters.
+pub fn EventId.from_hex(hex: str) -> EventId fails { Error } {
+    let bytes: [u8; 32] = [0; 32]
+    if !decode_hex(hex, mut bytes) { fail .InvalidEventId }
+    EventId { bytes }
+}
+
+/// Copies exactly 32 bytes.
+pub fn EventId.from_bytes(bytes: [u8]) -> EventId fails { Error } {
+    let id = EventId { bytes: [0; 32] }
+    copy_exact(bytes, mut id.bytes)?
+    id
+}
+
+/// Lowercase hex.
+pub fn EventId.to_hex(id: EventId) -> str { std.enc.hex_str(id.bytes) }
+
+impl Show for EventId { fn show(x: EventId, mut s: str) { std.enc.push_hex(mut s, x.bytes, 32) } }
+impl std.Json for EventId {
+    fn to_json(x: EventId, mut out: [u8], mut at: u64) { put_hex(mut out, mut at, x.bytes) }
+    fn from_json(bytes: [u8], mut at: u64) -> EventId fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> EventId fails { std.json.Bad } {
+        let id: [u8; 32] = [0; 32]
+        json_hex(bytes, mut at, mut id)?
+        EventId { bytes: id }
+    }
+    fn absent() -> EventId fails { std.json.Bad } { fail json_missing("an event ID") }
+}

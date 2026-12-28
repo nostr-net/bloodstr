@@ -1,0 +1,232 @@
+namespace nostr.nip47
+
+/// Which way money went.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum Direction { Incoming, Outgoing }
+
+/// State of a transaction.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum State {
+    Pending
+    Settled
+    /// An invoice that was not paid in time.
+    Expired
+    /// A payment that failed.
+    Failed
+    /// A hold invoice with its funds locked.
+    Accepted
+}
+
+/// What a BIP-321 payment was made with.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "lowercase")
+pub enum InstructionType { Bolt11, Bolt12 }
+
+/// The result record of a method: what `T` of a [[Response]] can be.
+///
+/// | Request | Result |
+/// |---|---|
+/// | `pay_invoice`, `pay_keysend` | [[Payment]] |
+/// | `make_invoice` | [[Invoice]] |
+/// | `lookup_invoice`, `make_hold_invoice` | [[Transaction]] |
+/// | `list_transactions` | [[Transactions]] |
+/// | `get_balance` | [[Balance]] |
+/// | `get_info` | [[Info]] |
+/// | `cancel_hold_invoice`, `settle_hold_invoice` | [[Done]] |
+/// | `pay` | [[Bip321Payment]] |
+/// | `receive` | [[Bip321Uri]] |
+pub trait Answer {
+    /// Makes the empty strings that some wallets send for unknown values absent.
+    fn drop_blanks(mut x: Self);
+}
+
+priv fn drop_blank(mut field: Option<str>) {
+    if field is .Some(text) && text.is_empty() { field = .None }
+}
+
+/// Result of `pay_invoice` and `pay_keysend`.
+@derive(Eq, std.Json)
+pub struct Payment {
+    pub preimage: str
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub fees_paid: Option<u64> = .None
+}
+
+impl Answer for Payment { fn drop_blanks(mut _x: Payment) {} }
+
+/// Result of `make_invoice`.
+@derive(Eq, std.Json)
+pub struct Invoice {
+    /// BOLT11 invoice.
+    pub invoice: str
+    @std.Json(omit_empty: true) pub payment_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub preimage: Option<str> = .None
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    @std.Json(omit_empty: true) pub created_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub expires_at: Option<nostr.Timestamp> = .None
+}
+
+impl Answer for Invoice {
+    fn drop_blanks(mut x: Invoice) {
+        drop_blank(mut x.payment_hash)
+        drop_blank(mut x.description)
+        drop_blank(mut x.description_hash)
+        drop_blank(mut x.preimage)
+    }
+}
+
+/// An invoice or a payment, as lookups, lists, hold invoices and notifications report it.
+@derive(Eq, std.Json)
+pub struct Transaction {
+    @std.Json(rename: "type", omit_empty: true) pub direction: Option<Direction> = .None
+    @std.Json(omit_empty: true) pub state: Option<State> = .None
+    /// BOLT11 invoice.
+    @std.Json(omit_empty: true) pub invoice: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub description_hash: Option<str> = .None
+    /// Proof of payment, absent while unpaid.
+    @std.Json(omit_empty: true) pub preimage: Option<str> = .None
+    pub payment_hash: str
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub amount: Option<u64> = .None
+    /// In millisatoshis.
+    @std.Json(omit_empty: true) pub fees_paid: Option<u64> = .None
+    pub created_at: nostr.Timestamp
+    @std.Json(omit_empty: true) pub expires_at: Option<nostr.Timestamp> = .None
+    @std.Json(omit_empty: true) pub settled_at: Option<nostr.Timestamp> = .None
+    /// Block height by which an accepted hold invoice has to be settled.
+    @std.Json(omit_empty: true) pub settle_deadline: Option<u32> = .None
+    @std.Json(omit_empty: true) pub metadata: Option<std.json.Value> = .None
+}
+
+impl Answer for Transaction {
+    fn drop_blanks(mut x: Transaction) {
+        drop_blank(mut x.invoice)
+        drop_blank(mut x.description)
+        drop_blank(mut x.description_hash)
+        drop_blank(mut x.preimage)
+    }
+}
+
+/// Result of `list_transactions`.
+@derive(Eq, std.Json)
+pub struct Transactions {
+    pub transactions: Vec<Transaction>
+}
+
+impl Answer for Transactions {
+    fn drop_blanks(mut x: Transactions) {
+        for i in 0..x.transactions.len() { Answer.drop_blanks(mut x.transactions[i]) }
+    }
+}
+
+/// Result of `get_balance`.
+@derive(Copy, Eq, std.Json)
+pub struct Balance {
+    /// In millisatoshis.
+    pub balance: u64
+}
+
+impl Answer for Balance { fn drop_blanks(mut _x: Balance) {} }
+
+/// Result of `get_info`.
+@derive(Eq, std.Json)
+pub struct Info {
+    /// Name of the lightning node.
+    @std.Json(omit_empty: true) pub alias: Option<str> = .None
+    /// Color of the node as a hex code.
+    @std.Json(omit_empty: true) pub color: Option<str> = .None
+    /// Public key of the lightning node.
+    @std.Json(omit_empty: true) pub pubkey: Option<str> = .None
+    /// `mainnet`, `testnet`, `signet` or `regtest`.
+    @std.Json(omit_empty: true) pub network: Option<str> = .None
+    @std.Json(omit_empty: true) pub block_height: Option<u32> = .None
+    @std.Json(omit_empty: true) pub block_hash: Option<str> = .None
+    /// What this connection may call.
+    pub methods: Vec<Method>
+    @std.Json(omit_empty: true) pub notifications: Vec<str> = []
+    /// Identifiers of the NWC extension specs the wallet supports.
+    @std.Json(omit_empty: true) pub extensions: Vec<str> = []
+}
+
+impl Answer for Info {
+    fn drop_blanks(mut x: Info) {
+        drop_blank(mut x.alias)
+        drop_blank(mut x.color)
+        drop_blank(mut x.pubkey)
+        drop_blank(mut x.network)
+        drop_blank(mut x.block_hash)
+    }
+}
+
+/// Result of a method that returns nothing.
+@derive(Copy, Eq, std.Json)
+pub struct Done {}
+
+impl Answer for Done { fn drop_blanks(mut _x: Done) {} }
+
+/// Result of the BIP-321 `pay`.
+@derive(Eq, std.Json)
+pub struct Bip321Payment {
+    pub transaction_id: str
+    pub state: State
+    pub instruction_type: InstructionType
+    /// In millisatoshis.
+    pub amount: u64
+    /// In millisatoshis.
+    pub fees_paid: u64
+    @std.Json(omit_empty: true) pub payment_hash: Option<str> = .None
+    @std.Json(omit_empty: true) pub preimage: Option<str> = .None
+    /// BOLT12 payer proof.
+    @std.Json(omit_empty: true) pub payer_proof: Option<str> = .None
+    /// Of an on-chain payment.
+    @std.Json(omit_empty: true) pub txid: Option<str> = .None
+    @std.Json(omit_empty: true) pub failure_reason: Option<str> = .None
+    pub created_at: nostr.Timestamp
+    @std.Json(omit_empty: true) pub settled_at: Option<nostr.Timestamp> = .None
+}
+
+impl Answer for Bip321Payment { fn drop_blanks(mut _x: Bip321Payment) {} }
+
+/// Result of the BIP-321 `receive`.
+@derive(Eq, std.Json)
+pub struct Bip321Uri {
+    pub bip321: str
+    @std.Json(omit_empty: true) pub transaction_id: Option<str> = .None
+}
+
+impl Answer for Bip321Uri { fn drop_blanks(mut _x: Bip321Uri) {} }
+
+/// The wallet's answer to a request: an error, or a result.
+@derive(Eq, std.Json)
+pub struct Response<T> {
+    /// The method that was called.
+    pub result_type: Method
+    @std.Json(omit_empty: true) pub error: Option<Refusal> = .None
+    @std.Json(omit_empty: true) pub result: Option<T> = .None
+}
+
+/// The result of a call of `method`. A reported error wins over a result.
+pub fn Response.into_result<T: Answer>(move r: Response<T>, method: Method) -> T fails { Error } {
+    let Response { result_type, error, result } = move r
+    if error is .Some(refusal) { fail .Refused(refusal.clone()) }
+    if result_type != method { fail .WrongResultType { expected: method.clone(), found: move result_type } }
+    let .Some(value) = move result else { fail .MissingResult }
+    Answer.drop_blanks(mut value)
+    value
+}
+
+/// What the wallet tells a client on its own. Its JSON is `{"notification_type": .., "notification": {..}}`.
+@derive(Eq, std.Json)
+@std.Json(tag: "notification_type", rename_all: "snake_case")
+pub enum Notification {
+    PaymentReceived { notification: Transaction }
+    PaymentSent { notification: Transaction }
+    /// A hold invoice has its funds locked.
+    HoldInvoiceAccepted { notification: Transaction }
+}

@@ -1,0 +1,6 @@
+/// Checks the packages of `pkg/` as dependencies of a program outside this workspace: `blood run check_external.main`.
+Package {
+    name: "check_external"
+    entry: "check_external.main"
+    caps: [.Env, .Fs, .Process, .Stdio]
+}

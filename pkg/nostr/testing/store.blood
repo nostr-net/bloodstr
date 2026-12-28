@@ -1,0 +1,497 @@
+/// What every [[nostr.Store]] layer does. Call each check in a test of its own, with a new, empty
+/// store in scope; a check a store cannot support is left out. A failure prints the fact that broke.
+///
+///     test "conformance: storage" {
+///         provide { std.sys.Host } { provide { MyStore } { nostr.testing.check_storage()? } }
+///     }
+namespace nostr.testing
+
+priv fn keys() -> nostr.Keys needs { std.sys.Random } fails { nostr.Error } { nostr.Keys.generate()? }
+
+priv fn sign(keys: nostr.Keys, move draft: nostr.Draft) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    draft.sign(keys)?
+}
+
+priv fn note(keys: nostr.Keys, content: str, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    sign(keys, nostr.Draft { kind: .TextNote, content: content.clone(), created_at: .Some(nostr.Timestamp.from_secs(at)) })?
+}
+
+/// An event of `kind` with a `d` tag.
+priv fn addressed(keys: nostr.Keys, kind: nostr.Kind, identifier: str, content: str, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.from_rows([["d", identifier.clone()]])?
+    sign(keys, nostr.Draft { kind, content: content.clone(), tags, created_at: .Some(nostr.Timestamp.from_secs(at)) })?
+}
+
+priv fn save(event: nostr.Event) -> nostr.Store.Outcome needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.save(event)?
+}
+
+priv fn query(filter: nostr.Filter) -> Vec<nostr.Event> needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.query(filter)?
+}
+
+priv fn count(filter: nostr.Filter) -> u64 needs { nostr.Store } fails { nostr.Store.Error } {
+    nostr.Store.count(filter)?
+}
+
+priv fn by_author(keys: nostr.Keys) -> nostr.Filter { nostr.Filter { authors: .Some([keys.public_key()]) } }
+
+priv fn of_kind(keys: nostr.Keys, kind: nostr.Kind) -> nostr.Filter {
+    nostr.Filter { authors: .Some([keys.public_key()]), kinds: .Some([kind]) }
+}
+
+/// Whether the events are exactly `expected`, in that order.
+priv fn are(events: [nostr.Event], expected: [nostr.EventId]) -> bool {
+    if events.len() != expected.len() { return false }
+    for i in 0..events.len() { if events[i].id != expected[i] { return false } }
+    true
+}
+
+/// Saving, looking up, filtering and the order of results.
+pub fn check_storage() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let other = keys()?
+    defer other.wipe()
+    let first = note(author, "first", 1000)?
+    let second = sign(author, nostr.Draft {
+        kind: .TextNote,
+        content: "second",
+        tags: nostr.Tags.from_rows([["t", "blood"]])?,
+        created_at: .Some(nostr.Timestamp.from_secs(2000)),
+    })?
+    let third = note(other, "third", 3000)?
+    let tied = note(other, "tied", 3000)?
+    let (low, high) = if third.id < tied.id { (third.id, tied.id) } else { (tied.id, third.id) }
+
+    std.test.assert_msg(save(second)? is .Stored, "a new event is stored")
+    std.test.assert_msg(save(second)? == .Rejected(.Duplicate), "an event that is stored is rejected as a duplicate")
+    std.test.assert_msg(save(third)? is .Stored && save(first)? is .Stored && save(tied)? is .Stored, "events arrive in any order")
+    std.test.assert_msg(nostr.Store.status(first.id)? == .Stored, "a stored event has the status `Stored`")
+    let unknown = note(author, "never saved", 1)?
+    std.test.assert_msg(nostr.Store.status(unknown.id)? == .Unknown, "an event that never arrived has the status `Unknown`")
+    std.test.assert_msg(nostr.Store.event(second.id)? == .Some(second.clone()), "an event is found by its ID, unchanged")
+    std.test.assert_msg(nostr.Store.event(unknown.id)? is .None, "an unknown ID finds nothing")
+
+    let ephemeral = sign(author, nostr.Draft { kind: .Custom(20001), content: "gone" })?
+    std.test.assert_msg(save(ephemeral)? == .Rejected(.Ephemeral), "an ephemeral event is rejected")
+    std.test.assert_msg(nostr.Store.event(ephemeral.id)? is .None, "an ephemeral event is not stored")
+
+    std.test.assert_msg(are(query(nostr.Filter {})?.view_of(), [low, high, second.id, first.id]),
+        "results are newest first, events of one time lowest ID first")
+    std.test.assert_msg(count(nostr.Filter {})? == 4, "an empty filter counts every event")
+    std.test.assert_msg(are(query(by_author(author))?.view_of(), [second.id, first.id]), "`authors` selects by author")
+    std.test.assert_msg(are(query(nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(3) })?.view_of(), [low, high, second.id]),
+        "`limit` keeps the newest events")
+    std.test.assert_msg(count(nostr.Filter { authors: .Some([author.public_key(), other.public_key()]), limit: .Some(3) })? == 3,
+        "`limit` covers all authors together")
+    let tagged = nostr.Filter {}
+    tagged.insert_tag(nostr.TagLetter.T, "blood")
+    std.test.assert_msg(are(query(tagged)?.view_of(), [second.id]), "a tag filter selects events with the tag")
+    let window = nostr.Filter { since: .Some(nostr.Timestamp.from_secs(1000)), until: .Some(nostr.Timestamp.from_secs(2000)) }
+    std.test.assert_msg(are(query(window)?.view_of(), [second.id, first.id]), "`since` and `until` are inclusive")
+    let wanted = nostr.Filter { ids: .Some([first.id, unknown.id, first.id]) }
+    std.test.assert_msg(are(query(wanted)?.view_of(), [first.id]), "`ids` selects each stored event once")
+    std.test.assert_msg(query(nostr.Filter { authors: .Some([]) })?.is_empty(), "an empty list matches nothing")
+
+    let items = nostr.Store.ids(by_author(author))?
+    std.test.assert_msg(
+        items.len() == 2 && items[0] == (second.id, second.created_at) && items[1] == (first.id, first.created_at),
+        "`ids` pairs each matching ID with its time, in result order",
+    )
+}
+
+/// NIP-01 replaceable and addressable events.
+pub fn check_replacement() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error, std.json.Bad }
+{
+    let author = keys()?
+    defer author.wipe()
+    let old = sign(author, nostr.Draft { kind: .Metadata, content: "{\"name\":\"old\"}", created_at: .Some(nostr.Timestamp.from_secs(1000)) })?
+    let new = sign(author, nostr.Draft { kind: .Metadata, content: "{\"name\":\"new\"}", created_at: .Some(nostr.Timestamp.from_secs(2000)) })?
+    std.test.assert_msg(save(old)? is .Stored && save(new)? is .Stored, "a newer replaceable event is stored")
+    std.test.assert_msg(are(query(of_kind(author, .Metadata))?.view_of(), [new.id]), "the newest replaceable event is the one kept")
+    std.test.assert_msg(nostr.Store.event(old.id)? is .None, "a replaced event is gone")
+    std.test.assert_msg(save(old)? == .Rejected(.Superseded), "an older replaceable event is rejected as superseded")
+    std.test.assert_msg(count(by_author(author))? == 1, "replacing leaves one event")
+
+    let article = addressed(author, .Custom(32121), "a", "one", 1000)?
+    let other = addressed(author, .Custom(32121), "b", "two", 1000)?
+    let edit = addressed(author, .Custom(32121), "a", "edited", 2000)?
+    let older = addressed(author, .Custom(32121), "a", "older", 500)?
+    std.test.assert_msg(save(article)? is .Stored && save(other)? is .Stored && save(edit)? is .Stored,
+        "addressable events of different identifiers live side by side")
+    std.test.assert_msg(are(query(of_kind(author, .Custom(32121)))?.view_of(), [edit.id, other.id]),
+        "an addressable event replaces the version with its identifier only")
+    std.test.assert_msg(save(older)? == .Rejected(.Superseded), "an older addressable event is rejected as superseded")
+    let by_identifier = of_kind(author, .Custom(32121))
+    by_identifier.insert_tag(nostr.TagLetter.D, "a")
+    by_identifier.insert_tag(nostr.TagLetter.D, "b")
+    std.test.assert_msg(count(by_identifier)? == 2, "a `#d` filter accepts every listed identifier")
+
+    let bare = sign(author, nostr.Draft { kind: .Custom(32122), content: "bare", created_at: .Some(nostr.Timestamp.from_secs(1000)) })?
+    let empty = addressed(author, .Custom(32122), "", "empty", 2000)?
+    std.test.assert_msg(save(bare)? is .Stored, "an addressable event without a `d` tag is stored")
+    std.test.assert_msg(save(empty)? is .Stored && nostr.Store.event(bare.id)? is .None,
+        "a missing `d` tag is the empty identifier")
+
+    // Only addressable kinds have identifiers: a `d` tag on a replaceable event changes nothing.
+    let follows = sign(author, nostr.Draft {
+        kind: .FollowList,
+        tags: nostr.Tags.from_rows([["d", "stray"]])?,
+        created_at: .Some(nostr.Timestamp.from_secs(1000)),
+    })?
+    let refollows = sign(author, nostr.Draft { kind: .FollowList, created_at: .Some(nostr.Timestamp.from_secs(2000)) })?
+    std.test.assert_msg(save(follows)? is .Stored && save(refollows)? is .Stored && nostr.Store.event(follows.id)? is .None,
+        "a replaceable event replaces one that carries a `d` tag")
+    let tagged = sign(author, nostr.Draft {
+        kind: .Custom(10001),
+        tags: nostr.Tags.from_rows([["d", "stray"]])?,
+        created_at: .Some(nostr.Timestamp.from_secs(1000)),
+    })?
+    std.test.assert_msg(save(tagged)? is .Stored, "a replaceable event with a `d` tag is stored")
+    let address = nostr.Address { kind: .Custom(10001), pubkey: author.public_key() }
+    std.test.assert_msg(save(address_deletion(author, address, 2000)?)? is .Stored && nostr.Store.event(tagged.id)? is .None,
+        "a deletion by address removes a replaceable event that carries a `d` tag")
+
+    // The same time: the lower ID wins, in whichever order the two arrive.
+    let low = std.json.decode<nostr.Event>(SAME_TIME_PROFILE_LOW)?
+    let high = std.json.decode<nostr.Event>(SAME_TIME_PROFILE_HIGH)?
+    let profiles = nostr.Filter { authors: .Some([low.pubkey]), kinds: .Some([.Metadata]) }
+    std.test.assert_msg(save(low)? is .Stored && save(high)? == .Rejected(.Superseded),
+        "of two replaceable events of one time, the higher ID does not replace the lower")
+    std.test.assert_msg(are(query(profiles)?.view_of(), [low.id]), "the lower ID of one time is kept")
+    let low_article = std.json.decode<nostr.Event>(SAME_TIME_ARTICLE_LOW)?
+    let high_article = std.json.decode<nostr.Event>(SAME_TIME_ARTICLE_HIGH)?
+    let articles = nostr.Filter { authors: .Some([low_article.pubkey]), kinds: .Some([.Custom(30023)]) }
+    std.test.assert_msg(save(high_article)? is .Stored && save(low_article)? is .Stored,
+        "of two addressable events of one time, the lower ID replaces the higher")
+    std.test.assert_msg(are(query(articles)?.view_of(), [low_article.id]), "only the lower ID of one time remains")
+}
+
+/// NIP-09 deletion requests.
+pub fn check_deletion() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let first = note(author, "to be deleted", 1000)?
+    let second = note(author, "also deleted", 1001)?
+    std.test.assert_msg(save(first)? is .Stored && save(second)? is .Stored, "notes are stored")
+    let request = deletion(author, [first.id, second.id], 2000)?
+    std.test.assert_msg(save(request)? is .Stored, "a deletion request is stored")
+    std.test.assert_msg(nostr.Store.event(first.id)? is .None && nostr.Store.event(second.id)? is .None,
+        "the events a deletion request names are gone")
+    std.test.assert_msg(nostr.Store.status(first.id)? == .Deleted && nostr.Store.status(second.id)? == .Deleted,
+        "a deleted event has the status `Deleted`")
+    std.test.assert_msg(save(first)? == .Rejected(.Deleted), "a deleted event cannot come back")
+    std.test.assert_msg(are(query(by_author(author))?.view_of(), [request.id]), "the deletion request itself remains")
+
+    // By address, for a replaceable event.
+    let replaced = sign(author, nostr.Draft { kind: .Custom(11111), content: "x", created_at: .Some(nostr.Timestamp.from_secs(1000)) })?
+    std.test.assert_msg(save(replaced)? is .Stored, "a replaceable event is stored")
+    let by_address = address_deletion(author, nostr.Address { kind: .Custom(11111), pubkey: author.public_key() }, 2000)?
+    std.test.assert_msg(save(by_address)? is .Stored && nostr.Store.event(replaced.id)? is .None,
+        "a deletion by address removes the version it covers")
+    std.test.assert_msg(save(replaced)? == .Rejected(.Deleted), "a version covered by a deletion cannot come back")
+
+    let current = sign(author, nostr.Draft { kind: .Custom(11112), content: "y", created_at: .Some(nostr.Timestamp.from_secs(1000)) })?
+    std.test.assert_msg(save(current)? is .Stored, "a replaceable event is stored")
+    let misnamed = nostr.Address { kind: .Custom(11112), pubkey: author.public_key(), identifier: "a" }
+    std.test.assert_msg(save(address_deletion(author, misnamed, 2000)?)? is .Stored && nostr.Store.event(current.id)? is .Some(_),
+        "a replaceable address with an identifier names nothing")
+
+    let kept = addressed(author, .Custom(32121), "keep", "kept", 1000)?
+    let dropped = addressed(author, .Custom(32121), "drop", "dropped", 1000)?
+    std.test.assert_msg(save(kept)? is .Stored && save(dropped)? is .Stored, "addressable events are stored")
+    let one = nostr.Address { kind: .Custom(32121), pubkey: author.public_key(), identifier: "drop" }
+    std.test.assert_msg(save(address_deletion(author, one, 2000)?)? is .Stored, "a deletion by address is stored")
+    std.test.assert_msg(are(query(of_kind(author, .Custom(32121)))?.view_of(), [kept.id]),
+        "a deletion by address removes its identifier only")
+
+    // Deletions of one address can arrive in any order: the latest counts.
+    for dates in [[1000u64, 3000], [3000, 1000]] {
+        let owner = keys()?
+        defer owner.wipe()
+        let address = nostr.Address { kind: .Custom(32121), pubkey: owner.public_key(), identifier: "test-id" }
+        for date in dates {
+            std.test.assert_msg(save(address_deletion(owner, address, date)?)? is .Stored,
+                "a deletion of an address with no event is stored")
+        }
+        std.test.assert_msg(save(addressed(owner, .Custom(32121), "test-id", "between", 2000)?)? == .Rejected(.Deleted),
+            "the latest deletion of an address decides what it covers")
+        std.test.assert_msg(save(addressed(owner, .Custom(32121), "test-id", "after", 4000)?)? is .Stored,
+            "a version newer than every deletion is stored")
+    }
+
+    // Another author's events are out of reach, and such a request does nothing at all.
+    let intruder = keys()?
+    defer intruder.wipe()
+    let victim = note(author, "not yours", 1000)?
+    let own = note(intruder, "mine", 1000)?
+    std.test.assert_msg(save(victim)? is .Stored && save(own)? is .Stored, "notes of two authors are stored")
+    let foreign = deletion(intruder, [own.id, victim.id], 2000)?
+    std.test.assert_msg(save(foreign)? == .Rejected(.ForeignDeletion), "naming another author's event is refused")
+    std.test.assert_msg(nostr.Store.event(victim.id)? is .Some(_), "another author's event stays")
+    std.test.assert_msg(nostr.Store.event(own.id)? is .Some(_), "a refused deletion request deletes nothing")
+    let trespass = address_deletion(intruder, one, 3000)?
+    std.test.assert_msg(save(trespass)? == .Rejected(.ForeignDeletion), "naming another author's address is refused")
+}
+
+priv fn deletion(keys: nostr.Keys, ids: [nostr.EventId], at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.new()
+    for id in ids { tags.push(id) }
+    sign(keys, nostr.Draft { kind: .Deletion, tags, created_at: .Some(nostr.Timestamp.from_secs(at)) })?
+}
+
+priv fn address_deletion(keys: nostr.Keys, address: nostr.Address, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.new()
+    tags.push(address.clone())
+    sign(keys, nostr.Draft { kind: .Deletion, tags, created_at: .Some(nostr.Timestamp.from_secs(at)) })?
+}
+
+/// The store takes and rejects [[fixture_events]] as it should and returns the survivors in order.
+pub fn check_fixtures() needs { nostr.Store, std.test.Asserts } fails { nostr.Store.Error, std.json.Bad } {
+    let events = fixture_events()?
+    for i in 0..events.len() {
+        let outcome = save(events[i])?
+        if i == 7 || i == 11 {
+            std.test.assert_msg(outcome == .Rejected(.ForeignDeletion), "a fixture naming another key's event is refused")
+        } else {
+            std.test.assert_msg(outcome is .Stored, "a fixture event is stored")
+        }
+    }
+    // Newest first.
+    let expected: [u64; 8] = [13, 12, 8, 6, 5, 4, 1, 0]
+    std.test.assert_msg(are(query(nostr.Filter {})?.view_of(), [events[i].id for i in expected]),
+        "the fixtures leave these eight events, newest first")
+    std.test.assert_eq("`count` agrees with `query`", count(nostr.Filter {})?, 8)
+}
+
+/// Deleting by filter, and clearing.
+pub fn check_delete_and_clear() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let text = note(author, "text", 1000)?
+    let article = addressed(author, .Custom(30023), "a", "article", 1001)?
+    let gone = note(author, "deleted by request", 1002)?
+    std.test.assert_msg(save(text)? is .Stored && save(article)? is .Stored && save(gone)? is .Stored, "events are stored")
+    std.test.assert_msg(save(deletion(author, [gone.id], 2000)?)? is .Stored, "a deletion request is stored")
+
+    std.test.assert_eq("`delete` returns how many events went", nostr.Store.delete(nostr.Filter { kinds: .Some([.TextNote]) })?, 1)
+    std.test.assert_msg(query(nostr.Filter { kinds: .Some([.TextNote]) })?.is_empty(), "`delete` removes the matching events")
+    std.test.assert_msg(nostr.Store.event(article.id)? is .Some(_), "`delete` keeps the other events")
+    std.test.assert_msg(save(text)? is .Stored, "an event removed by `delete` can be saved again")
+    std.test.assert_msg(save(gone)? == .Rejected(.Deleted), "`delete` does not forget deletion requests")
+
+    nostr.Store.clear()?
+    std.test.assert_eq("`clear` removes every event", count(nostr.Filter {})?, 0)
+    std.test.assert_msg(save(gone)? is .Stored, "`clear` forgets deletion requests")
+}
+
+/// NIP-40: an event that expired while stored is not offered for reconciliation. Under
+/// `std.sys.Clock.Test` it takes no time.
+pub fn check_expiration() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let expiry = nostr.Timestamp.now().add_secs(1)
+    let lasting = note(author, "lasting", 1000)?
+    let passing = sign(author, nostr.Draft { kind: .TextNote, content: "passing", tags: nostr.Tags.from_rows([["expiration", "${expiry.secs}"]])? })?
+    std.test.assert_msg(save(lasting)? is .Stored && save(passing)? is .Stored, "an event that has not expired is stored")
+    std.time.sleep(std.time.seconds(2))
+    let items = nostr.Store.ids(by_author(author))?
+    std.test.assert_msg(items.len() == 1 && items[0] == (lasting.id, lasting.created_at), "`ids` leaves out expired events")
+}
+
+/// A filter costs what its distinct values cost: anyone can repeat one in a `REQ`. Takes real
+/// time, so give it the live clock.
+pub fn check_repeated_values() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let ids: Vec<nostr.EventId> = []
+    for i in 0u64..20 {
+        let event = sign(author, nostr.Draft {
+            kind: .TextNote,
+            content: "note $i",
+            tags: nostr.Tags.from_rows([["t", "blood"]])?,
+            created_at: .Some(nostr.Timestamp.from_secs(1000 + i)),
+        })?
+        std.test.assert_msg(save(event)? is .Stored, "notes are stored")
+        ids.push(event.id)
+    }
+    let repeated_tags = nostr.Filter {}
+    for _ in 0..1000 { repeated_tags.insert_tag(nostr.TagLetter.T, "blood") }
+    let filters = [
+        nostr.Filter {
+            authors: .Some([author.public_key() for _ in 0..1000]),
+            kinds: .Some([nostr.Kind.TextNote for _ in 0..1000]),
+        },
+        nostr.Filter { ids: .Some([ids[0] for _ in 0..1000]) },
+        repeated_tags,
+    ]
+    let expected: [u64; 3] = [20, 1, 20]
+    let start = std.sys.Clock.now()
+    for i in 0..3 {
+        std.test.assert_eq("repeating a value changes no result", query(filters[i])?.len(), expected[i])
+    }
+    std.test.assert_msg(std.sys.Clock.now() - start < 1_000_000_000, "a filter with 1,000 repeated values answers within a second")
+}
+
+/// A query costs no more than reading the store, however many authors and kinds it names. Takes
+/// real time, so give it the live clock.
+pub fn check_wide_filter() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let first = note(author, "first", 1000)?
+    let profile = sign(author, nostr.Draft { kind: .Metadata, content: "{}", created_at: .Some(nostr.Timestamp.from_secs(2000)) })?
+    let second = note(author, "second", 3000)?
+    std.test.assert_msg(save(first)? is .Stored && save(profile)? is .Stored && save(second)? is .Stored, "events are stored")
+
+    let strangers: Vec<nostr.PublicKey> = [author.public_key()]
+    for i in 0u64..4000 {
+        let bytes: [u8; 32] = [7; 32]
+        bytes[0] = (i / 256).to_u8()
+        bytes[1] = (i % 256).to_u8()
+        strangers.push(nostr.PublicKey { bytes })
+    }
+    // Without kind 0, which the profile has.
+    let kinds: Vec<nostr.Kind> = [nostr.Kind.from_u16(i.to_u16()) for i in 1u64..4001]
+    let many_kinds = nostr.Filter { authors: .Some([author.public_key()]), kinds: .Some(kinds.clone()) }
+    let wide = nostr.Filter { authors: .Some(strangers), kinds: .Some(move kinds) }
+    let start = std.sys.Clock.now()
+    std.test.assert_msg(are(query(many_kinds)?.view_of(), [second.id, first.id]), "many kinds select the events of those kinds")
+    std.test.assert_msg(are(query(wide)?.view_of(), [second.id, first.id]), "many authors and kinds select what they name")
+    std.test.assert_msg(std.sys.Clock.now() - start < 1_000_000_000, "thousands of authors and kinds answer within a second")
+}
+
+/// NIP-50 as far as every searching store agrees: a substring of the content, ignoring case.
+pub fn check_search() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let a = keys()?
+    defer a.wipe()
+    let b = keys()?
+    defer b.wipe()
+    let events = [
+        note(a, "Text Note A", 1000)?,
+        note(b, "Text Note B", 1001)?,
+        sign(a, nostr.Draft { kind: .Metadata, content: "{\"name\":\"account-a\",\"display_name\":\"Account A\"}" })?,
+        sign(b, nostr.Draft { kind: .Metadata, content: "{\"name\":\"account-b\",\"display_name\":\"Account B\"}" })?,
+        addressed(a, .Custom(33333), "my-id-a", "", 1002)?,
+    ]
+    for event in events { std.test.assert_msg(save(event)? is .Stored, "events are stored") }
+    std.test.assert_eq("search finds a phrase", count(nostr.Filter { search: .Some("Account A") })?, 1)
+    std.test.assert_eq("search ignores case", count(nostr.Filter { search: .Some("account a") })?, 1)
+    std.test.assert_eq("search finds every match", count(nostr.Filter { search: .Some("text note") })?, 2)
+    std.test.assert_eq("search does not stem words", count(nostr.Filter { search: .Some("notes") })?, 0)
+    std.test.assert_eq("search misses what is not there", count(nostr.Filter { search: .Some("hola") })?, 0)
+}
+
+/// NIP-62. The store's configured relay URL must be `relay_url`.
+pub fn check_vanish(relay_url: nostr.RelayUrl) needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let elsewhere = keys()?
+    defer elsewhere.wipe()
+    let stays = note(elsewhere, "stays", 1000)?
+    std.test.assert_msg(save(stays)? is .Stored, "a note is stored")
+    std.test.assert_msg(save(vanish_request(elsewhere, "wss://elsewhere.example.com")?)? is .Stored,
+        "a request to vanish from another relay is stored")
+    std.test.assert_msg(nostr.Store.event(stays.id)? is .Some(_), "a request to vanish from another relay removes nothing")
+
+    for target in ["ALL_RELAYS", relay_url.as_str().to_owned()] {
+        let leaving = keys()?
+        defer leaving.wipe()
+        before_vanishing(leaving)?
+        let request = vanish_request(leaving, target)?
+        std.test.assert_msg(save(request)? is .Stored, "a request to vanish is stored")
+        std.test.assert_msg(are(query(by_author(leaving))?.view_of(), [request.id]),
+            "a request to vanish removes every other event of its author")
+        std.test.assert_eq("a request to vanish removes the gift wraps sent to its author", count(wraps_to(leaving))?, 0)
+        std.test.assert_msg(save(note(leaving, "a mistake", 5000)?)? == .Rejected(.Vanished), "a vanished author stays out")
+    }
+}
+
+/// Saves four events of the key and one gift wrap addressed to it.
+priv fn before_vanishing(leaving: nostr.Keys) needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let helper = keys()?
+    defer helper.wipe()
+    let contacts = nostr.Tags.new()
+    contacts.push(helper.public_key())
+    let recipient = nostr.Tags.new()
+    recipient.push(leaving.public_key())
+    for event in [
+        note(leaving, "Hi 1", 1000)?,
+        note(leaving, "Hi 2", 1001)?,
+        sign(leaving, nostr.Draft { kind: .FollowList, tags: move contacts })?,
+        addressed(leaving, .Custom(30023), "lorem-ipsum", "LONG", 1002)?,
+        sign(helper, nostr.Draft { kind: .GiftWrap, content: ":)", tags: move recipient })?,
+    ] {
+        std.test.assert_msg(save(event)? is .Stored, "events are stored")
+    }
+    std.test.assert_eq("the author has four events", count(by_author(leaving))?, 4)
+    std.test.assert_eq("one gift wrap names the author", count(wraps_to(leaving))?, 1)
+}
+
+priv fn wraps_to(keys: nostr.Keys) -> nostr.Filter {
+    let wraps = nostr.Filter { kinds: .Some([.GiftWrap]) }
+    wraps.insert_tag(nostr.TagLetter.P, keys.public_key().to_hex())
+    wraps
+}
+
+priv fn vanish_request(keys: nostr.Keys, target: str) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    sign(keys, nostr.Draft { kind: .RequestToVanish, tags: nostr.Tags.from_rows([["relay", target.clone()]])? })?
+}
+
+/// Many tasks save and read at once: every event arrives, and one replaceable event survives.
+pub fn check_concurrent_store()
+    needs { nostr.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    let notes: Vec<nostr.Event> = []
+    let profiles: Vec<nostr.Event> = []
+    for i in 0u64..64 {
+        notes.push(note(author, "note $i", 1000 + i)?)
+        profiles.push(sign(author, nostr.Draft { kind: .Metadata, content: "name $i", created_at: .Some(nostr.Timestamp.from_secs(2000 + i)) })?)
+    }
+    let numbers: Vec<u64> = [i for i in 0u64..64]
+    let seen = std.tasks.par_map(numbers.view_of()) { i =>
+        let saved = try nostr.Store.save(notes[i])
+        let profiled = try nostr.Store.save(profiles[i])
+        let found = try nostr.Store.event(notes[i].id)
+        match saved {
+            .Ok(outcome) => outcome.is_stored() && profiled.is_ok() && (match found { .Ok(event) => event is .Some(_), .Err(_) => false })
+            .Err(_) => false
+        }
+    }
+    for ok in seen { std.test.assert_msg(ok, "a task finds the event it saved") }
+    std.test.assert_eq("every concurrent save arrives", count(nostr.Filter { kinds: .Some([.TextNote]) })?, 64)
+    std.test.assert_msg(are(query(nostr.Filter { kinds: .Some([.Metadata]) })?.view_of(), [profiles[63].id]),
+        "concurrent saves of a replaceable event leave the newest")
+}

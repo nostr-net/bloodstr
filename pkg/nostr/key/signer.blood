@@ -1,0 +1,79 @@
+namespace nostr
+
+/// An encryption scheme between two users.
+@derive(Copy, Eq, Show)
+pub enum Cipher {
+    /// Unauthenticated and deprecated; for NIP-04 messages only.
+    Nip04
+    Nip44
+}
+
+/// Whoever holds the user's key: keys in memory, a NIP-46 remote signer, a browser extension.
+pub shareable service Signer {
+    fn public_key() -> PublicKey fails { Signer.Error }
+    /// Signs the draft as the signer's user, at the current time unless the draft has one.
+    fn sign(move draft: Draft) -> Event fails { Signer.Error }
+    fn encrypt(recipient: PublicKey, plaintext: str, cipher: Cipher) -> str fails { Signer.Error }
+    fn decrypt(sender: PublicKey, payload: str, cipher: Cipher) -> str fails { Signer.Error }
+}
+
+@derive(Eq)
+pub enum Signer.Error {
+    /// The signer refused.
+    Rejected { reason: str }
+    /// The signer could not be reached.
+    Unavailable { reason: str }
+    TimedOut
+    /// The answer was no valid event, key or payload.
+    BadResponse
+    Unsupported { cipher: Cipher }
+    Failed { cause: nostr.Error }
+    Nip04 { cause: nostr.nip04.Error }
+    Nip44 { cause: nostr.nip44.Error }
+}
+
+impl Show for Signer.Error {
+    fn show(x: Signer.Error, mut s: str) {
+        match x {
+            .Rejected { reason } => s.push("the signer refused: $reason")
+            .Unavailable { reason } => s.push("the signer is unavailable: $reason")
+            .TimedOut => s.push("the signer did not answer in time")
+            .BadResponse => s.push("the signer sent an invalid answer")
+            .Unsupported { cipher } => s.push("the signer does not support $cipher")
+            .Failed { cause } => s.push("$cause")
+            .Nip04 { cause } => s.push("$cause")
+            .Nip44 { cause } => s.push("$cause")
+        }
+    }
+}
+
+priv fn wipe_locked(move keys: std.sync.Mutex<Keys>) { keys.into_inner().wipe() }
+
+/// Signs with keys in memory, which are wiped when the `provide` is left.
+pub layer Signer.Local(move keys: Keys): Signer needs { std.sys.Clock, std.sys.Random } {
+    // A linear value is not shareable between workers by itself.
+    let locked: std.sync.Mutex<Keys> = std.sync.Mutex.new(move keys)
+    defer wipe_locked(move locked)
+
+    fn public_key() -> PublicKey { locked.with { k => k.public_key() } }
+
+    fn sign(move draft: Draft) -> Event fails { Signer.Error } {
+        let rumor = unsigned(move draft, locked.with { k => k.public_key() })
+        let sig = try { locked.with { k => k.sign(rumor.id.bytes)? } } catch { e => fail Signer.Error.Failed { cause: e } }
+        signed(move rumor, sig)
+    }
+
+    fn encrypt(recipient: PublicKey, plaintext: str, cipher: Cipher) -> str fails { Signer.Error } {
+        match cipher {
+            .Nip04 => try { locked.with { k => nostr.nip04.encrypt(k, recipient, plaintext)? } } catch { e => fail Signer.Error.Nip04 { cause: e } }
+            .Nip44 => try { locked.with { k => nostr.nip44.encrypt(k, recipient, plaintext)? } } catch { e => fail Signer.Error.Nip44 { cause: e } }
+        }
+    }
+
+    fn decrypt(sender: PublicKey, payload: str, cipher: Cipher) -> str fails { Signer.Error } {
+        match cipher {
+            .Nip04 => try { locked.with { k => nostr.nip04.decrypt(k, sender, payload)? } } catch { e => fail Signer.Error.Nip04 { cause: e } }
+            .Nip44 => try { locked.with { k => nostr.nip44.decrypt(k, sender, payload)? } } catch { e => fail Signer.Error.Nip44 { cause: e } }
+        }
+    }
+}

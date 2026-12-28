@@ -1,0 +1,127 @@
+namespace nostr.nip11
+
+const DOCUMENT: str = r#"{
+            "name": "Test Relay",
+            "description": "A test relay for unit testing",
+            "banner": "https://example.com/banner.webp",
+            "icon": "https://example.com/icon.webp",
+            "pubkey": "bf2bee5281149c7c350f5d12ae32f514c7864ff10805182f4178538c2c421007",
+            "self": "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+            "contact": "test@example.com",
+            "supported_nips": [1, 9, 11],
+            "software": "https://github.com/example/relay",
+            "version": "1.0.0",
+            "terms_of_service": "https://example.com/tos",
+            "limitation": {
+                "auth_required": false,
+                "created_at_lower_limit": 94608000,
+                "created_at_upper_limit": 300,
+                "max_event_tags": 4000,
+                "max_limit": 1000,
+                "max_message_length": 16384,
+                "max_subid_length": 71,
+                "max_subscriptions": 300,
+                "min_pow_difficulty": 0,
+                "payment_required": true,
+                "restricted_writes": true
+            },
+            "payments_url": "https://example.com",
+            "fees": {
+                "admission": [
+                    {
+                        "amount": 1000000,
+                        "unit": "msats"
+                    }
+                ],
+                "subscription": [
+                    {
+                        "amount": 5000000,
+                        "unit": "msats",
+                        "period": 2592000
+                    }
+                ],
+                "publication": [
+                    {
+                        "kinds": [4],
+                        "amount": 100,
+                        "unit": "msats"
+                    }
+                ]
+            }
+        }"#
+
+priv fn parse(text: str) -> Document fails { std.json.Bad } { std.json.decode<Document>(text)? }
+
+test "every field of a relay document is read" {
+    let doc = parse(DOCUMENT)?
+    assert doc.name == .Some("Test Relay")
+    assert doc.description == .Some("A test relay for unit testing")
+    assert doc.self_pubkey == .Some(nostr.PublicKey.from_hex("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")?)
+    assert doc.supported_nips == .Some([1, 9, 11])
+    let .Some(limitation) = doc.limitation else { assert false }
+    assert limitation.max_subid_length == .Some(71) && limitation.created_at_lower_limit == .Some(94608000)
+    let .Some(fees) = doc.fees else { assert false }
+    assert fees.publication == [Fee { amount: 100, unit: "msats", kinds: .Some([.EncryptedDirectMessage]) }]
+    assert parse(std.json.encode(doc))? == doc
+}
+
+test "absent fields are not written and null reads as absent" {
+    assert std.json.encode(Document {}) == "{}"
+    let nulls = r#"{"name":null,"self":null,"supported_nips":null,"limitation":null,"fees":null,"icon":null}"#
+    assert parse(nulls)? == Document {}
+    assert std.json.encode(parse(r#"{"limitation":{"max_limit":null,"max_subscriptions":5},"fees":{}}"#)?) == r#"{"limitation":{"max_subscriptions":5},"fees":{}}"#
+}
+
+test "empty fee lists are not written" {
+    let doc = parse(r#"{"fees":{"admission":[],"publication":[{"amount":1,"unit":"sat","kinds":[4]}]},"zz":{"a":[1]}}"#)?
+    assert std.json.encode(doc).contains(r#""fees":{"publication":[{"amount":1,"unit":"sat","kinds":[4]}]}"#)
+    assert std.json.encode(parse(r#"{"fees":{}}"#)?) == r#"{"fees":{}}"#
+}
+
+test "escapes survive" {
+    assert parse(r#"{"name":"\ud83d\ude00 \"-0"}"#)?.name == .Some("\u{1F600} \"-0")
+}
+
+test "a value of the wrong type or a repeated field is refused" {
+    for bad in [
+        r#"{"name": "Invalid", "supported_nips": [1, 2, "invalid"]}"#,
+        r#"{"limitation":{"max_limit":1.0}}"#,
+        r#"{"limitation":{"max_limit":"1"}}"#,
+        r#"{"limitation":{"max_limit":4294967296}}"#,
+        r#"{"limitation":{"min_pow_difficulty":-1}}"#,
+        r#"{"limitation":{"auth_required":0}}"#,
+        r#"{"limitation":{"created_at_lower_limit":-1}}"#,
+        r#"{"supported_nips":[65536]}"#,
+        r#"{"fees":{"admission":[{"amount":1}]}}"#,
+        r#"{"fees":{"admission":null}}"#,
+        r#"{"name":"a","name":"b"}"#,
+        r#"{"payments_url":""}"#,
+    ] {
+        assert (try parse(bad)).is_err()
+    }
+}
+
+test "nesting beyond the parser's limit is refused" {
+    assert (try parse("{\"zz\":${std.text.repeat("[", 1000)}${std.text.repeat("]", 1000)}}")).is_err()
+}
+
+test "the document is fetched over HTTP at the relay's address" {
+    assert url(nostr.RelayUrl.parse("wss://relay.example.com/nostr")?)? == nostr.Url.parse("https://relay.example.com/nostr")?
+    assert url(nostr.RelayUrl.parse("ws://relay.example.com:7777")?)? == nostr.Url.parse("http://relay.example.com:7777")?
+}
+
+test "any limitation survives the round trip" {
+    verify.property(name: "nip11_round_trip", trials: 200) { mut t =>
+        let doc = Document {
+            name: if t.bool() { .Some(t.utf8(20)) } else { .None },
+            supported_nips: if t.bool() { .Some([t.draw<u16>()]) } else { .None },
+            limitation: .Some(Limitation {
+                max_limit: if t.bool() { .Some(t.draw<u32>()) } else { .None },
+                auth_required: if t.bool() { .Some(t.bool()) } else { .None },
+                created_at_upper_limit: if t.bool() { .Some(t.draw<u64>()) } else { .None },
+            }),
+            fees: .Some(Fees { subscription: [Fee { amount: t.draw<u64>(), unit: t.utf8(6) }] }),
+        }
+        (try std.json.decode<Document>(std.json.encode(doc))) is .Ok(back) && back == doc
+    }
+}

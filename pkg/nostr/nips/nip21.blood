@@ -1,0 +1,29 @@
+/// NIP-21: the `nostr:` URI scheme.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/21.md>
+namespace nostr.nip21
+
+/// The entity of a `nostr:` URI. Secret keys are not allowed in one.
+pub fn parse(uri: str) -> nostr.nip19.Entity fails { nostr.Error } { nostr.nip19.decode(entity_of(uri)?)? }
+
+/// The `nostr:` URI of the entity.
+pub fn format(entity: nostr.nip19.Entity) -> str fails { nostr.Error } { "nostr:${nostr.nip19.encode(entity)?}" }
+
+/// What follows the scheme.
+priv fn entity_of(uri: str) -> view str from { uri } fails { nostr.Error } {
+    if !uri.starts_with("nostr:") {
+        let scheme: view str = uri[..uri.find(":") ?? 0]
+        fail nostr.Error.UnsupportedScheme { scheme: scheme.to_owned() }
+    }
+    uri[6..]
+}
+
+pub fn nostr.PublicKey.to_nostr_uri(k: nostr.PublicKey) -> str { "nostr:${k.to_bech32()}" }
+/// Accepts a `nostr:` URI of an `npub` or `nprofile`.
+pub fn nostr.PublicKey.from_nostr_uri(uri: str) -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_bech32(entity_of(uri)?)? }
+pub fn nostr.EventId.to_nostr_uri(id: nostr.EventId) -> str { "nostr:${id.to_bech32()}" }
+/// Accepts a `nostr:` URI of a `note` or `nevent`.
+pub fn nostr.EventId.from_nostr_uri(uri: str) -> nostr.EventId fails { nostr.Error } { nostr.EventId.from_bech32(entity_of(uri)?)? }
+pub fn nostr.Address.to_nostr_uri(a: nostr.Address) -> str fails { nostr.Error } { "nostr:${a.to_bech32()?}" }
+/// Accepts a `nostr:` URI of an `naddr`.
+pub fn nostr.Address.from_nostr_uri(uri: str) -> nostr.Address fails { nostr.Error } { nostr.Address.from_bech32(entity_of(uri)?)? }

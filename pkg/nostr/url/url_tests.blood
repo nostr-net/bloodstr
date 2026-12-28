@@ -1,0 +1,106 @@
+namespace nostr
+
+priv fn relay(text: str) -> RelayUrl fails { Error } { RelayUrl.parse(text)? }
+priv fn relay_failure(text: str) -> Option<Error> {
+    match try RelayUrl.parse(text) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+priv fn url_failure(text: str) -> Option<Error> {
+    match try Url.parse(text) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "relay URLs use ws or wss" {
+    for url in ["ws://127.0.0.1:7777", "wss://relay.damus.io", "ws://example.com", "wss://example.com/path/to/resource"] {
+        assert relay_failure(url) == .None
+    }
+    assert relay("wss://relay.damus.io")?.is_secure()
+    assert !relay("ws://relay.damus.io")?.is_secure()
+    assert relay_failure("https://relay.damus.io") == .Some(.UnsupportedScheme { scheme: "https" })
+    assert relay_failure("ftp://relay.damus.io") == .Some(.UnsupportedScheme { scheme: "ftp" })
+}
+
+test "invalid relay URLs" {
+    assert relay_failure("wss://relay.damus.io,ws://127.0.0.1:7777") is .Some(.InvalidUrl { .. })
+    assert relay_failure("wss://relay.damus.iowss://127.0.0.1:8888") is .Some(.InvalidUrl { .. })
+    assert relay_failure("wss://") is .Some(.InvalidUrl { .. })
+    assert relay_failure("relay.damus.io") is .Some(.InvalidUrl { .. })
+    assert relay_failure("wss://test://again") == .Some(.InvalidUrl { at: 10 })
+    assert relay_failure("wss://test://test://test://") is .Some(.InvalidUrl { .. })
+}
+
+test "a relay URL that is too long" {
+    let url = "wss://relay.example.com/"
+    for _ in 0..1024 { url.push("a") }
+    assert relay_failure(url) == .Some(.UrlTooLong { len: 1048, max: 1024 })
+}
+
+test "a relay URL keeps the trailing slash it was written with" {
+    assert relay("ws://example.com")?.as_str() == "ws://example.com"
+    assert relay("ws://example.com/")?.as_str() == "ws://example.com/"
+    assert relay("ws://example.com/")?.as_str_without_trailing_slash() == "ws://example.com"
+    assert relay("ws://example.com/")? == relay("ws://example.com")?
+}
+
+test "a relay URL survives a JSON round trip" {
+    let url = relay("ws://example.com")?
+    let back: RelayUrl = std.json.decode(std.json.encode(url))?
+    assert back == url
+    assert std.json.encode(url) == "\"ws://example.com\""
+    assert (try std.json.decode<RelayUrl>("\"https://example.com\"")) is .Err(_)
+}
+
+test "localhost relays" {
+    for url in ["ws://localhost:7777", "ws://LOCALHOST:7777", "ws://127.0.0.1:7777", "ws://127.1.2.3:7777", "ws://[::1]:7777"] {
+        assert relay(url)?.is_localhost()
+    }
+    for url in ["ws://10.10.10.10:7777", "ws://192.168.1.10:7777", "ws://localhost.example:7777", "wss://relay.damus.io"] {
+        assert !relay(url)?.is_localhost()
+    }
+}
+
+test "relays on local addresses" {
+    for url in ["ws://127.0.0.1:7777", "ws://10.10.10.10:7777", "ws://172.16.10.11:7777", "ws://192.168.1.10:7777", "ws://[::1]:7777"] {
+        assert relay(url)?.is_local_addr()
+    }
+    assert !relay("ws://oxtrdevav64z64yb7x6rjg4ntzqjhedm5b5zjqulugknhzr46ny2qbad.onion")?.is_local_addr()
+    assert !relay("wss://relay.damus.io")?.is_local_addr()
+}
+
+test "onion relays" {
+    assert relay("ws://oxtrdevav64z64yb7x6rjg4ntzqjhedm5b5zjqulugknhzr46ny2qbad.onion")?.is_onion()
+    for url in ["wss://relay.damus.io", "ws://example.com:81", "ws://127.0.0.1:7777"] { assert !relay(url)?.is_onion() }
+}
+
+test "the domain of a relay URL" {
+    assert relay("wss://example.com")?.as_url().domain() == .Some("example.com")
+    assert relay("wss://relay.example.com/")?.as_url().domain() == .Some("relay.example.com")
+    assert relay("wss://example.com/path/to/resource")?.as_url().domain() == .Some("example.com")
+    assert relay("wss://127.0.0.1:7777")?.as_url().domain() == .None
+}
+
+// UTS #46 with Bidi and joiner checks: labels must be real A-labels, and right-to-left names
+// follow RFC 5893.
+test "international domain names are validated" {
+    for url in [
+        "wss://xn--mnchen-3ya.de", "wss://münchen.de", "wss://☃.example", "wss://xn--4dbcagdahymbxekheh6e0a7fei0b.com",
+    ] {
+        assert relay_failure(url) == .None
+    }
+    for url in [
+        "wss://xn--a", "wss://xn--", "wss://xn--abc-", "wss://xn--zz.com", "wss://1.xn--4dbrk0ce", "http://xn--a/",
+    ] {
+        assert url_failure(url) is .Some(_)
+    }
+    // Hosts of other schemes are opaque.
+    assert url_failure("foo://xn--a") == .None
+}
+
+test "the parts of a URL" {
+    let url = Url.parse("HTTPS://Example.com/a b?q=1")?
+    assert url.as_str() == "https://example.com/a%20b?q=1"
+    assert url.scheme() == "https"
+    assert url.host() == .Some("example.com")
+    assert url.path() == "/a%20b"
+    assert url.query() == .Some("q=1")
+    assert url.port() == .None
+    assert url.port_or_default() == .Some(443)
+}

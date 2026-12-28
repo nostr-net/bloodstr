@@ -1,0 +1,182 @@
+namespace bech32
+
+priv fn accepts(s: str, hrp: str, len: u64, checksum: Checksum) -> bool fails { Error } {
+    let d = decode(s)?
+    d.hrp == hrp && d.data.len() == len && d.checksum == checksum
+}
+
+priv fn rejects(s: str, want: Error) -> bool {
+    match try decode(s) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+priv fn refuses_encoding(hrp: str, data: [u8], want: Error) -> bool {
+    match try encode(hrp, data) {
+        .Ok(_) => false,
+        .Err(e) => e == want,
+    }
+}
+
+priv fn roundtrips(s: str, hrp: str, len: u64) -> bool fails { Error } {
+    let d = decode(s)?
+    d.hrp == hrp && d.data.len() == len && encode(d.hrp, d.data, d.checksum)? == s
+}
+
+test "bip173 valid strings" {
+    assert accepts("A12UEL5L", "a", 0, .Bech32)?
+    assert accepts("a12uel5l", "a", 0, .Bech32)?
+    assert accepts("an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1tt5tgs", "an83characterlonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio", 0, .Bech32)?
+    assert accepts("abcdef1qpzry9x8gf2tvdw0s3jn54khce6mua7lmqqqxw", "abcdef", 20, .Bech32)?
+    assert accepts("11qqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqc8247j", "1", 51, .Bech32)?
+    assert accepts("split1checkupstagehandshakeupstreamerranterredcaperred2y9e3w", "split", 30, .Bech32)?
+    assert accepts("?1ezyfcl", "?", 0, .Bech32)?
+}
+
+test "bip350 valid strings" {
+    assert accepts("A1LQFN3A", "a", 0, .Bech32m)?
+    assert accepts("a1lqfn3a", "a", 0, .Bech32m)?
+    assert accepts("an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11sg7hg6", "an83characterlonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber1", 0, .Bech32m)?
+    assert accepts("abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx", "abcdef", 20, .Bech32m)?
+    assert accepts("11llllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllllludsr8", "1", 51, .Bech32m)?
+    assert accepts("split1checkupstagehandshakeupstreamerranterredcaperredlc445v", "split", 30, .Bech32m)?
+    assert accepts("?1v759aa", "?", 0, .Bech32m)?
+}
+
+test "bip173 invalid strings" {
+    assert rejects(" 1nwldj5", .InvalidHrpChar { ch: 32 })
+    assert rejects("\u{7f}1axkwrx", .InvalidHrpChar { ch: 127 })
+    assert rejects("\u{80}1eym55h", .InvalidHrpChar { ch: 128 })
+    assert rejects("an84characterslonghumanreadablepartthatcontainsthenumber1andtheexcludedcharactersbio1569pvx", .HrpTooLong { len: 84, max: 83 })
+    assert rejects("pzry9x0s0muk", .MissingSeparator)
+    assert rejects("1pzry9x0s0muk", .EmptyHrp)
+    assert rejects("x1b4n0q5v", .InvalidChar { ch: 'b' })
+    assert rejects("li1dgmt3", .MissingChecksum { len: 5 })
+    assert rejects("de1lg7wt\u{ff}", .InvalidChar { ch: 255 })
+    assert rejects("A1G7SGD8", .InvalidChecksum)
+    assert rejects("10a06t8", .EmptyHrp)
+    assert rejects("1qzzfhee", .EmptyHrp)
+}
+
+test "bip350 invalid strings" {
+    assert rejects(" 1xj0phk", .InvalidHrpChar { ch: 32 })
+    assert rejects("\u{7f}1g6xzxy", .InvalidHrpChar { ch: 127 })
+    assert rejects("\u{80}1vctc34", .InvalidHrpChar { ch: 128 })
+    assert rejects("an84characterslonghumanreadablepartthatcontainsthetheexcludedcharactersbioandnumber11d6pts4", .HrpTooLong { len: 84, max: 83 })
+    assert rejects("qyrz8wqd2c9m", .MissingSeparator)
+    assert rejects("1qyrz8wqd2c9m", .EmptyHrp)
+    assert rejects("y1b0jsk6g", .InvalidChar { ch: 'b' })
+    assert rejects("lt1igcx5c0", .InvalidChar { ch: 'i' })
+    assert rejects("in1muywd", .MissingChecksum { len: 5 })
+    assert rejects("mm1crxm3i", .InvalidChar { ch: 'i' })
+    assert rejects("au1s5cgom", .InvalidChar { ch: 'o' })
+    assert rejects("M1VUXWEZ", .InvalidChecksum)
+    assert rejects("16plkw9", .EmptyHrp)
+    assert rejects("1p2gdwpf", .EmptyHrp)
+}
+
+test "empty and degenerate strings" {
+    assert rejects("", .MissingSeparator)
+    assert rejects("1", .EmptyHrp)
+    assert rejects("a1", .MissingChecksum { len: 0 })
+    assert rejects("A12uel5l", .MixedCase)
+}
+
+test "nostr entities longer than 90 characters" {
+    assert roundtrips("npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy", "npub", 32)?
+    assert roundtrips("nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99", "nsec", 32)?
+    assert roundtrips("nprofile1qqsrhuxx8l9ex335q7he0f09aej04zpazpl0ne2cgukyawd24mayt8gppemhxue69uhhytnc9e3k7mf0qyt8wumn8ghj7er2vfshxtnnv9jxkc3wvdhk6tclr7lsh", "nprofile", 74)?
+    assert roundtrips("nevent1qqsy0ggraqnrstyjjvxyunts7uh3a3lmvemj9ng0lvp243ksu3ha4hgpp4mhxue69uhkummn9ekx7mqzyqalp33lewf5vdq847t6te0wvnags0gs0mu72kz8938tn24wlfze6qcyqqqqqqgkt35c8", "nevent", 89)?
+    assert roundtrips("nevent1qqsqye53g5jg5pzw87q6a3nstkf2wu7jph87nala2nvfyw5u3ewlhfspr9mhxue69uhkymmnw3ezumr9vd682unfveujumn9wspyqve5xasnyvehxqunqvryxyukydr9xsmn2d3jxgcn2wf5v5uxyerpxucrvct9x43nwwp4v3jnqwt9x5uk2dpkxq6kvwf3vycrxe35893ska2ytu", "nevent", 127)?
+}
+
+test "uppercase input decodes with a lowercased hrp" {
+    let d = decode("NPUB14F8USEJL26TWX0DHUXJH9CAS7KEAV9VR0V8NVTWTRJQX3VYCC76QQH9NSY")?
+    assert d.hrp == "npub" && d.uppercase && d.data.len() == 32
+    assert encode("NPUB", d.data)? == "npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy"
+}
+
+test "length limit is 1023 characters" {
+    // 4 (hrp) + 1 + 1012 digits + 6 = 1023 characters.
+    let data = Vec.filled<u8>(632, 7)
+    let s = encode("abcd", data)?
+    assert s.len() == 1023
+    assert decode(s)?.data.len() == 632
+    let longer = Vec.filled<u8>(633, 7)
+    assert refuses_encoding("abcd", longer, .TooLong { len: 1024, max: 1023 })
+    s.push("q")
+    assert rejects(s, .TooLong { len: 1024, max: 1023 })
+}
+
+test "encode validates the hrp" {
+    assert refuses_encoding("", "x", .EmptyHrp)
+    assert refuses_encoding("aB", "x", .MixedCase)
+    assert refuses_encoding("a b", "x", .InvalidHrpChar { ch: 32 })
+    assert refuses_encoding("é", "x", .InvalidHrpChar { ch: 233 })
+}
+
+test "bech32m encoding round trips" {
+    let s = encode("a", b"\x00\x01\xff", .Bech32m)?
+    let d = decode(s)?
+    assert d.checksum == .Bech32m && d.data.view_of() == b"\x00\x01\xff"[..]
+}
+
+/// A valid human-readable part: lowercase, digits and punctuation, the separator included.
+priv fn draw_hrp(mut t: std.Tape) -> str {
+    let alphabet = "abcdefghijklmnopqrstuvwxyz0123456789!1?_"
+    let out = ""
+    for _ in 0..t.uint_span(1, 12) {
+        out.push_byte(alphabet.byte(t.pick(alphabet.len())) & 127)
+    }
+    out
+}
+
+test "whatever encodes decodes to itself, in either case" {
+    verify.property(name: "bech32_round_trip", trials: 500) { mut t =>
+        let hrp = draw_hrp(mut t)
+        let data = t.bytes(64)
+        let checksum: Checksum = if t.bool() { .Bech32m } else { .Bech32 }
+        let text = encode(hrp, data, checksum) ?? ""
+        let upper = std.text.ascii_upper_str(text)
+        match (try decode(text), try decode(upper)) {
+            (.Ok(lower), .Ok(loud)) => lower.hrp == hrp && lower.data == data && lower.checksum == checksum && !lower.uppercase
+                && loud.hrp == hrp && loud.data == data && loud.checksum == checksum
+            _ => false
+        }
+    }
+}
+
+test "one changed data character is always detected" {
+    verify.property(name: "bech32_single_error", trials: 500) { mut t =>
+        let text = encode("nsec", t.bytes(32)) ?? ""
+        let at = t.uint_span(5, text.len() - 1)
+        let other = CHARSET.byte((std.text.find(CHARSET, text[at..at + 1]) ?? 0) + t.uint_span(1, 31) & 31)
+        let bad = text[..at].clone()
+        bad.push_byte(other & 127)
+        bad.push(text[at + 1..])
+        match try decode(bad) {
+            .Ok(_) => false
+            .Err(e) => e == .InvalidChecksum
+        }
+    }
+}
+
+test "decode never traps on arbitrary text" {
+    verify.property(name: "bech32_arbitrary_text", trials: 1000) { mut t =>
+        let text = if t.bool() { t.utf8(1100) } else { "a1" }
+        if !text.starts_with("a1") {
+            let _ = try decode(text)
+        } else {
+            let more = t.ascii(100)
+            text.push(more)
+            let _ = try decode(text)
+        }
+        true
+    }
+}
+
+test "errors read as sentence fragments" {
+    assert "${Error.InvalidChar { ch: 'b' }}" == "invalid data character U+0062"
+    assert "${Error.TooLong { len: 1024, max: 1023 }}" == "string of 1024 characters, over 1023"
+}

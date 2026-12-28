@@ -1,0 +1,88 @@
+namespace nostr.blossom
+
+/// Why a Blossom operation failed.
+@derive(Eq)
+pub enum Error {
+    /// The server URL takes no path.
+    InvalidServer { url: str }
+    /// The request could not be sent, or its answer not read.
+    Http { cause: http.ClientError }
+    /// The signer did not sign the authorization.
+    Signer { cause: nostr.Signer.Error }
+    /// An option or a descriptor has bytes that a header cannot carry.
+    InvalidHeader { cause: http.InvalidHeader }
+    /// A payment proof without the encoding its method requires (BUD-07).
+    InvalidPaymentProof { method: str }
+    /// The server wants one of these payments first (BUD-07).
+    PaymentRequired { requests: Vec<PaymentRequest> }
+    /// A preflight was answered `402` without well-formed `X-{method}` headers.
+    InvalidPaymentRequest
+    /// A status the operation does not accept, with the server's `X-Reason`.
+    Refused { status: u16, reason: Option<str> }
+    /// The answer is over `max` bytes.
+    TooLarge { max: u64 }
+    /// The answer is not the JSON the operation returns.
+    BadResponse { cause: std.json.Bad }
+    /// The stored blob has another hash or size than the bytes that were sent.
+    DescriptorMismatch { sha256: nostr.Sha256Hash, size: u64 }
+    /// The descriptor's URL is not a public HTTP(S) URL whose file name is the hash.
+    InvalidDescriptorUrl { url: str }
+    /// The downloaded bytes have another hash.
+    HashMismatch { expected: nostr.Sha256Hash }
+    /// The downloaded blob is shorter than its `blossom:` URI says.
+    SizeMismatch { expected: u64, len: u64 }
+    /// A redirect without a usable `Location`.
+    InvalidRedirect
+    /// A redirect to a URL that does not name the blob's hash.
+    RedirectWithoutHash { url: str }
+    TooManyRedirects
+    /// Not a NIP-56 report with an `x` tag (BUD-09).
+    NotAReport
+    /// An empty server list.
+    NoServers
+    /// No candidate of a `blossom:` URI served the blob; why each one failed, in order.
+    Unresolved { failures: Vec<Error> }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidServer { url } => s.push("`$url` cannot be a Blossom server")
+            .Http { cause } => s.push("$cause")
+            .Signer { cause } => s.push("$cause")
+            .InvalidHeader { cause } => s.push("invalid header: $cause")
+            .InvalidPaymentProof { method } => s.push("invalid `$method` payment proof")
+            .PaymentRequired { requests } => {
+                s.push("payment required")
+                let separator = ": "
+                for request in requests {
+                    s.push(separator)
+                    s.push(request.method)
+                    separator = " or "
+                }
+            }
+            .InvalidPaymentRequest => s.push("the server asked for payment without a valid request")
+            .Refused { status, reason } => {
+                s.push("the server answered $status")
+                let phrase = http.reason(status)
+                if !phrase.is_empty() { s.push(" $phrase") }
+                if reason is .Some(text) { s.push(": $text") }
+            }
+            .TooLarge { max } => s.push("the answer is over $max bytes")
+            .BadResponse { cause } => s.push("unexpected answer: ${cause.format()}")
+            .DescriptorMismatch { sha256, size } => s.push("the server stored another blob: $sha256, $size bytes")
+            .InvalidDescriptorUrl { url } => s.push("the blob descriptor URL `$url` does not name the stored hash")
+            .HashMismatch { expected } => s.push("the downloaded bytes are not the blob $expected")
+            .SizeMismatch { expected, len } => s.push("the blob has $len bytes instead of $expected")
+            .InvalidRedirect => s.push("redirect without a usable `Location`")
+            .RedirectWithoutHash { url } => s.push("redirected to `$url`, which does not name the blob")
+            .TooManyRedirects => s.push("too many redirects")
+            .NotAReport => s.push("not a report of kind 1984 with an `x` tag")
+            .NoServers => s.push("the server list is empty")
+            .Unresolved { failures } => {
+                s.push("no server has the blob")
+                for failure in failures { s.push("; $failure") }
+            }
+        }
+    }
+}

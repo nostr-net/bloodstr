@@ -1,0 +1,134 @@
+namespace nostr
+
+priv const SECRET_KEY_BECH32: str = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99"
+priv const SECRET_KEY_HEX: str = "6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e"
+priv const KEY_HEX: str = "aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4"
+
+priv fn accepts_keys(text: str) -> bool {
+    match move (try Keys.parse(text)) {
+        .Ok(keys) => {
+            keys.wipe()
+            true
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn keys_failure(text: str) -> Option<Error> {
+    match move (try Keys.parse(text)) {
+        .Ok(keys) => {
+            keys.wipe()
+            .None
+        }
+        .Err(e) => .Some(e)
+    }
+}
+
+test "parse keys" {
+    assert accepts_keys(SECRET_KEY_BECH32)
+    assert accepts_keys(SECRET_KEY_HEX)
+    // BIP-173 allows a string written all in capitals.
+    assert accepts_keys("NSEC1J4C6269Y9W0Q2ER2XJW8SV2EHYRTFXQ3JWGDLXJ6QFN8Z4GJSQ5QFVFK99")
+    assert PublicKey.parse("NPUB14F8USEJL26TWX0DHUXJH9CAS7KEAV9VR0V8NVTWTRJQX3VYCC76QQH9NSY")?.to_hex() == KEY_HEX
+}
+
+test "parse invalid keys" {
+    assert keys_failure("nsec...") is .Some(.Bech32 { .. })
+    assert keys_failure("npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy") == .Some(.InvalidSecretKey)
+    assert keys_failure("6b911fd37cdf5c8") == .Some(.InvalidSecretKey)
+    assert keys_failure("0000000000000000000000000000000000000000000000000000000000000000") == .Some(.InvalidSecretKey)
+}
+
+test "taking a secret zeroes the source" {
+    let secret: [u8; 32] = [7; 32]
+    let keys = Keys.from_secret(mut secret)?
+    defer Keys.wipe(move keys)
+    assert secret == [0u8; 32]
+    assert keys.expose_secret() == [7u8; 32]
+    let short: [u8; 4] = [7; 4]
+    match move (try Keys.from_secret(mut short)) {
+        .Ok(wrong) => wrong.wipe()
+        .Err(e) => assert e == .InvalidSecretKey
+    }
+    assert short == [0u8; 4]
+}
+
+test "a duplicate is the same user" {
+    let keys = Keys.parse(SECRET_KEY_HEX)?
+    let copy = keys.duplicate()
+    assert copy.public_key() == keys.public_key()
+    keys.wipe()
+    assert copy.expose_secret().len() == 32
+    copy.wipe()
+}
+
+test "the shared secret is the same from either side" {
+    provide { std.sys.Host } {
+        let alice = Keys.generate()?
+        defer Keys.wipe(move alice)
+        let bob = Keys.generate()?
+        defer Keys.wipe(move bob)
+        let ours = alice.shared_secret(bob.public_key())?
+        defer ours.wipe()
+        let theirs = bob.shared_secret(alice.public_key())?
+        defer theirs.wipe()
+        assert ours.expose_bytes() == theirs.expose_bytes()
+    }
+}
+
+test "parse a public key from a NIP-21 URI" {
+    let key = PublicKey.parse("nostr:npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy")?
+    assert key.to_hex() == KEY_HEX
+}
+
+test "a public key as an x-only curve point" {
+    let key = PublicKey.from_hex(KEY_HEX)?
+    assert key.is_valid()
+    assert PublicKey.from_bytes(key.bytes)? == key
+    assert !PublicKey { bytes: [0xff; 32] }.is_valid()
+}
+
+test "hex of either case, and nothing else, is a key or an ID" {
+    let upper = "AA4FC8665F5696E33DB7E1A572E3B0F5B3D615837B0F362DCB1C8068B098C7B4"
+    assert PublicKey.from_hex(upper)? == PublicKey.from_hex(KEY_HEX)?
+    for length in [0u64, 1, 2, 62, 63, 65, 66, 128] {
+        let text = "a".repeat(length)
+        assert (try PublicKey.from_hex(text)) is .Err(.InvalidPublicKey)
+        assert (try EventId.from_hex(text)) is .Err(.InvalidEventId)
+    }
+    let bad = "g000000000000000000000000000000000000000000000000000000000000000"
+    assert (try PublicKey.from_hex(bad)) is .Err(.InvalidPublicKey)
+    assert (try EventId.from_bytes([0u8; 31])) is .Err(e) && e == .WrongLength { expected: 32, len: 31 }
+    assert (try Signature.from_hex("ab")) is .Err(.InvalidHex)
+}
+
+test "a secret key is never shown" {
+    let keys = Keys.parse(SECRET_KEY_HEX)?
+    defer Keys.wipe(move keys)
+    assert "$keys" == "<REDACTED>"
+}
+
+test "the signer signs and encrypts as its keys" {
+    provide { std.sys.Host } {
+        let alice = Keys.parse(SECRET_KEY_HEX)?
+        defer Keys.wipe(move alice)
+        let bob = Keys.generate()?
+        defer Keys.wipe(move bob)
+        provide { Signer.Local(alice.duplicate()) } {
+            assert Signer.public_key()? == alice.public_key()
+            let event = Signer.sign(Draft { kind: .TextNote, content: "hello" })?
+            event.verify()?
+            assert event.pubkey == alice.public_key()
+            for cipher in [Cipher.Nip04, Cipher.Nip44] {
+                let payload = Signer.encrypt(bob.public_key(), "hello", cipher)?
+                assert Signer.decrypt(bob.public_key(), payload, cipher)? == "hello"
+            }
+            let nip44_payload = Signer.encrypt(bob.public_key(), "hello", .Nip44)?
+            assert nostr.nip44.decrypt(bob, alice.public_key(), nip44_payload)? == "hello"
+            let nip04_payload = Signer.encrypt(bob.public_key(), "hello", .Nip04)?
+            assert nostr.nip04.decrypt(bob, alice.public_key(), nip04_payload)? == "hello"
+            assert (try Signer.decrypt(bob.public_key(), "nonsense", .Nip04)) is .Err(.Nip04 { .. })
+            assert (try Signer.decrypt(bob.public_key(), "Ag==", .Nip44)) is .Err(.Nip44 { .. })
+        }
+    }
+}

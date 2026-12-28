@@ -1,0 +1,39 @@
+namespace nostr.nip21
+
+priv const NPUB_URI: str = "nostr:npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy"
+
+priv fn pubkey() -> nostr.PublicKey fails { nostr.Error } {
+    nostr.PublicKey.from_hex("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")?
+}
+
+test "write a nostr URI" {
+    assert pubkey()?.to_nostr_uri() == NPUB_URI
+    assert format(.PublicKey(pubkey()?))? == NPUB_URI
+}
+
+test "read a nostr URI" {
+    assert nostr.PublicKey.from_nostr_uri(NPUB_URI)? == pubkey()?
+    assert parse(NPUB_URI)? == nostr.nip19.Entity.PublicKey(pubkey()?)
+    let profile = nostr.nip19.Profile {
+        pubkey: nostr.PublicKey.from_hex("32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245")?,
+        relays: [nostr.RelayUrl.parse("wss://relay.damus.io/")?],
+    }
+    assert parse("nostr:nprofile1qqsr9cvzwc652r4m83d86ykplrnm9dg5gwdvzzn8ameanlvut35wy3gpz4mhxue69uhhyetvv9ujuerpd46hxtnfduhsz4nxck")?
+        == nostr.nip19.Entity.Profile(profile)
+}
+
+test "IDs and addresses have nostr URIs" {
+    let id = nostr.EventId { bytes: [3; 32] }
+    assert nostr.EventId.from_nostr_uri(id.to_nostr_uri())? == id
+    let address = nostr.Address { kind: .LongFormTextNote, pubkey: pubkey()?, identifier: "x" }
+    assert nostr.Address.from_nostr_uri(address.to_nostr_uri()?)? == address
+    assert nostr.Address.parse(address.to_nostr_uri()?)? == address
+}
+
+test "a secret key is not a nostr URI entity" {
+    assert (try parse("nostr:nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99")) is .Err(.WrongPrefix { .. })
+}
+
+test "another scheme is refused" {
+    assert (try parse("https://example.com")) is .Err(e) && e == .UnsupportedScheme { scheme: "https" }
+}

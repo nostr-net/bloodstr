@@ -1,0 +1,61 @@
+/// NIP-62: request to vanish.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/62.md>
+namespace nostr.nip62
+
+priv const ALL_RELAYS: str = "ALL_RELAYS"
+
+/// Where to vanish from.
+@derive(Eq, Show)
+pub enum Target {
+    AllRelays
+    /// At least one.
+    Relays(Vec<nostr.RelayUrl>)
+}
+
+/// The request to delete everything the author published before it (kind 62).
+@derive(Eq, Show)
+pub struct Request {
+    pub target: Target
+    /// A reason or legal notice to the relay operator.
+    pub reason: str = ""
+}
+
+pub fn Request.to_draft(r: Request) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    match r.target {
+        .AllRelays => tags.push_row(["relay", ALL_RELAYS])
+        .Relays(relays) => { for relay in relays { tags.push_row(["relay", relay.as_str()]) } }
+    }
+    nostr.Draft { kind: .RequestToVanish, content: r.reason.clone(), tags }
+}
+
+/// Fails `.MissingTag` when no `relay` tag names a relay; other `relay` values are skipped.
+pub fn Request.parse(event: nostr.Event) -> Request fails { nostr.Error } {
+    if event.kind != .RequestToVanish { fail nostr.Error.WrongKind { expected: .RequestToVanish, found: event.kind } }
+    let relays: Vec<nostr.RelayUrl> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "relay" { continue }
+        let .Some(value) = tag.value() else { continue }
+        if value == ALL_RELAYS { return Request { target: .AllRelays, reason: event.content.clone() } }
+        let parsed = try nostr.RelayUrl.parse(value)
+        if move parsed is .Ok(relay) { relays.push(move relay) }
+    }
+    if relays.is_empty() { fail nostr.Error.MissingTag { name: "relay" } }
+    Request { target: .Relays(relays), reason: event.content.clone() }
+}
+
+/// Whether the `relay` tags of a vanish request name all relays or `relay`. The caller checks
+/// that the event is of kind 62.
+pub fn applies_to(tags: nostr.Tags, relay: Option<nostr.RelayUrl>) -> bool {
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        if tag.name() != "relay" { continue }
+        let .Some(value) = tag.value() else { continue }
+        if value == ALL_RELAYS { return true }
+        let .Some(own) = relay else { continue }
+        if (try nostr.RelayUrl.parse(value)) is .Ok(named) && named == own { return true }
+    }
+    false
+}

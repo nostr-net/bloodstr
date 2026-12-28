@@ -1,0 +1,95 @@
+namespace nostr
+
+/// A message a client sends to a relay.
+@derive(Eq)
+pub enum ClientMessage {
+    /// `["EVENT", <event>]`
+    Event(Event)
+    /// `["REQ", <subscription_id>, <filter>, ..]`
+    Req { subscription_id: SubscriptionId, filters: Vec<Filter> }
+    /// `["COUNT", <subscription_id>, <filter>]` (NIP-45)
+    Count { subscription_id: SubscriptionId, filter: Filter }
+    /// `["CLOSE", <subscription_id>]`
+    Close(SubscriptionId)
+    /// `["AUTH", <event>]` (NIP-42)
+    Auth(Event)
+    /// `["NEG-OPEN", <subscription_id>, <filter>, <hex>]` (NIP-77)
+    NegOpen { subscription_id: SubscriptionId, filter: Filter, initial_message: str }
+    /// `["NEG-MSG", <subscription_id>, <hex>]` (NIP-77)
+    NegMsg { subscription_id: SubscriptionId, message: str }
+    /// `["NEG-CLOSE", <subscription_id>]` (NIP-77)
+    NegClose(SubscriptionId)
+}
+
+/// Elements after the known ones are ignored when decoding.
+impl std.Json for ClientMessage {
+    fn to_json(x: ClientMessage, mut out: [u8], mut at: u64) {
+        match x {
+            .Event(event) => {
+                put_bytes(mut out, mut at, b"[\"EVENT\"")
+                put_next(mut out, mut at, event)
+            }
+            .Req { subscription_id, filters } => {
+                put_bytes(mut out, mut at, b"[\"REQ\"")
+                put_next(mut out, mut at, subscription_id)
+                for filter in filters { put_next(mut out, mut at, filter) }
+            }
+            .Count { subscription_id, filter } => {
+                put_bytes(mut out, mut at, b"[\"COUNT\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, filter)
+            }
+            .Close(subscription_id) => {
+                put_bytes(mut out, mut at, b"[\"CLOSE\"")
+                put_next(mut out, mut at, subscription_id)
+            }
+            .Auth(event) => {
+                put_bytes(mut out, mut at, b"[\"AUTH\"")
+                put_next(mut out, mut at, event)
+            }
+            .NegOpen { subscription_id, filter, initial_message } => {
+                put_bytes(mut out, mut at, b"[\"NEG-OPEN\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, filter)
+                put_next(mut out, mut at, initial_message)
+            }
+            .NegMsg { subscription_id, message } => {
+                put_bytes(mut out, mut at, b"[\"NEG-MSG\"")
+                put_next(mut out, mut at, subscription_id)
+                put_next(mut out, mut at, message)
+            }
+            .NegClose(subscription_id) => {
+                put_bytes(mut out, mut at, b"[\"NEG-CLOSE\"")
+                put_next(mut out, mut at, subscription_id)
+            }
+        }
+        put_bytes(mut out, mut at, b"]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> ClientMessage fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> ClientMessage fails { std.json.Bad } {
+        let name = message_name(bytes, mut at)?
+        let message: ClientMessage = match name {
+            "EVENT" => .Event(next_element(bytes, mut at)?)
+            "REQ" => {
+                let subscription_id: SubscriptionId = next_element(bytes, mut at)?
+                let filters: Vec<Filter> = []
+                while json_more(bytes, mut at, ']', false)? {
+                    at = std.json.skip_ws(bytes, at)
+                    filters.push(json_value<Filter>(bytes, mut at)?)
+                }
+                if filters.is_empty() { fail json_expected(at, "at least one filter") }
+                return .Req { subscription_id, filters }
+            }
+            "COUNT" => .Count { subscription_id: next_element(bytes, mut at)?, filter: next_element(bytes, mut at)? }
+            "CLOSE" => .Close(next_element(bytes, mut at)?)
+            "AUTH" => .Auth(next_element(bytes, mut at)?)
+            "NEG-OPEN" => .NegOpen { subscription_id: next_element(bytes, mut at)?, filter: next_element(bytes, mut at)?, initial_message: next_string(bytes, mut at)? }
+            "NEG-MSG" => .NegMsg { subscription_id: next_element(bytes, mut at)?, message: next_string(bytes, mut at)? }
+            "NEG-CLOSE" => .NegClose(next_element(bytes, mut at)?)
+            _ => fail json_expected(at, "a client message")
+        }
+        skip_rest(bytes, mut at)?
+        message
+    }
+    fn absent() -> ClientMessage fails { std.json.Bad } { fail json_missing("a client message") }
+}

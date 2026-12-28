@@ -1,0 +1,16 @@
+/// Example programs, one per file: `blood run examples.keys.main`.
+Package {
+    name: "examples"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http_tls", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "nostr.client", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+        Dep { name: "nostr.signer_proxy", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "nostr.blossom", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "nostr.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
+        Dep { name: "nostr.pow", caps: [.Clock, .Random, .Scheduler] }
+        Dep { name: "nostr.relay", caps: [.Clock, .Fs, .Net, .Random, .Scheduler], allow_ffi: true }
+    ]
+}

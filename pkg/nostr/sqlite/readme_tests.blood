@@ -1,0 +1,21 @@
+/// The code of README.md.
+namespace nostr_sqlite.readme
+
+/// Saves a note and returns what a query by its author finds.
+priv fn save_and_query(keys: nostr.Keys) -> Vec<nostr.Event>
+    needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error }
+{
+    let note = nostr.Draft { kind: .TextNote, content: "hello" }
+    let _ = nostr.Store.save(note.sign(keys)?)?
+    nostr.Store.query(nostr.Filter { authors: .Some([keys.public_key()]) })?
+}
+
+test "the README example" {
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            provide { nostr.sqlite.Open("events.sqlite") } { assert save_and_query(keys)?.len() == 1 }
+        }
+    }
+}

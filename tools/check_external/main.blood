@@ -1,0 +1,152 @@
+/// Blood is stricter outside a workspace: a package may only declare names in its own namespace, its manifest has to
+/// list every capability it uses, and its dependencies have to pass on what theirs need. This copies the files git
+/// knows into a throwaway repository, writes a program that depends on every package below `pkg/`, and checks it.
+namespace check_external
+
+pub enum Error {
+    /// A command failed; `output` is what it wrote.
+    Command { line: str, output: str }
+    /// A manifest without a package name.
+    NoName { path: str }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Command { line, output } => s.push("`$line` failed:\n$output")
+            .NoName { path } => s.push("no package name in $path")
+        }
+    }
+}
+
+priv const CAPS: str = "[.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+
+priv fn run(line: [str], cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command(line[0])
+    command.args = [arg.clone() for arg in line[1..]]
+    command.cwd = cwd.clone()
+    std.sys.Process.run_status(command)?
+}
+
+priv fn run_ok(line: [str], cwd: str) -> str needs { std.sys.Process } fails { Error, std.sys.IoError } {
+    let output = run(line, cwd)?
+    if !(output.status is .Code { code: 0 }) {
+        fail .Command { line: std.text.join([part.clone() for part in line], " "), output: "${output.stdout}${output.stderr}" }
+    }
+    output.stdout
+}
+
+/// Runs `blood`; packages may name each other by `file://` for this check only.
+priv fn blood(args: [str], cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let line: Vec<str> = ["env", "BLOOD_PKG_ALLOW_LOCAL=1", "blood"]
+    for arg in args { line.push(arg.clone()) }
+    run(line, cwd)?
+}
+
+/// Copies what git tracks or would track, so uncommitted work is checked too, and commits it.
+priv fn copy_repository(from: str, to: str) -> Vec<str> needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError } {
+    let files = run_ok(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], from)?.split("\0")
+    let manifests: Vec<str> = []
+    for file in files {
+        let source = std.path.join(from, file)
+        if file.is_empty() || !std.sys.Fs.exists(source)? { continue }
+        let target = std.path.join(to, file)
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? to)?
+        let _ = std.sys.Fs.copy_file(source, target)?
+        if file.starts_with("pkg/") && file.ends_with("/package.blood") { manifests.push(file.clone()) }
+    }
+    run_ok(["git", "init", "--quiet", "--initial-branch=main"], to)?
+    run_ok(["git", "add", "--all"], to)?
+    run_ok(["git", "-c", "user.name=check", "-c", "user.email=check@localhost", "-c", "commit.gpgsign=false", "commit", "--quiet", "--message=check"], to)?
+    manifests
+}
+
+/// The text between `before` and the next `after`.
+priv fn between(text: str, before: str, after: str) -> Option<str> {
+    let start = (text.find(before) catch { NotFound { .. } => return .None }) + before.len()
+    let end = text.find_from(after, start) catch { NotFound { .. } => return .None }
+    .Some(text[start..end].clone())
+}
+
+/// The line of the program's manifest that depends on the package of `manifest`.
+priv fn dependency(repository: str, manifest: str) -> str
+    needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(std.path.join(repository, manifest))?
+    // What comes before the first dependency describes the package itself.
+    let own = text.split("deps: [")[0]
+    let .Some(name) = between(own, "name: \"", "\"") else { fail .NoName { path: manifest.clone() } }
+    let folder = std.path.parent(manifest) ?? manifest
+    let caps = match between(" $own", " caps: [", "]") {
+        .Some(list) => if list.is_empty() { "" } else { ", caps: [$list]" }
+        .None => ""
+    }
+    let ffi = if text.contains("ffi: Ffi") || text.contains("allow_ffi: true") { ", allow_ffi: true" } else { "" }
+    "Dep { name: \"$name\", source: .Git { url: \"file://$repository\", branch: \"main\", path: \"$folder\" }$caps$ffi }"
+}
+
+priv fn manifest(dependencies: [str], grants: [str]) -> str {
+    let text = "Package {\n    name: \"outside\"\n    caps: $CAPS\n    deps: [\n"
+    for line in dependencies { text.push("        $line\n") }
+    text.push("    ]\n    grants: [\n")
+    for line in grants { text.push("        $line\n") }
+    text.push("    ]\n}\n")
+    text
+}
+
+/// The approvals `blood pkg lock` asks for that are not given yet.
+priv fn missing_grants(output: str, given: Vec<str>) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in output.lines() {
+        let at = line.find("Grant {") catch { NotFound { .. } => continue }
+        let grant = line[at..].clone()
+        if line.contains("grants:") && !given.contains(grant) { found.push(grant) }
+    }
+    found
+}
+
+priv fn check(root: str, scratch: str) -> u64
+    needs { std.sys.Fs, std.sys.Process } fails { Error, std.sys.IoError, std.Malformed } {
+    let repository = std.path.join(scratch, "repository")
+    let program = std.path.join(scratch, "program")
+    std.sys.Fs.make_dir_all(repository)?
+    std.sys.Fs.make_dir_all(program)?
+    let manifests = [m.clone() for m in copy_repository(root, repository)? if !m.contains("/examples/") && !m.contains("/bench/")]
+    let dependencies: Vec<str> = []
+    for path in manifests { dependencies.push(dependency(repository, path)?) }
+    std.sys.write_text(std.path.join(program, "main.blood"), "namespace outside\n\npub fn main() {}\n")?
+    let grants: Vec<str> = []
+    loop {
+        std.sys.write_text(std.path.join(program, "package.blood"), manifest(dependencies, grants))?
+        let locked = blood(["pkg", "lock"], program)?
+        let text = "${locked.stdout}${locked.stderr}"
+        let missing = missing_grants(text, grants)
+        if missing.is_empty() {
+            if !(locked.status is .Code { code: 0 }) { fail .Command { line: "blood pkg lock", output: text } }
+            break
+        }
+        for grant in move missing { grants.push(move grant) }
+    }
+    let checked = blood(["check", "--all-errors"], program)?
+    if !(checked.status is .Code { code: 0 }) {
+        fail .Command { line: "blood check --all-errors", output: "${checked.stdout}${checked.stderr}" }
+    }
+    dependencies.len()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            let root = run_ok(["git", "rev-parse", "--show-toplevel"], ".")?.trim()
+            let scratch = std.test.TempDir.with_prefix("check_external")?
+            defer std.test.TempDir.close_quiet(move scratch)
+            let count = check(root, scratch.path())?
+            std.sys.Stdio.write_out("ok: $count packages work as dependencies of another program\n")?
+            0
+        } catch {
+            Error.Command { line, output } => { std.sys.Stdio.eprintln("${Error.Command { line: line.clone(), output: output.clone() }}"); 1 }
+            Error.NoName { path } => { std.sys.Stdio.eprintln("no package name in $path"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a manifest is not valid text"); 1 }
+        }
+    }
+}

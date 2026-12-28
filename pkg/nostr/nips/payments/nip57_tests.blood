@@ -1,0 +1,290 @@
+namespace nostr.nip57
+
+/// The receipt of the NIP's appendix E. Its IDs and signatures are illustrative.
+priv const RECEIPT_EXAMPLE: str = r#"{"id":"67b48a14fb66c60c8f9070bdeb37afdfcc3d08ad01989460448e4081eddda446","pubkey":"9630f464cca6a5147aa8a35f0bcdd3ce485324e732fd39e09233b1d848238f31","created_at":1674164545,"kind":9735,"tags":[["p","32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245"],["P","97c70a44366a6535c145b333f973ea86dfdc2d7a99da618c40c64705ad98e322"],["e","3624762a1274dd9636e0c552b53086d70bc88c165bc4dc0f9e836a1eaf86c3b8"],["k","1"],["bolt11","lnbc10u1p3unwfusp5t9r3yymhpfqculx78u027lxspgxcr2n2987mx2j55nnfs95nxnzqpp5jmrh92pfld78spqs78v9euf2385t83uvpwk9ldrlvf6ch7tpascqhp5zvkrmemgth3tufcvflmzjzfvjt023nazlhljz2n9hattj4f8jq8qxqyjw5qcqpjrzjqtc4fc44feggv7065fqe5m4ytjarg3repr5j9el35xhmtfexc42yczarjuqqfzqqqqqqqqlgqqqqqqgq9q9qxpqysgq079nkq507a5tw7xgttmj4u990j7wfggtrasah5gd4ywfr2pjcn29383tphp4t48gquelz9z78p4cq7ml3nrrphw5w6eckhjwmhezhnqpy6gyf0"],["description","{\"pubkey\":\"97c70a44366a6535c145b333f973ea86dfdc2d7a99da618c40c64705ad98e322\",\"content\":\"\",\"id\":\"d9cc14d50fcb8c27539aacf776882942c1a11ea4472f8cdec1dea82fab66279d\",\"created_at\":1674164539,\"sig\":\"77127f636577e9029276be060332ea565deaf89ff215a494ccff16ae3f757065e2bc59b2e8c113dd407917a010b3abd36c8d7ad84c0e3ab7dab3a0b0caa9835d\",\"kind\":9734,\"tags\":[[\"e\",\"3624762a1274dd9636e0c552b53086d70bc88c165bc4dc0f9e836a1eaf86c3b8\"],[\"p\",\"32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245\"],[\"relays\",\"wss://relay.damus.io\",\"wss://nostr-relay.wlvs.space\",\"wss://nostr.fmt.wiz.biz\",\"wss://relay.nostr.bg\",\"wss://nostr.oxtr.dev\",\"wss://nostr.v0l.io\",\"wss://brb.io\",\"wss://nostr.bitcoiner.social\",\"ws://monad.jb55.com:8080\",\"wss://relay.snort.social\"]]}"],["preimage","5d006d2cf1e73c7148e7519a4c68adc81642ce0e25a432b2434c99f97344c15f"]],"content":"","sig":"b0a3c5c984ceb777ac455b2f659505df51585d5fd97a0ec1fdb5f3347d392080d4b420240434a3afd909207195dac1e2f7e3df26ba862a45afd8bfe101c2b1cc"}"#
+
+priv const RECIPIENT: str = "04c915daefee38317fa734444acee390a8269fe5810b2241e5e6dd343dfbecc9"
+priv const ZAPPED: str = "9ae37aa68f48645127299e9453eb5d908a0cbb6058ff340d528ed4d37c8994fb"
+priv const LNURL: str = "lnurl1dp68gurn8ghj7um5v93kketj9ehx2amn9uh8wetvdskkkmn0wahz7mrww4excup0dajx2mrv92x9xp"
+/// 10 micro-bitcoin, so 1,000,000 msat.
+priv const INVOICE: str = "lnbc10u1p3unwfusp5t9r3yymhpfqculx78u027lxspgxcr2n2987mx2j55nnfs95nxnzqpp5"
+
+priv fn keys() -> nostr.Keys needs { std.sys.Random } fails { nostr.Error } { nostr.Keys.generate()? }
+
+priv fn signed(move draft: nostr.Draft, by: nostr.Keys) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error } {
+    draft.sign(by)?
+}
+
+priv fn request() -> ZapRequest fails { nostr.Error } {
+    ZapRequest {
+        recipient: nostr.PublicKey.from_hex(RECIPIENT)?,
+        relays: [nostr.RelayUrl.parse("wss://nostr-pub.wellorder.com")?, nostr.RelayUrl.parse("wss://anotherrelay.example.com")?],
+        message: "Zap!",
+        amount: .Some(1_000_000),
+        lnurl: .Some(LNURL),
+        event_id: .Some(nostr.EventId.from_hex(ZAPPED)?),
+        event_kind: .Some(.TextNote),
+    }
+}
+
+test "a zap request writes the tags of appendix A" {
+    let draft = request()?.to_draft()
+    assert draft.kind == .ZapRequest
+    assert draft.content == "Zap!"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["p", RECIPIENT],
+        ["relays", "wss://nostr-pub.wellorder.com", "wss://anotherrelay.example.com"],
+        ["e", ZAPPED],
+        ["amount", "1000000"],
+        ["lnurl", LNURL],
+        ["k", "1"],
+    ])?
+}
+
+test "an addressed zap names the address" {
+    let author = nostr.PublicKey.from_hex(RECIPIENT)?
+    let address = nostr.Address { kind: .LongFormTextNote, pubkey: author, identifier: "article" }
+    let draft = ZapRequest { recipient: author, address: .Some(address) }.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([["p", RECIPIENT], ["a", "30023:$RECIPIENT:article"]])?
+}
+
+priv fn check_refusal(tags: [Vec<str>], amount: u64, provider: nostr.PublicKey) -> str
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, Error } {
+    let sender = keys()?
+    defer sender.wipe()
+    let event = signed(nostr.Draft { kind: .ZapRequest, tags: nostr.Tags.from_rows(tags)? }, sender)?
+    let _ = ZapRequest.check(event, amount, provider) catch {
+        Error.RecipientCount { count } => return "$count recipients"
+        Error.MultipleEvents { count } => return "$count events"
+        Error.MultipleSenders { count } => return "$count senders"
+        Error.NoRelays => return "no relays"
+        Error.SenderMismatch => return "sender mismatch"
+        Error.AmountMismatch { expected, found } => return "amount ${found ?? 0}, not $expected"
+        nostr.Error.MissingField { .. } => return "missing field"
+        nostr.Error.InvalidNumber => return "invalid number"
+        nostr.Error.InvalidAddress => return "invalid address"
+        nostr.Error.InvalidPublicKey => return "invalid key"
+        _ => ?
+    }
+    "accepted"
+}
+
+test "an LNURL server accepts a complete request" {
+    provide { std.sys.Host } {
+        let sender = keys()?
+        defer sender.wipe()
+        let event = signed(request()?.to_draft(), sender)?
+        assert ZapRequest.check(event, 1_000_000, sender.public_key())? == request()?
+    }
+}
+
+test "an LNURL server refuses what appendix D refuses" {
+    provide { std.sys.Host } {
+        let provider = nostr.PublicKey.from_hex(ZAPPED)?
+        let relays: Vec<str> = ["relays", "wss://r.example.com"]
+        let p: Vec<str> = ["p", RECIPIENT]
+        assert check_refusal([p.clone(), relays.clone()], 21000, provider)? == "accepted"
+        assert check_refusal([p.clone(), relays.clone(), ["amount", "21000", "lnbc21u1p0test"]], 21000, provider)? == "accepted"
+        assert check_refusal([relays.clone()], 1, provider)? == "0 recipients"
+        assert check_refusal([p.clone(), p.clone(), relays.clone()], 1, provider)? == "2 recipients"
+        assert check_refusal([p.clone(), relays.clone(), ["e", ZAPPED], ["e", ZAPPED]], 1, provider)? == "2 events"
+        assert check_refusal([p.clone()], 1, provider)? == "no relays"
+        assert check_refusal([p.clone(), relays.clone(), ["amount", "21000"]], 1000, provider)? == "amount 21000, not 1000"
+        assert check_refusal([p.clone(), relays.clone(), ["amount"]], 1, provider)? == "missing field"
+        assert check_refusal([p.clone(), relays.clone(), ["amount", "-1"]], 1, provider)? == "invalid number"
+        assert check_refusal([["p", "nobody"], relays.clone()], 1, provider)? == "invalid key"
+        assert check_refusal([p.clone(), relays.clone(), ["a", "nothing"]], 1, provider)? == "invalid address"
+        assert check_refusal([p.clone(), relays.clone(), ["P", RECIPIENT]], 1, provider)? == "sender mismatch"
+        assert check_refusal([p.clone(), relays.clone(), ["P", ZAPPED], ["P", ZAPPED]], 1, provider)? == "2 senders"
+        assert check_refusal([p.clone(), relays.clone(), ["P", ZAPPED]], 1, provider)? == "accepted"
+    }
+}
+
+test "a receipt copies the request's tags and keeps its JSON" {
+    provide { std.sys.Host } {
+        let sender = keys()?
+        defer sender.wipe()
+        let hinted = nostr.Tags.from_rows([["p", RECIPIENT, "wss://hint.example.com"], ["relays", "wss://r.example.com"], ["e", ZAPPED]])?
+        let description = std.json.encode(signed(nostr.Draft { kind: .ZapRequest, tags: move hinted }, sender)?)
+        let receipt = ZapReceipt { bolt11: INVOICE, description: description.clone(), preimage: .Some("00ff") }
+        let draft = receipt.to_draft()?
+        assert draft.kind == .ZapReceipt
+        assert draft.content == ""
+        assert draft.tags == nostr.Tags.from_rows([
+            ["bolt11", INVOICE],
+            ["description", description.clone()],
+            ["preimage", "00ff"],
+            ["e", ZAPPED],
+            ["p", RECIPIENT, "wss://hint.example.com"],
+            ["P", sender.public_key().to_hex()],
+        ])?
+        let without = ZapReceipt { bolt11: INVOICE, description: description.clone() }.to_draft()?
+        assert without.tags.find("preimage").is_none()
+        assert without.tags.len() + 1 == draft.tags.len()
+        assert ZapReceipt.parse(signed(move draft, sender)?)? == receipt
+    }
+}
+
+test "the receipt of the NIP is read" {
+    let event = std.json.decode<nostr.Event>(RECEIPT_EXAMPLE)?
+    let receipt = ZapReceipt.parse(event)?
+    assert receipt.preimage == .Some("5d006d2cf1e73c7148e7519a4c68adc81642ce0e25a432b2434c99f97344c15f")
+    assert invoice_amount(receipt.bolt11)? == .Some(1_000_000)
+    let zap = ZapRequest.parse(receipt.request()?)?
+    assert zap.recipient.to_hex() == "32e1827635450ebb3c5a7d12c1f8e7b2b514439ac10a67eef3d9fd9c5c68e245"
+    assert zap.relays.len() == 10
+    assert zap.amount == .None
+}
+
+/// A receipt of `provider` for a request of `sender`, as a client receives it.
+priv fn receipt_of(zap: ZapRequest, bolt11: str, sender: nostr.Keys, provider: nostr.Keys) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, std.json.Bad } {
+    let description = std.json.encode(signed(zap.to_draft(), sender)?)
+    signed(ZapReceipt { bolt11: bolt11.clone(), description: move description }.to_draft()?, provider)?
+}
+
+priv fn receipt_refusal(event: nostr.Event, provider: nostr.PublicKey, lnurl: Option<str>) -> str fails { nostr.Error, Error } {
+    let _ = ZapReceipt.check(event, provider, lnurl) catch {
+        Error.WrongProvider => return "wrong provider"
+        Error.LnurlMismatch => return "lnurl mismatch"
+        Error.RecipientMismatch => return "recipient mismatch"
+        Error.AmountMismatch { expected, found } => return "amount ${found ?? 0}, not $expected"
+        nostr.Error.IdMismatch => return "id mismatch"
+        std.json.Bad { .. } => return "no zap request"
+        _ => ?
+    }
+    "accepted"
+}
+
+test "a client counts a receipt that passes appendix F" {
+    provide { std.sys.Host } {
+        let sender = keys()?
+        defer sender.wipe()
+        let provider = keys()?
+        defer provider.wipe()
+        let event = receipt_of(request()?, INVOICE, sender, provider)?
+        let paid = ZapReceipt.check(event, provider.public_key(), .Some(LNURL))?
+        assert paid.pubkey == sender.public_key()
+        assert paid.content == "Zap!"
+    }
+}
+
+test "a client refuses receipts that fail appendix F" {
+    provide { std.sys.Host } {
+        let sender = keys()?
+        defer sender.wipe()
+        let provider = keys()?
+        defer provider.wipe()
+        let good = receipt_of(request()?, INVOICE, sender, provider)?
+        assert receipt_refusal(good, sender.public_key(), .None)? == "wrong provider"
+        assert receipt_refusal(good, provider.public_key(), .Some("lnurl1other"))? == "lnurl mismatch"
+
+        let cheap = receipt_of(request()?, "lnbc1u1qqqq", sender, provider)?
+        assert receipt_refusal(cheap, provider.public_key(), .None)? == "amount 100000, not 1000000"
+
+        let tags = good.tags.clone()
+        let forged = nostr.Tags.new()
+        for i in 0..tags.len() {
+            if tags.at(i).name() == "p" { forged.push_row(["p", ZAPPED]) } else { forged.push(tags.at(i)) }
+        }
+        let other = signed(nostr.Draft { kind: .ZapReceipt, tags: move forged }, provider)?
+        assert receipt_refusal(other, provider.public_key(), .None)? == "recipient mismatch"
+
+        let broken = signed(nostr.Draft { kind: .ZapReceipt, tags: nostr.Tags.from_rows([["bolt11", INVOICE], ["description", "{}"]])? }, provider)?
+        assert receipt_refusal(broken, provider.public_key(), .None)? == "no zap request"
+
+        good.content = "edited"
+        assert receipt_refusal(good, provider.public_key(), .None)? == "id mismatch"
+    }
+}
+
+/// Amounts of the examples of BOLT11.
+test "the amount of an invoice is read from its prefix" {
+    assert invoice_amount("lnbc2500u1pvjluez")? == .Some(250_000_000)
+    assert invoice_amount("lnbc20m1pvjluez")? == .Some(2_000_000_000)
+    assert invoice_amount("lntb20m1pvjluez")? == .Some(2_000_000_000)
+    assert invoice_amount("lnbc9678785340p1pwmna7l")? == .Some(967_878_534)
+    assert invoice_amount("LNBC25M1PVJLUEZ")? == .Some(2_500_000_000)
+    assert invoice_amount("lnbc1pvjluez")? == .None
+    assert invoice_amount("lnbc21n1p0")? == .Some(2_100)
+    assert (try invoice_amount("lnbc21p0n1p0")) is .Err(_)
+}
+
+test "other texts are no invoices" {
+    for text in ["", "1", "bc1qqqq", "lnbc2500x1pvjluez", "lnbc2500000001p1pvjluez", "lnbc25m5m1pv", "lnbc99999999999999999999m1pv"] {
+        assert (try invoice_amount(text)) is .Err(.InvalidInvoice)
+    }
+}
+
+test "zap split tags are read and written" {
+    let hex = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"
+    let tags = nostr.Tags.from_rows([["zap", hex.clone(), "wss://nostr.oxtr.dev", "2"]])?
+    let split = Split.parse(tags.at(0))?
+    assert split == Split { receiver: nostr.PublicKey.from_hex(hex)?, relay: nostr.RelayUrl.parse("wss://nostr.oxtr.dev")?, weight: .Some(2) }
+    let written = nostr.Tags.new()
+    written.push(split)
+    assert written == tags
+}
+
+test "bad zap split tags are refused and left out" {
+    let hex = "82341f882b6eabcd2ba7f1ef90aad961cf074af15b9ef44a09f9d2a8fbfbe6a2"
+    let tags = nostr.Tags.from_rows([
+        ["zap", hex.clone()],
+        ["zap", hex.clone(), "wss://r.example.com", "x"],
+        ["e", hex.clone()],
+        ["zap", hex.clone(), "wss://nos.lol/"],
+    ])?
+    assert (try Split.parse(tags.at(0))) is .Err(.MissingField { .. })
+    assert (try Split.parse(tags.at(1))) is .Err(.InvalidNumber)
+    assert (try Split.parse(tags.at(2))) is .Err(.UnknownTag { .. })
+    let event = nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey.from_hex(hex)?,
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: .TextNote,
+        tags: move tags,
+        content: "",
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+    let found = splits(event)
+    assert found.len() == 1
+    assert found[0].weight == .None
+}
+
+test "any zap request survives the round trip" {
+    let author = nostr.PublicKey.from_hex(RECIPIENT)?
+    let relays = [nostr.RelayUrl.parse("wss://a.com")?, nostr.RelayUrl.parse("ws://b.onion/path")?]
+    let zapped = nostr.EventId.from_hex(ZAPPED)?
+    verify.property(name: "nip57_request_round_trip", trials: 200) { mut t =>
+        let chosen: Vec<nostr.RelayUrl> = []
+        for _ in 0..t.uint_span(0, 3) { chosen.push(relays[t.pick(2)].clone()) }
+        let request = ZapRequest {
+            recipient: author,
+            relays: move chosen,
+            message: t.utf8(20),
+            amount: if t.bool() { .Some(t.uint_span(0, std.u64.MAX)) } else { .None },
+            lnurl: if t.bool() { .Some(t.utf8(20)) } else { .None },
+            event_id: if t.bool() { .Some(zapped) } else { .None },
+            address: if t.bool() { .Some(nostr.Address { kind: .LongFormTextNote, pubkey: author, identifier: t.utf8(8) }) } else { .None },
+            event_kind: if t.bool() { .Some(.TextNote) } else { .None },
+        }
+        let draft = request.to_draft()
+        let event = nostr.Event {
+            id: nostr.EventId { bytes: [0; 32] },
+            pubkey: author,
+            created_at: nostr.Timestamp.from_secs(1),
+            kind: draft.kind,
+            tags: draft.tags.clone(),
+            content: draft.content.clone(),
+            sig: nostr.Signature { bytes: [0; 64] },
+        }
+        match try ZapRequest.parse(event) {
+            .Ok(back) => back == request
+            .Err(_) => false
+        }
+    }
+}

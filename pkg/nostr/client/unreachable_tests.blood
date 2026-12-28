@@ -1,0 +1,208 @@
+/// A request to a relay without a connection says why, and does not wait for what cannot come.
+namespace nostr.client
+
+priv const REFUSED: str = "the relay is unreachable: HTTP status 503 instead of 101"
+
+/// A network whose one relay answers every upgrade with 503.
+priv fn refusing_net() -> std.sync.Shared<std.sync.Mutex<FakeNet>> fails { nostr.Error } {
+    let net = new_net([A])?
+    net.with_mutex { mut n => n.relays[0].upgrade_status = 503 }
+    net
+}
+
+test "publishing to a relay that refuses the upgrade fails at once with the reason" {
+    provide { Virtual } {
+        set_date()
+        let net = refusing_net()?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A], reconnect: .Some(seconds(60))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                provide { Live(client) } {
+                    let receipt = nostr.Relays.publish(note(keys, "nobody takes this")?)?
+                    assert "${receipt.refused[0].refusal}" == REFUSED
+                }
+                assert now() == started
+            }?
+        }
+    }
+}
+
+test "fetching from a relay that refuses the upgrade fails at once with the reason" {
+    provide { Virtual } {
+        set_date()
+        let net = refusing_net()?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], reconnect: .Some(seconds(60))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert refused is .Err(.Failed { failures }) && "${failures[0].refusal}" == REFUSED
+                }
+                assert now() == started
+            }?
+        }
+    }
+}
+
+test "counting at a relay that refuses the upgrade fails at once with the reason" {
+    provide { Virtual } {
+        set_date()
+        let net = refusing_net()?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], reconnect: .Some(seconds(60))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.count(kind_filter(.TextNote))
+                    assert refused is .Err(.Failed { failures }) && "${failures[0].refusal}" == REFUSED
+                }
+                assert now() == started
+            }?
+        }
+    }
+}
+
+test "a subscription to a relay that refuses the upgrade is caught up at once and waits for it" {
+    provide { Virtual } {
+        set_date()
+        let net = refusing_net()?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], reconnect: .Some(seconds(60))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    assert now() == started
+                }
+            }?
+        }
+    }
+}
+
+test "syncing with a relay that refuses the upgrade fails at once with the reason" {
+    provide { Virtual } {
+        set_date()
+        let net = refusing_net()?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A], reconnect: .Some(seconds(60))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                let report = client.sync(kind_filter(.TextNote))?
+                assert "${report.failed[0].refusal}" == REFUSED
+                assert now() == started
+            }?
+        }
+    }
+}
+
+test "a request waits for a retry that falls inside its time, and ends when that one fails" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.upgrade_status = 503 }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], reconnect: .Some(seconds(3))) { client =>
+                run_for(client, seconds(1))?
+                let started = now()
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert refused is .Err(.Failed { failures }) && "${failures[0].refusal}" == REFUSED
+                }
+                assert now() > started && now() - started < 4_000_000_000
+            }?
+        }
+    }
+}
+
+test "a relay that never finishes connecting is unreachable rather than silent" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.slow = true }?
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A], fetch_timeout: .Some(seconds(2)), publish_timeout: .Some(seconds(2))) { client =>
+                let started = now()
+                let report = client.sync(kind_filter(.TextNote), support_timeout: seconds(2))?
+                assert "${report.failed[0].refusal}" == "the relay is unreachable: not connected"
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert refused is .Err(.Failed { failures })
+                        && "${failures[0].refusal}" == "the relay is unreachable: not connected"
+                }
+                assert now() - started < 5_000_000_000
+            }?
+        }
+    }
+}
+
+test "a connected relay that does not answer times the request out" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.silent = true }?
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                let report = client.sync(kind_filter(.TextNote), support_timeout: seconds(2))?
+                assert "${report.failed[0].refusal}" == "the relay did not answer in time"
+            }?
+        }
+    }
+}
+
+test "what was sent when the connection ended may have been acted on" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.hang_up_on_request = true }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A], reconnect: .None) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                provide { Live(client) } {
+                    let receipt = nostr.Relays.publish(note(keys, "perhaps")?)?
+                    assert receipt.refused[0].refusal is .ConnectionLost { .. }
+                }
+                // Nothing left for a relay that has no connection.
+                provide { Live(client) } {
+                    let after = nostr.Relays.publish(note(keys, "never sent")?)?
+                    assert after.refused[0].refusal is .Unreachable { .. }
+                }
+            }?
+        }
+    }
+}
+
+test "a request cut off by the end of the connection says so" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.hang_up_on_request = true }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], reconnect: .None) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert refused is .Err(.Failed { failures }) && failures[0].refusal is .ConnectionLost { .. }
+                }
+            }?
+        }
+    }
+}

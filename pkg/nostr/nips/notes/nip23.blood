@@ -1,0 +1,67 @@
+/// NIP-23: long-form content.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/23.md>
+namespace nostr.nip23
+
+/// An article (kind 30023). `content` is Markdown.
+@derive(Eq, Show)
+pub struct Article {
+    /// The `d` tag: a newer version with the same identifier replaces the older one.
+    pub identifier: str
+    pub content: str
+    pub title: Option<str> = .None
+    pub image: Option<nostr.Url> = .None
+    pub summary: Option<str> = .None
+    /// When it was first published; `created_at` is the last update.
+    pub published_at: Option<nostr.Timestamp> = .None
+    /// Topics, written in lowercase as NIP-24 asks.
+    pub hashtags: Vec<str> = []
+}
+
+pub fn Article.to_draft(a: Article) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .LongFormTextNote, content: a.content.clone() }
+    draft.tags.push_row(["d", a.identifier])
+    if a.title is .Some(title) { draft.tags.push_row(["title", title]) }
+    if a.image is .Some(image) { draft.tags.push_row(["image", image.as_str()]) }
+    if a.summary is .Some(summary) { draft.tags.push_row(["summary", summary]) }
+    if a.published_at is .Some(at) {
+        let seconds = "$at"
+        draft.tags.push_row(["published_at", seconds])
+    }
+    for hashtag in a.hashtags {
+        let lower = unicode.lowercase(hashtag)
+        draft.tags.push_row(["t", lower])
+    }
+    draft
+}
+
+/// An `image` or `published_at` that does not parse is read as absent.
+pub fn Article.parse(event: nostr.Event) -> Article fails { nostr.Error } {
+    if event.kind != .LongFormTextNote { fail nostr.Error.WrongKind { expected: .LongFormTextNote, found: event.kind } }
+    let .Some(identifier) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let image: Option<nostr.Url> = match event.tags.value("image") {
+        .Some(url) => (try nostr.Url.parse(url)).ok()
+        .None => .None
+    }
+    let published_at: Option<nostr.Timestamp> = match event.tags.value("published_at") {
+        .Some(seconds) => (try nostr.Timestamp.parse(seconds)).ok()
+        .None => .None
+    }
+    let hashtags: Vec<str> = []
+    for hashtag in event.tags.hashtags() { hashtags.push(unicode.lowercase(hashtag)) }
+    Article {
+        identifier: identifier.to_owned(),
+        content: event.content.clone(),
+        title: text_of(event.tags, "title"),
+        image,
+        summary: text_of(event.tags, "summary"),
+        published_at,
+        hashtags,
+    }
+}
+
+/// The value of the first tag `name`, unless it is empty.
+priv fn text_of(tags: nostr.Tags, name: str) -> Option<str> {
+    let value = tags.value(name)?
+    if value.is_empty() { .None } else { .Some(value.to_owned()) }
+}

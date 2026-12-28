@@ -1,0 +1,404 @@
+// The operations of a server (BUD-02, 04, 05, 06, 09, 12). Endpoints are at the root of a server
+// (BUD-01): only the scheme and authority of its URL are used.
+namespace nostr.blossom
+
+/// Most bytes of a blob descriptor.
+priv const MAX_DESCRIPTOR_BYTES: u64 = 65_536
+/// Most bytes of a list page.
+priv const MAX_LIST_BYTES: u64 = 8_388_608
+priv const CHUNK_BYTES: u64 = 65_536
+
+/// The choices of a request; each operation reads those that apply to it.
+pub struct Options {
+    /// The authorization's text for the signing user, instead of the operation's own.
+    pub description: Option<str> = .None
+    /// How long the authorization stays valid.
+    pub lifetime: std.time.Duration = std.time.seconds(300)
+    /// A payment made for this request (BUD-07). Preflights, [[contains]] and [[report]] send none.
+    pub payment: Option<PaymentProof> = .None
+    /// MIME type of the blob, for uploads and their preflights.
+    pub content_type: Option<str> = .None
+    /// `Range` header of a download, such as `bytes=0-99`; the part received cannot be checked
+    /// against the hash.
+    pub range: Option<str> = .None
+    /// The hash of the last blob of the previous list page.
+    pub cursor: Option<nostr.Sha256Hash> = .None
+    /// Most blobs in a list page.
+    pub limit: Option<u32> = .None
+    /// Oldest upload listed (deprecated by BUD-12).
+    pub since: Option<nostr.Timestamp> = .None
+    /// Newest upload listed (deprecated by BUD-12).
+    pub until: Option<nostr.Timestamp> = .None
+    /// No ceiling on a whole transfer; `headers_ms` includes sending the blob.
+    pub timeout: http.ClientTimeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 600_000, total_ms: 0, idle_ms: 60_000 }
+}
+
+/// Uploads a blob (BUD-02) and checks that the server stored these bytes.
+pub fn upload(server: nostr.Url, move data: Vec<u8>, options: Options = .{}) -> Descriptor
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let sha256 = nostr.Sha256Hash.digest(data.view_of())
+    let size = data.len()
+    let req = blob_request(server, "/upload", move data, sha256, options)?
+    let event = authorize(mut req, .Upload, "Blossom upload authorization", [sha256], [], options)?
+    let descriptor = store(mut req, event)?
+    check_stored(descriptor, sha256, size)?
+    descriptor
+}
+
+/// Uploads media for the server to optimize (BUD-05): the descriptor is of its result.
+pub fn upload_media(server: nostr.Url, move data: Vec<u8>, options: Options = .{}) -> Descriptor
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let sha256 = nostr.Sha256Hash.digest(data.view_of())
+    let req = blob_request(server, "/media", move data, sha256, options)?
+    let _ = authorize(mut req, .Media, "Blossom media authorization", [sha256], [], options)?
+    request_descriptor(req)?
+}
+
+/// Has the server copy a blob that another one stores (BUD-04).
+pub fn mirror(server: nostr.Url, blob: Descriptor, options: Options = .{}) -> Descriptor
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let req = request(.Put, server, "/mirror", options)?
+    req.body = .Json { data: std.json.encode(Mirror { url: blob.url.as_str().to_owned() }) }
+    let hex = blob.sha256.to_hex()
+    let size = "${blob.size}"
+    set_header(mut req, "Content-Type", "application/json")?
+    set_header(mut req, "X-SHA-256", hex)?
+    set_header(mut req, "X-Content-Length", size)?
+    set_header(mut req, "X-Content-Type", blob.mime_type)?
+    add_payment(mut req, options.payment)?
+    let event = authorize(mut req, .Upload, "Blossom mirror authorization", [blob.sha256], [], options)?
+    let descriptor = store(mut req, event)?
+    check_stored(descriptor, blob.sha256, blob.size)?
+    descriptor
+}
+
+/// Uploads to the first server of a user's list (BUD-03) and mirrors from there to the others,
+/// stopping at the first failure. `options.payment` goes to the first server only. A descriptor
+/// per server, in order.
+pub fn upload_and_mirror(servers: [nostr.Url], move data: Vec<u8>, options: Options = .{}) -> Vec<Descriptor>
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    if servers.is_empty() { fail .NoServers }
+    let descriptors: Vec<Descriptor> = [upload(servers[0], move data, options)?]
+    let unpaid = options.clone()
+    unpaid.payment = .None
+    for i in 1..servers.len() {
+        let mirrored = mirror(servers[i], descriptors[0], unpaid)?
+        descriptors.push(move mirrored)
+    }
+    descriptors
+}
+
+/// Asks, without sending it, whether an upload of this blob would be accepted (BUD-06).
+pub fn check_upload(server: nostr.Url, sha256: nostr.Sha256Hash, size: u64, options: Options = .{}) -> Preflight
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    preflight(server, "/upload", .Upload, sha256, size, options)?
+}
+
+/// Asks whether this media would be accepted for optimization (BUD-05).
+pub fn check_media(server: nostr.Url, sha256: nostr.Sha256Hash, size: u64, options: Options = .{}) -> Preflight
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    preflight(server, "/media", .Media, sha256, size, options)?
+}
+
+/// A page of the blobs a user uploaded, newest first (BUD-12).
+pub fn list(server: nostr.Url, public_key: nostr.PublicKey, options: Options = .{}) -> Vec<Descriptor>
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let path = "/list/${public_key.to_hex()}"
+    if options.cursor is .Some(hash) {
+        let hex = hash.to_hex()
+        add_query(mut path, "cursor", hex)
+    }
+    if options.limit is .Some(limit) {
+        let text = "$limit"
+        add_query(mut path, "limit", text)
+    }
+    if options.since is .Some(since) {
+        let text = "${since.secs}"
+        add_query(mut path, "since", text)
+    }
+    if options.until is .Some(until) {
+        let text = "${until.secs}"
+        add_query(mut path, "until", text)
+    }
+    let req = request(.Get, server, path, options)?
+    add_payment(mut req, options.payment)?
+    let domains: Vec<str> = []
+    if server.host() is .Some(host) { domains.push(host.to_owned()) }
+    let _ = authorize(mut req, .List, "Blossom list authorization", [], domains, options)?
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 { fail refusal(status, headers) }
+    let data = read_body(mut body, MAX_LIST_BYTES)?
+    decode(data.view_of())?
+}
+
+/// Whether the server has the blob (BUD-01 `HEAD`).
+pub fn contains(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{}) -> bool
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let path = "/${sha256.to_hex()}"
+    let req = request(.Head, server, path, options)?
+    let _ = authorize(mut req, .Get, "Blossom get authorization", [sha256], [], options)?
+    let (status, headers): (u16, http.ClientHeaders) = exchange(req)?
+    match status {
+        200 => true
+        404 => false
+        _ => fail refusal(status, headers)
+    }
+}
+
+/// Deletes the user's blob (BUD-12).
+pub fn delete(server: nostr.Url, sha256: nostr.Sha256Hash, options: Options = .{})
+    needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let path = "/${sha256.to_hex()}"
+    let req = request(.Delete, server, path, options)?
+    let _ = authorize(mut req, .Delete, "Blossom delete authorization", [sha256], [], options)?
+    add_payment(mut req, options.payment)?
+    expect_success(req)?
+}
+
+/// Reports blobs to the server with a signed NIP-56 event that names them in `x` tags (BUD-09).
+pub fn report(server: nostr.Url, event: nostr.Event, options: Options = .{})
+    needs { http.Client } fails { Error } {
+    if event.kind != .Reporting || event.tags.value("x").is_none() { fail .NotAReport }
+    let req = request(.Put, server, "/report", options)?
+    req.body = .Json { data: std.json.encode(event) }
+    set_header(mut req, "Content-Type", "application/json")?
+    expect_success(req)?
+}
+
+/// The body of `PUT /mirror`.
+@derive(std.Json)
+priv struct Mirror { priv url: str }
+
+priv fn request(method: http.Method, server: nostr.Url, path: str, options: Options) -> http.ClientRequest fails { Error } {
+    let url = std.url.resolve(server.as_str(), path) catch {
+        std.Malformed { .. } => fail .InvalidServer { url: server.as_str().to_owned() }
+    }
+    // Blobs have no size limit; other answers are bounded as they are read.
+    http.ClientRequest { method, url: url.href(), timeout: options.timeout, max_response_bytes: std.u64.MAX }
+}
+
+priv fn blob_request(server: nostr.Url, path: str, move data: Vec<u8>, sha256: nostr.Sha256Hash, options: Options) -> http.ClientRequest
+    fails { Error } {
+    let req = request(.Put, server, path, options)?
+    req.body = .Bytes { data: move data }
+    let hex = sha256.to_hex()
+    set_header(mut req, "X-SHA-256", hex)?
+    // An empty value asks the transport for no `Content-Type` instead of its default for bytes.
+    match options.content_type {
+        .Some(kind) => set_header(mut req, "Content-Type", kind)?
+        .None => set_header(mut req, "Content-Type", "")?
+    }
+    add_payment(mut req, options.payment)?
+    req
+}
+
+priv fn add_query(mut path: str, key: str, value: str) {
+    path.push(if path.contains("?") { "&" } else { "?" })
+    path.push(key)
+    path.push("=")
+    path.push(value)
+}
+
+priv fn PaymentProof.is_valid(p: PaymentProof) -> bool {
+    match p.method {
+        "cashu" => p.proof.starts_with("cashuB")
+        "lightning" => {
+            if p.proof.len() != 64 { return false }
+            for i in 0..p.proof.len() { if !std.text.is_ascii_hexdigit(p.proof.byte(i)) { return false } }
+            true
+        }
+        _ => !p.method.is_empty() && !p.proof.is_empty()
+    }
+}
+
+priv fn set_header(mut req: http.ClientRequest, name: str, value: str) fails { Error } {
+    try {
+        req.headers.set(name, value)?
+    } catch {
+        cause => fail Error.InvalidHeader { cause }
+    }
+}
+
+priv fn add_payment(mut req: http.ClientRequest, payment: Option<PaymentProof>) fails { Error } {
+    let .Some(proof) = payment else { return }
+    if !proof.is_valid() { fail .InvalidPaymentProof { method: proof.method.clone() } }
+    let name = "X-${proof.method}"
+    set_header(mut req, name, proof.proof)?
+}
+
+/// Adds `Authorization` if the ambient [[Authorizer]] gives an event, and returns that event's JSON.
+priv fn authorize(
+    mut req: http.ClientRequest,
+    action: Action,
+    description: str,
+    hashes: [nostr.Sha256Hash],
+    servers: [str],
+    options: Options,
+) -> Option<str> needs { Authorizer, std.sys.Clock } fails { Error } {
+    let lifetime_secs = std.num.max(options.lifetime.ns, 0).to_u64() / 1_000_000_000
+    let authorization = Authorization {
+        action,
+        content: match options.description { .Some(text) => text.clone(), .None => description.clone() },
+        expiration: nostr.Timestamp.now().add_secs(lifetime_secs),
+        servers: [server.clone() for server in servers],
+        hashes: [hash for hash in hashes],
+    }
+    let event = try {
+        Authorizer.authorize(authorization)?
+    } catch {
+        cause => fail Error.Signer { cause }
+    }
+    let .Some(signed) = event else { return .None }
+    let json = std.json.encode(signed)
+    set_authorization(mut req, json, .UrlNoPad)?
+    .Some(json)
+}
+
+priv fn set_authorization(mut req: http.ClientRequest, event: str, alphabet: std.enc.Base64) fails { Error } {
+    let value = "Nostr ${std.enc.base64_str(event, alphabet)}"
+    set_header(mut req, "Authorization", value)?
+}
+
+priv fn send(req: http.ClientRequest) -> (u16, http.ClientHeaders, http.BodyHandle) needs { http.Client } fails { Error } {
+    let response = try {
+        http.Client.open(req)?
+    } catch {
+        cause => fail Error.Http { cause }
+    }
+    http.OpenedResponse.into_parts(move response)
+}
+
+/// Sends a request whose answer is its status and headers.
+priv fn exchange(req: http.ClientRequest) -> (u16, http.ClientHeaders) needs { http.Client } fails { Error } {
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+    http.Client.close_body_quiet(move body)
+    (status, headers)
+}
+
+priv fn expect_success(req: http.ClientRequest) needs { http.Client } fails { Error } {
+    let (status, headers): (u16, http.ClientHeaders) = exchange(req)?
+    if status < 200 || status >= 300 { fail refusal(status, headers) }
+}
+
+priv fn refusal(status: u16, headers: http.ClientHeaders) -> Error {
+    if status == 402 {
+        if payment_requests(headers) is .Some(requests) { return .PaymentRequired { requests: requests.clone() } }
+    }
+    let reason: Option<str> = match headers.get_bytes("X-Reason") {
+        .Some(value) => header_text(value)
+        .None => .None
+    }
+    .Refused { status, reason }
+}
+
+priv fn read_chunk(mut body: http.BodyHandle) -> http.ClientBodyChunk needs { http.Client } fails { Error } {
+    try {
+        http.Client.read_body(mut body, CHUNK_BYTES)?
+    } catch {
+        cause => fail Error.Http { cause }
+    }
+}
+
+priv fn read_body(mut body: http.BodyHandle, max: u64) -> Vec<u8> needs { http.Client } fails { Error } {
+    let data: Vec<u8> = []
+    loop {
+        let http.ClientBodyChunk { data: chunk, done } = read_chunk(mut body)?
+        if chunk.len() > max - data.len() { fail .TooLarge { max } }
+        data.append_move(move chunk)
+        if done { return data }
+    }
+}
+
+priv fn decode<T: std.Json>(data: [u8]) -> T fails { Error } {
+    try {
+        std.json.decode_bytes<T>(data)?
+    } catch {
+        cause => fail Error.BadResponse { cause }
+    }
+}
+
+priv fn read_descriptor(status: u16, headers: http.ClientHeaders, mut body: http.BodyHandle) -> Descriptor
+    needs { http.Client } fails { Error } {
+    if status != 200 && status != 201 { fail refusal(status, headers) }
+    // An announced size over the limit is refused without reading anything.
+    if headers.get("Content-Length") is .Some(text) {
+        if (std.num.parse_u64(text) ?? 0) > MAX_DESCRIPTOR_BYTES { fail .TooLarge { max: MAX_DESCRIPTOR_BYTES } }
+    }
+    let data = read_body(mut body, MAX_DESCRIPTOR_BYTES)?
+    decode(data.view_of())?
+}
+
+priv fn request_descriptor(req: http.ClientRequest) -> Descriptor needs { http.Client } fails { Error } {
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+    defer http.Client.close_body_quiet(move body)
+    read_descriptor(status, headers, mut body)?
+}
+
+/// Sends an upload or mirror request. Some deployed servers do not read BUD-11's Base64url, so a
+/// signed request they answer with 400, 401 or 404 is sent once more, with the same event in
+/// padded Base64.
+priv fn store(mut req: http.ClientRequest, event: Option<str>) -> Descriptor needs { http.Client } fails { Error } {
+    let (status, headers, body): (u16, http.ClientHeaders, http.BodyHandle) = send(req)?
+    if status == 400 || status == 401 || status == 404 {
+        if event is .Some(json) {
+            // The two encodings of some events are the same text.
+            if std.enc.base64_str(json, .Standard) != std.enc.base64_str(json, .UrlNoPad) {
+                http.Client.close_body_quiet(move body)
+                set_authorization(mut req, json, .Standard)?
+                return request_descriptor(req)?
+            }
+        }
+    }
+    defer http.Client.close_body_quiet(move body)
+    read_descriptor(status, headers, mut body)?
+}
+
+/// A stored blob is the bytes sent, at a public HTTP(S) URL whose file name is the hash. The MIME
+/// type is not compared: the server may already hold these bytes under another one.
+priv fn check_stored(descriptor: Descriptor, sha256: nostr.Sha256Hash, size: u64) fails { Error } {
+    if descriptor.sha256 != sha256 || descriptor.size != size {
+        fail .DescriptorMismatch { sha256: descriptor.sha256, size: descriptor.size }
+    }
+    let url: view std.url.Url = descriptor.url.parts
+    let path: view str = url.path
+    let name_at = path.len()
+    while name_at > 0 && path.byte(name_at - 1) != '/' { name_at -= 1 }
+    let name_end = name_at
+    while name_end < path.len() && path.byte(name_end) != '.' { name_end += 1 }
+    let stem: view str = path[name_at..name_end]
+    let public = (url.scheme == "http" || url.scheme == "https")
+        && !url.host.is_empty()
+        && url.userinfo.is_empty()
+        && url.query is .None
+        && url.fragment is .None
+        && stem == sha256.to_hex()
+    if !public { fail .InvalidDescriptorUrl { url: descriptor.url.as_str().to_owned() } }
+}
+
+priv fn preflight(
+    server: nostr.Url,
+    path: str,
+    action: Action,
+    sha256: nostr.Sha256Hash,
+    size: u64,
+    options: Options,
+) -> Preflight needs { http.Client, Authorizer, std.sys.Clock } fails { Error } {
+    let req = request(.Head, server, path, options)?
+    let hex = sha256.to_hex()
+    let length = "$size"
+    set_header(mut req, "X-SHA-256", hex)?
+    set_header(mut req, "X-Content-Length", length)?
+    if options.content_type is .Some(kind) { set_header(mut req, "X-Content-Type", kind)? }
+    let _ = authorize(mut req, action, "Blossom upload preflight authorization", [sha256], [], options)?
+    let (status, headers): (u16, http.ClientHeaders) = exchange(req)?
+    match status {
+        200 => .Accepted
+        402 => match payment_requests(headers) {
+            .Some(requests) => .PaymentRequired(move requests)
+            .None => fail .InvalidPaymentRequest
+        }
+        404 => .Unsupported
+        _ => fail refusal(status, headers)
+    }
+}

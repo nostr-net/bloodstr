@@ -1,0 +1,252 @@
+// BIP-173 and BIP-350: a human-readable part, the separator `1`, the data in base 32 and a BCH
+// checksum over both.
+
+namespace bech32
+
+/// The longest string `encode` writes and `decode` reads. BIP-173 stops at 90 characters; NIP-19
+/// entities are longer.
+pub const MAX_LEN: u64 = 1023
+/// The longest human-readable part.
+pub const MAX_HRP_LEN: u64 = 83
+
+/// Which checksum a string carries: BIP-173 `Bech32` or BIP-350 `Bech32m`.
+@derive(Copy, Eq, Show)
+pub enum Checksum {
+    Bech32
+    Bech32m
+}
+
+pub struct Decoded {
+    /// The human-readable part, lowercased.
+    pub hrp: str
+    pub data: Vec<u8>
+    pub checksum: Checksum
+    /// Whether the string was written in uppercase.
+    pub uppercase: bool
+}
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// No `1` separates the human-readable part from the data.
+    MissingSeparator
+    /// A code point after the separator is outside the bech32 alphabet.
+    InvalidChar { ch: u32 }
+    /// Upper and lower case in one string, or in one human-readable part.
+    MixedCase
+    EmptyHrp
+    HrpTooLong { len: u64, max: u64 }
+    /// A code point of the human-readable part is outside `33..=126`.
+    InvalidHrpChar { ch: u32 }
+    TooLong { len: u64, max: u64 }
+    /// The data part, `len` characters, is shorter than a checksum.
+    MissingChecksum { len: u64 }
+    /// Neither a Bech32 nor a Bech32m checksum matches.
+    InvalidChecksum
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .MissingSeparator => out.push("no `1` separator")
+            .InvalidChar { ch } => {
+                out.push("invalid data character U+")
+                std.text.push_hex_u64(mut out, ch.to_u64(), 4)
+            }
+            .MixedCase => out.push("mixed upper and lower case")
+            .EmptyHrp => out.push("empty human-readable part")
+            .HrpTooLong { len, max } => {
+                out.push("human-readable part of ${len} bytes, over ${max}")
+            }
+            .InvalidHrpChar { ch } => {
+                out.push("invalid human-readable part character U+")
+                std.text.push_hex_u64(mut out, ch.to_u64(), 4)
+            }
+            .TooLong { len, max } => out.push("string of ${len} characters, over ${max}")
+            .MissingChecksum { len } => out.push("data part of ${len} characters, shorter than a checksum")
+            .InvalidChecksum => out.push("invalid checksum")
+        }
+    }
+}
+
+const CHECKSUM_LEN: u64 = 6
+const BECH32_RESIDUE: u32 = 1
+const BECH32M_RESIDUE: u32 = 0x2bc830a3
+const CHARSET: str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+const NOT_A_DIGIT: u8 = 0xff
+
+priv fn build_reverse() -> [u8; 128] {
+    let table: [u8; 128] = [NOT_A_DIGIT; 128]
+    for i in 0..CHARSET.len() {
+        let c = CHARSET.byte(i)
+        table[c.to_u64()] = i.to_u8()
+        if c >= 'a' {
+            table[c.to_u64() - 32] = i.to_u8()
+        }
+    }
+    table
+}
+
+const REVERSE: [u8; 128] = build_reverse()
+
+priv fn digit(c: u8) -> u8 {
+    if c < 128 { REVERSE[c.to_u64()] } else { NOT_A_DIGIT }
+}
+
+priv fn step(chk: u32, value: u8) -> u32 {
+    let top = chk >> 25
+    let next = ((chk & 0x1ffffff) << 5) ^ value.to_u32()
+    if top & 1 != 0 { next ^= 0x3b6a57b2 }
+    if top & 2 != 0 { next ^= 0x26508e6d }
+    if top & 4 != 0 { next ^= 0x1ea119fa }
+    if top & 8 != 0 { next ^= 0x3d4233dd }
+    if top & 16 != 0 { next ^= 0x2a1462b3 }
+    next
+}
+
+/// Checksum state after absorbing the expanded, lowercased human-readable part.
+priv fn hrp_state(hrp: str) -> u32 {
+    let chk: u32 = 1
+    for i in 0..hrp.len() {
+        chk = step(chk, std.text.ascii_lower(hrp.byte(i)) >> 5)
+    }
+    chk = step(chk, 0)
+    for i in 0..hrp.len() {
+        chk = step(chk, std.text.ascii_lower(hrp.byte(i)) & 31)
+    }
+    chk
+}
+
+priv fn check_hrp(hrp: str) fails { Error } {
+    if hrp.is_empty() { fail .EmptyHrp }
+    if hrp.len() > MAX_HRP_LEN { fail .HrpTooLong { len: hrp.len(), max: MAX_HRP_LEN } }
+    let has_lower = false
+    let has_upper = false
+    for c in hrp.chars() {
+        if c < 33 || c > 126 { fail .InvalidHrpChar { ch: c } }
+        if c >= 'a' && c <= 'z' {
+            has_lower = true
+        } else if c >= 'A' && c <= 'Z' {
+            has_upper = true
+        }
+    }
+    if has_lower && has_upper { fail .MixedCase }
+}
+
+/// Appends the character of a 5-bit value.
+priv fn push_digit(mut out: str, value: u8) {
+    out.push_byte(CHARSET.byte(value.to_u64()) & 127)
+}
+
+/// The lowercase string that carries `data` under the human-readable part `hrp`.
+pub fn encode(hrp: str, data: [u8], checksum: Checksum = .Bech32) -> str fails { Error } {
+    check_hrp(hrp)?
+    // Bound `data` first so the length arithmetic cannot overflow.
+    let digits = if data.len() > MAX_LEN { data.len() } else { (data.len() * 8 + 4) / 5 }
+    let total = hrp.len() + 1 + digits + CHECKSUM_LEN
+    if total > MAX_LEN { fail .TooLong { len: total, max: MAX_LEN } }
+    let out = std.text.with_capacity(total)
+    out.push(std.text.ascii_lower_str(hrp))
+    out.push_byte('1')
+    let chk = hrp_state(hrp)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for byte in data {
+        acc = ((acc << 8) | byte.to_u32()) & 0xfff
+        bits += 8
+        while bits >= 5 {
+            bits -= 5
+            let value = ((acc >> bits) & 31).to_u8()
+            chk = step(chk, value)
+            push_digit(mut out, value)
+        }
+    }
+    if bits > 0 {
+        let value = ((acc << (5 - bits)) & 31).to_u8()
+        chk = step(chk, value)
+        push_digit(mut out, value)
+    }
+    for _ in 0..CHECKSUM_LEN {
+        chk = step(chk, 0)
+    }
+    chk ^= match checksum {
+        .Bech32 => BECH32_RESIDUE
+        .Bech32m => BECH32M_RESIDUE
+    }
+    for i in 0u32..6 {
+        push_digit(mut out, ((chk >> (25 - 5 * i)) & 31).to_u8())
+    }
+    out
+}
+
+/// Where the last `1` stands, after checking the data characters and the case of the whole string.
+priv fn find_separator(s: str) -> u64 fails { Error } {
+    let has_lower = false
+    let has_upper = false
+    let found = false
+    let separator: u64 = 0
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        let c = s.byte(i)
+        if !found {
+            if c == '1' {
+                found = true
+                separator = i
+            } else if digit(c) == NOT_A_DIGIT {
+                let at = s.floor_char_boundary(i)
+                fail .InvalidChar { ch: std.text.decode_char(s, at).c }
+            }
+        }
+        if c >= 'A' && c <= 'Z' {
+            has_upper = true
+        } else if c >= 'a' && c <= 'z' {
+            has_lower = true
+        }
+    }
+    if has_upper && has_lower { fail .MixedCase }
+    if !found { fail .MissingSeparator }
+    separator
+}
+
+/// Reads a Bech32 or Bech32m string. Trailing bits that do not fill a byte are dropped without a
+/// padding check, so more than one string can carry the same data.
+pub fn decode(s: str) -> Decoded fails { Error } {
+    let separator = find_separator(s)?
+    let prefix = s[..separator].clone()
+    check_hrp(prefix)?
+    if s.len() > MAX_LEN { fail .TooLong { len: s.len(), max: MAX_LEN } }
+    let start = separator + 1
+    if s.len() - start < CHECKSUM_LEN { fail .MissingChecksum { len: s.len() - start } }
+    let chk = hrp_state(prefix)
+    for i in start..s.len() {
+        chk = step(chk, digit(s.byte(i)))
+    }
+    let checksum: Checksum = if chk == BECH32M_RESIDUE {
+        .Bech32m
+    } else if chk == BECH32_RESIDUE {
+        .Bech32
+    } else {
+        fail .InvalidChecksum
+    }
+    let end = s.len() - CHECKSUM_LEN
+    let data = Vec.with_capacity<u8>((end - start) * 5 / 8)
+    let acc: u32 = 0
+    let bits: u32 = 0
+    for i in start..end {
+        acc = ((acc << 5) | digit(s.byte(i)).to_u32()) & 0xfff
+        bits += 5
+        if bits >= 8 {
+            bits -= 8
+            data.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    let uppercase = for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { break true }
+    } else {
+        false
+    }
+    // A prefix in uppercase is the only one that needs another string.
+    let hrp = if uppercase { std.text.ascii_lower_str(prefix) } else { prefix }
+    Decoded { hrp, data, checksum, uppercase }
+}

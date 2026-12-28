@@ -1,0 +1,506 @@
+/// Subscriptions: stored and new events, restoration after reconnections, refusals and limits.
+namespace nostr.client
+
+test "a subscription delivers the stored events, then CaughtUp, then new ones" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "stored")?)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "stored"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    announce_event(net, A, note(keys, "new")?)?
+                    assert content_of(next_of(mut sub)?) == "new"
+                    assert content_of(next_of(mut sub)?) == "<nothing>"
+                }
+            }?
+        }
+    }
+}
+
+test "an event of an ephemeral kind published by another client arrives" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let kind = nostr.Kind.from_u16(22_222)
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(kind)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    run(relays: [A]) { other =>
+                        provide { Live(other) } {
+                            let draft = nostr.Draft { kind, content: "gone in a moment" }
+                            assert nostr.Relays.publish(draft.sign(keys)?)?.is_accepted()
+                        }
+                    }?
+                    assert content_of(next_of(mut sub)?) == "gone in a moment"
+                }
+            }?
+        }
+    }
+}
+
+test "an event several relays have is delivered once" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let shared = note(keys, "both")?
+            keep_event(net, A, shared)?
+            keep_event(net, B, shared)?
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "both"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    assert content_of(next_of(mut sub)?) == "<nothing>"
+                }
+            }?
+        }
+    }
+}
+
+test "closing a subscription tells its relays" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    run_for(client, seconds(1))?
+                }
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"REQ\"")? == 1
+                assert count_frames(net, A, "[\"CLOSE\"")? == 1
+            }?
+        }
+    }
+}
+
+test "a subscription made before the connection is sent once" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run { client =>
+                let _ = client.add_relay(url(A)?)?
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                }
+                assert count_frames(net, A, "[\"REQ\"")? == 1
+            }?
+        }
+    }
+}
+
+test "a subscription made while disconnected is sent once after reconnecting" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(5))?
+                client.disconnect(url(A)?)?
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    // The relay cannot be asked: nothing stored will come from it.
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    assert count_frames(net, A, "[\"REQ\"")? == 0
+                    client.connect(url(A)?)?
+                    run_for(client, seconds(5))?
+                    assert count_frames(net, A, "[\"REQ\"")? == 1
+                }
+            }?
+        }
+    }
+}
+
+test "a subscription closed while disconnected is never sent" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(5))?
+                client.disconnect(url(A)?)?
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    sub.close()
+                }
+                client.connect(url(A)?)?
+                run_for(client, seconds(5))?
+                assert count_frames(net, A, "[\"REQ\"")? == 0
+                assert count_frames(net, A, "[\"CLOSE\"")? == 0
+            }?
+        }
+    }
+}
+
+test "subscriptions are restored on a new connection, each once, and events sent before wait for them" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "stored")?)?
+            run(relays: [A], reconnect: .Some(seconds(3))) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "stored"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    hang_up(net, A)?
+                    keep_event(net, A, note(keys, "missed")?)?
+                    run_for(client, seconds(1))?
+                    assert status_of(client, A)? == .Disconnected
+                    // Waits for the connection, after the restored subscription.
+                    assert nostr.Relays.publish(note(keys, "mine")?)?.is_accepted()
+                    // The stored events come again; only the missed one is new.
+                    assert content_of(next_of(mut sub)?) == "missed"
+                    assert content_of(next_of(mut sub)?) == "mine"
+                    assert content_of(next_of(mut sub)?) == "<nothing>"
+                }
+                let frames = frames_of(net, A)?
+                let after: Vec<str> = [f[0..6].clone() for f in frames]
+                assert after == ["[\"REQ\"", "[\"REQ\"", "[\"EVEN"]
+            }?
+        }
+    }
+}
+
+test "reissuing asks for the stored events again on the same connection" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "stored")?)?
+            run(relays: [A], filter_check: .Ban) { client =>
+                provide { Live(client) } {
+                    let filter = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
+                    let sub = nostr.Relays.subscribe([filter])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "stored"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    client.reissue(sub)?
+                    run_for(client, seconds(1))?
+                    // The same stored event again is within the limit of the new query.
+                    assert status_of(client, A)? == .Connected
+                    assert content_of(next_of(mut sub)?) == "<nothing>"
+                }
+                run_for(client, seconds(1))?
+                let frames = frames_of(net, A)?
+                let verbs: Vec<str> = [f[0..6].clone() for f in frames]
+                assert verbs == ["[\"REQ\"", "[\"CLOS", "[\"REQ\"", "[\"CLOS"]
+            }?
+        }
+    }
+}
+
+test "a closed subscription cannot be reissued" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let unknown = nostr.Relays.Subscription.new(999)
+                let refused = try { client.reissue(unknown)? }
+                provide { Live(client) } { unknown.close() }
+                assert refused is .Err(.UnknownSubscription)
+            }?
+        }
+    }
+}
+
+test "a relay that closes a subscription ends its part of it" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, B) { mut r => r.refuse_requests = "restricted: not for you" }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<closed: the relay refused: restricted: not for you>"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    announce_event(net, A, note(keys, "still here")?)?
+                    assert content_of(next_of(mut sub)?) == "still here"
+                    // A relay that closes later is not asked again.
+                    push_closed(net, A, "error: shutting down")?
+                    assert content_of(next_of(mut sub)?) == "<closed: the relay refused: error: shutting down>"
+                    // Every relay has ended it: said once, at once, then the call fails.
+                    let started = now()
+                    assert content_of(next_of(mut sub)?) == "<nothing>"
+                    assert now() == started
+                    let again = try sub.next()
+                    assert again is .Err(.Closed)
+                    hang_up(net, A)?
+                    run_for(client, seconds(30))?
+                    assert count_frames(net, A, "[\"REQ\"")? == 1
+                }
+            }?
+        }
+    }
+}
+
+/// `CLOSED` for every subscription the relay holds.
+priv fn push_closed(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>, text: str, message: str) fails { nostr.Error } {
+    script(net, text) { mut r =>
+        for i in 0..r.links.len() {
+            for sub in r.links[i].subscriptions {
+                r.links[i].pipe.deliver(.Text(frame(.Closed { subscription_id: sub.id.clone(), message: message.clone() })))
+            }
+        }
+    }?
+}
+
+test "a rate limited subscription is asked again on the next connection" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.refuse_requests = "rate-limited: slow down" }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                    script(net, A) { mut r => r.refuse_requests = "" }?
+                    hang_up(net, A)?
+                    run_for(client, seconds(30))?
+                    assert count_frames(net, A, "[\"REQ\"")? == 2
+                }
+            }?
+        }
+    }
+}
+
+test "a slow reader loses the newest events and is told how many" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            for i in 0..5 {
+                keep_event(net, A, note(keys, "note $i")?)?
+                std.sim.ClockCtrl.advance(1_000_000_000)
+            }
+            run(relays: [A], subscription_buffer: 2) { client =>
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    run_for(client, seconds(1))?
+                    assert content_of(next_of(mut sub)?) == "<lagged 3>"
+                    assert content_of(next_of(mut sub)?) == "note 4"
+                    assert content_of(next_of(mut sub)?) == "note 3"
+                    assert content_of(next_of(mut sub)?) == "<caught up>"
+                }
+            }?
+        }
+    }
+}
+
+/// The frame of an event the subscription did not ask for, for [[FakeRelay.injected]].
+priv fn stray(event: nostr.Event) -> str {
+    frame(.Event { subscription_id: nostr.SubscriptionId.new("SUB"), event: event.clone() })
+}
+
+test "with a filter check, events no filter asked for are dropped or ban the relay" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let wanted = note(keys, "wanted")?
+            let reaction: nostr.Draft = nostr.Draft { kind: .Reaction, content: "unasked" }
+            let unasked = stray(reaction.sign(keys)?)
+            for at in [A, B] {
+                keep_event(net, at, wanted)?
+                script(net, at) { mut r => r.injected.push(unasked.clone()) }?
+            }
+            // Either of two filters is enough.
+            let either = nostr.Filter { kinds: .Some([.Repost]) }
+            run(filter_check: .Drop) { client =>
+                let _ = client.add_relay(url(A)?)?
+                provide { Live(client) } {
+                    let found = nostr.Relays.fetch([either.clone(), kind_filter(.TextNote)])?
+                    assert [e.content.clone() for e in found] == ["wanted"]
+                }
+                assert status_of(client, A)? == .Connected
+            }?
+            run(filter_check: .Ban) { client =>
+                let _ = client.add_relay(url(B)?)?
+                provide { Live(client) } {
+                    let sub = nostr.Relays.subscribe([either.clone(), kind_filter(.TextNote)])?
+                    defer sub.close()
+                    assert content_of(next_of(mut sub)?) == "wanted"
+                    assert content_of(next_of(mut sub)?) == "<closed: the connection was lost before the relay answered: banned>"
+                }
+                assert status_of(client, B)? == .Banned
+            }?
+        }
+    }
+}
+
+test "without a filter check the relay is taken at its word" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let reaction: nostr.Draft = nostr.Draft { kind: .Reaction, content: "unasked" }
+            let unasked = stray(reaction.sign(keys)?)
+            script(net, A) { mut r => r.injected.push(unasked.clone()) }?
+            run(relays: [A], filter_check: .Trust) { client =>
+                provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 1 }
+            }?
+        }
+    }
+}
+
+test "with a filter check, a relay sending more stored events than the limit is caught" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "first")?)?
+            let extra = stray(note(keys, "one too many")?)
+            script(net, A) { mut r => r.injected.push(extra.clone()) }?
+            run(relays: [A], filter_check: .Ban) { client =>
+                provide { Live(client) } {
+                    let one = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
+                    let _ = try nostr.Relays.fetch([one])
+                }
+                assert status_of(client, A)? == .Banned
+            }?
+        }
+    }
+}
+
+test "forged, expired and oversized events are not delivered" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let good = note(keys, "good")?
+            let forged = note(keys, "forged")?
+            forged.content = "changed"
+            // The ID is right and the signature belongs to another event.
+            let resigned = note(keys, "resigned")?
+            resigned.sig = good.sig
+            // Claims the ID of an event that was already verified.
+            let copied = good.clone()
+            copied.content = "copy"
+            let tags = nostr.Tags.new()
+            tags.push_row(["expiration", "1000"])
+            let expired_draft = nostr.Draft { kind: .TextNote, content: "expired", tags }
+            let many = nostr.Tags.new()
+            for i in 0..2001 {
+                let number = "$i"
+                many.push_row(["t", number])
+            }
+            let tagged_draft = nostr.Draft { kind: .TextNote, content: "tagged", tags: many.clone() }
+            let followed_draft = nostr.Draft { kind: .FollowList, content: "followed", tags: many }
+            keep_event(net, A, good)?
+            keep_event(net, A, forged)?
+            keep_event(net, A, resigned)?
+            keep_event(net, A, copied)?
+            keep_event(net, A, expired_draft.sign(keys)?)?
+            keep_event(net, A, tagged_draft.sign(keys)?)?
+            keep_event(net, A, followed_draft.sign(keys)?)?
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let found = nostr.Relays.fetch([nostr.Filter {}])?
+                    // A follow list may have more tags.
+                    let contents: Vec<str> = [e.content.clone() for e in found]
+                    contents.sort()
+                    assert contents == ["followed", "good"]
+                }
+            }?
+            run(relays: [A], limits: Limits { max_event_bytes: .Some(10) }) { client =>
+                provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 0 }
+            }?
+        }
+    }
+}
+
+test "a message larger than the limit is not read" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], limits: Limits { max_message_bytes: 10 }, fetch_timeout: .Some(seconds(1))) { client =>
+                provide { Live(client) } {
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert refused is .Err(.Failed { .. })
+                }
+            }?
+        }
+    }
+}
+
+test "messages that cannot be read are skipped" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(5))?
+                push_frame(net, A, "not json")?
+                push_frame(net, A, "[\"EVENT\"]")?
+                push_frame(net, A, "[\"NOTICE\",\"hello\"]")?
+                run_for(client, seconds(1))?
+                assert status_of(client, A)? == .Connected
+            }?
+        }
+    }
+}

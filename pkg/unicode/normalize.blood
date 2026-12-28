@@ -1,0 +1,205 @@
+// Normalization (UAX #15). Text is decomposed into scalars tagged with their canonical combining
+// class, ordered, and for the composed forms recombined.
+
+namespace unicode
+
+const S_BASE: u32 = 0xac00
+const L_BASE: u32 = 0x1100
+const V_BASE: u32 = 0x1161
+const T_BASE: u32 = 0x11a7
+const L_COUNT: u32 = 19
+const V_COUNT: u32 = 21
+const T_COUNT: u32 = 28
+const N_COUNT: u32 = V_COUNT * T_COUNT
+const S_COUNT: u32 = L_COUNT * N_COUNT
+
+/// A decomposed scalar holds its combining class above this shift.
+const CCC_SHIFT: u32 = 24
+const SCALAR_MASK: u32 = 0xffffff
+
+/// The most scalars, and the most bytes, that one byte of input decomposes into.
+const MAX_SCALARS_PER_BYTE: u64 = 6
+const MAX_BYTES_PER_BYTE: u64 = 11
+
+/// Canonical decomposition, then canonical composition (NFC).
+pub fn nfc(s: str) -> str { normalize(s, false, true) }
+
+/// Canonical decomposition (NFD).
+pub fn nfd(s: str) -> str { normalize(s, false, false) }
+
+/// Compatibility decomposition, then canonical composition (NFKC).
+pub fn nfkc(s: str) -> str { normalize(s, true, true) }
+
+/// Compatibility decomposition (NFKD).
+pub fn nfkd(s: str) -> str { normalize(s, true, false) }
+
+/// The NFKC form of a secret such as a password, given and returned as UTF-8 bytes. No buffer
+/// here grows, so no stale copy is left on the heap. `utf8` stays the caller's to wipe.
+pub fn nfkc_secret(utf8: [u8]) -> std.crypto.Secret<Vec<u8>> fails { std.Malformed } {
+    // Refused before anything is copied, so a failure leaves nothing to wipe.
+    std.bytes.validate_utf8(utf8)?
+    let out = std.bytes.Bytes.with_capacity(utf8.len() * MAX_BYTES_PER_BYTE)
+    let scalars = Vec.with_capacity<u32>(utf8.len() * MAX_SCALARS_PER_BYTE)
+    // A byte of input yields at most one non-starter.
+    let marks = Vec.with_capacity<u64>(utf8.len())
+    let blocked = Vec.with_capacity<u32>(utf8.len())
+    let at: u64 = 0
+    while at < utf8.len() {
+        let next = std.bytes.decode_utf8_at(utf8, at)?
+        decompose(next.c, true, mut scalars, mut marks)
+        at += next.len
+    }
+    flush(mut scalars, mut marks)
+    recompose(scalars, mut blocked, mut out)
+    std.mem.volatile_zero_slice(mut scalars)
+    std.crypto.Secret.new(out.into_vec())
+}
+
+priv fn record(c: u32) -> u64 {
+    if c >= TRIE_LIMIT { return 0 }
+    let block = STAGE1[(c >> TRIE_SHIFT).to_u64()].to_u64()
+    let id = STAGE2[(block << TRIE_SHIFT) + (c & ((1 << TRIE_SHIFT) - 1)).to_u64()]
+    RECORDS[id.to_u64()]
+}
+
+priv fn normalize(s: str, compat: bool, compose: bool) -> str {
+    let len = s.len()
+    let ascii: u64 = 0
+    while ascii < len && s.byte(ascii) < 128 {
+        ascii += 1
+    }
+    if ascii == len { return s.clone() }
+    // ASCII is unaffected, except that the last one may compose with what follows it.
+    let start = if ascii == 0 { 0 } else { ascii - 1 }
+    let scalars = Vec.with_capacity<u32>(len - start)
+    let marks: Vec<u64> = []
+    let tail: view str = s[start..]
+    for c in tail.chars() {
+        decompose(c, compat, mut scalars, mut marks)
+    }
+    flush(mut scalars, mut marks)
+    let out = std.bytes.Bytes.with_capacity(len)
+    out.push_str(s[..start])
+    if compose {
+        let blocked: Vec<u32> = []
+        recompose(scalars, mut blocked, mut out)
+    } else {
+        for x in scalars { let _ = out.push_scalar(x & SCALAR_MASK) }
+    }
+    // Only scalars of the input and of the tables were written, so nothing is replaced.
+    out.into_str_lossy()
+}
+
+/// Append the full decomposition of `c`. Non-starters wait in `marks` for canonical ordering.
+priv fn decompose(c: u32, compat: bool, mut scalars: Vec<u32>, mut marks: Vec<u64>) {
+    if c < 128 {
+        emit(c, 0, mut scalars, mut marks)
+        return
+    }
+    let syllable = c.wrapping_sub(S_BASE)
+    if syllable < S_COUNT {
+        emit(L_BASE + syllable / N_COUNT, 0, mut scalars, mut marks)
+        emit(V_BASE + syllable % N_COUNT / T_COUNT, 0, mut scalars, mut marks)
+        let t = syllable % T_COUNT
+        if t != 0 { emit(T_BASE + t, 0, mut scalars, mut marks) }
+        return
+    }
+    let entry = record(c)
+    let at = if compat { (entry >> 32) & 0xffff } else { (entry >> 8) & 0xffff }
+    let count = if compat { (entry >> 48) & 0x1f } else { (entry >> 24) & 0x7 }
+    if count == 0 {
+        emit(c, (entry & 0xff).to_u32(), mut scalars, mut marks)
+        return
+    }
+    for i in at..at + count {
+        let d = POOL[i]
+        emit(d, (record(d) & 0xff).to_u32(), mut scalars, mut marks)
+    }
+}
+
+priv fn emit(c: u32, class: u32, mut scalars: Vec<u32>, mut marks: Vec<u64>) {
+    if class == 0 {
+        flush(mut scalars, mut marks)
+        scalars.push(c)
+    } else {
+        // The arrival index makes keys unique, so an unstable sort is stable by class.
+        marks.push((class.to_u64() << 56) | (marks.len() << 24) | c.to_u64())
+    }
+}
+
+/// Canonical ordering of one run of non-starters.
+priv fn flush(mut scalars: Vec<u32>, mut marks: Vec<u64>) {
+    if marks.is_empty() { return }
+    marks.sort_unstable()
+    for m in marks {
+        scalars.push((m & 0xffffff).to_u32() | ((m >> 56).to_u32() << CCC_SHIFT))
+    }
+    std.mem.volatile_zero_slice(mut marks)
+    marks.clear()
+}
+
+/// The primary composite of two scalars.
+priv fn compose_pair(a: u32, b: u32) -> Option<u32> {
+    if b < MIN_COMPOSING_SECOND { return .None }
+    let l = a.wrapping_sub(L_BASE)
+    if l < L_COUNT {
+        let v = b.wrapping_sub(V_BASE)
+        if v < V_COUNT {
+            return .Some(S_BASE + (l * V_COUNT + v) * T_COUNT)
+        }
+    }
+    let lv = a.wrapping_sub(S_BASE)
+    if lv < S_COUNT && lv % T_COUNT == 0 {
+        let t = b.wrapping_sub(T_BASE)
+        if t > 0 && t < T_COUNT {
+            return .Some(a + t)
+        }
+    }
+    let key = (a.to_u64() << 21) | b.to_u64()
+    let low: u64 = 0
+    let high: u64 = PAIR_KEYS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let found = PAIR_KEYS[mid]
+        if found == key { return .Some(PAIR_VALUES[mid]) }
+        if found < key { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// `blocked` is scratch space, empty on entry and on return.
+priv fn recompose(scalars: [u32], mut blocked: Vec<u32>, mut out: std.bytes.Bytes) {
+    // `starter` may still absorb later marks; `blocked` holds those it did not.
+    let starter: Option<u32> = .None
+    let last_class: u32 = 0
+    for x in scalars {
+        let c = x & SCALAR_MASK
+        let class = x >> CCC_SHIFT
+        let .Some(k) = starter else {
+            if class != 0 {
+                let _ = out.push_scalar(c)
+            } else {
+                starter = .Some(c)
+            }
+            continue
+        }
+        // A scalar is blocked when an uncomposed one of an equal or higher class precedes it.
+        let open = blocked.is_empty() || last_class < class
+        if open && compose_pair(k, c) is .Some(composite) {
+            starter = .Some(composite)
+        } else if class == 0 {
+            let _ = out.push_scalar(k)
+            for m in blocked { let _ = out.push_scalar(m) }
+            std.mem.volatile_zero_slice(mut blocked)
+            blocked.clear()
+            starter = .Some(c)
+        } else {
+            blocked.push(c)
+            last_class = class
+        }
+    }
+    if starter is .Some(k) { let _ = out.push_scalar(k) }
+    for m in blocked { let _ = out.push_scalar(m) }
+    std.mem.volatile_zero_slice(mut blocked)
+    blocked.clear()
+}

@@ -1,0 +1,126 @@
+// Arithmetic mod the group order n, on four little-endian limbs below n. Constant time.
+namespace bip340
+
+priv const ORDER: [u64; 4] = [0xBFD25E8CD0364141, 0xBAAEDCE6AF48A03B, 0xFFFFFFFFFFFFFFFE, 0xFFFFFFFFFFFFFFFF]
+
+// 2^256 - n.
+priv const ORDER_C: [u64; 3] = [0x402DA1732FC9BEBF, 0x4551231950B75FC4, 1]
+
+priv const SCALAR_ZERO: [u64; 4] = [0, 0, 0, 0]
+
+// Reduces `carry * 2^256 + r`, a value below `2n`, into `0..n`.
+priv fn scalar_final(r: [u64; 4], carry: u64) -> [u64; 4] {
+    let s: [u64; 4] = [0u64; 4]
+    let c: u64 = 0
+    for i in 0..4 {
+        let add = if i < 3 { ORDER_C[i] } else { 0 }
+        let (lo, cout): (u64, u64) = std.u64.add_carry(r[i], add, c)
+        s[i] = lo
+        c = cout
+    }
+    scalar_select(ct_mask(carry | c), s, r)
+}
+
+priv fn scalar_select(mask: u64, a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let r: [u64; 4] = [0u64; 4]
+    for i in 0..4 {
+        r[i] = b[i] ^ (mask & (a[i] ^ b[i]))
+    }
+    r
+}
+
+// 32 big-endian bytes as raw limbs, not reduced.
+priv fn scalar_limbs(b: [u8]) -> [u64; 4] {
+    [load_be64(b, 24), load_be64(b, 16), load_be64(b, 8), load_be64(b, 0)]
+}
+
+// 32 big-endian bytes reduced mod n.
+priv fn scalar_from_bytes(b: [u8; 32]) -> [u64; 4] {
+    scalar_final(scalar_limbs(b), 0)
+}
+
+// 1 when `r` is below n, else 0.
+priv fn scalar_in_range(r: [u64; 4]) -> u64 {
+    let borrow: u64 = 0
+    for i in 0..4 {
+        let (_, bout): (u64, u64) = std.u64.sub_borrow(r[i], ORDER[i], borrow)
+        borrow = bout
+    }
+    borrow
+}
+
+priv fn scalar_is_zero(a: [u64; 4]) -> u64 {
+    ct_is_zero_u64(a[0] | a[1] | a[2] | a[3])
+}
+
+priv fn scalar_to_bytes(a: [u64; 4]) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..4 {
+        store_be64(mut out, 8 * i, a[3 - i])
+    }
+    out
+}
+
+priv fn scalar_add(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    let r: [u64; 4] = [0u64; 4]
+    let c: u64 = 0
+    for i in 0..4 {
+        let (lo, cout): (u64, u64) = std.u64.add_carry(a[i], b[i], c)
+        r[i] = lo
+        c = cout
+    }
+    scalar_final(r, c)
+}
+
+priv fn scalar_neg(a: [u64; 4]) -> [u64; 4] {
+    let r: [u64; 4] = [0u64; 4]
+    let borrow: u64 = 0
+    for i in 0..4 {
+        let (lo, bout): (u64, u64) = std.u64.sub_borrow(ORDER[i], a[i], borrow)
+        r[i] = lo
+        borrow = bout
+    }
+    scalar_select(ct_mask(scalar_is_zero(a)), SCALAR_ZERO, r)
+}
+
+// The full 512-bit product.
+@overflow(wrap)
+priv fn scalar_mul_wide(a: [u64; 4], b: [u64; 4]) -> [u64; 8] {
+    let t: [u64; 8] = [0u64; 8]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..4 {
+            let (lo, hi): (u64, u64) = mac(t[i + j], a[i], b[j], carry)
+            t[i + j] = lo
+            carry = hi
+        }
+        t[i + 4] = carry
+    }
+    t
+}
+
+// `low(t) + high(t) * (2^256 - n)`, which is congruent to `t` mod n and shorter.
+@overflow(wrap)
+priv fn scalar_fold(t: [u64; 8]) -> [u64; 8] {
+    let r: [u64; 8] = [t[0], t[1], t[2], t[3], 0u64, 0u64, 0u64, 0u64]
+    for i in 0..4 {
+        let carry: u64 = 0
+        for j in 0..3 {
+            let (lo, hi): (u64, u64) = mac(r[i + j], t[4 + i], ORDER_C[j], carry)
+            r[i + j] = lo
+            carry = hi
+        }
+        for k in i + 3..8 {
+            let (lo, cout): (u64, u64) = std.u64.add_carry(r[k], carry, 0)
+            r[k] = lo
+            carry = cout
+        }
+    }
+    r
+}
+
+priv fn scalar_mul(a: [u64; 4], b: [u64; 4]) -> [u64; 4] {
+    // Four folds bring any 512-bit value below 2^256.
+    let t = scalar_fold(scalar_fold(scalar_fold(scalar_fold(scalar_mul_wide(a, b)))))
+    scalar_final([t[0], t[1], t[2], t[3]], 0)
+}

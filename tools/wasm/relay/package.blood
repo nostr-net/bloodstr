@@ -1,0 +1,12 @@
+/// A relay and a wallet as processes: `../sdk.mjs` connects the browser program to them.
+Package {
+    name: "wasm_check.relay"
+    entry: "wasm_check.relay.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["getpeername"] }
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "nostr.relay", caps: [.Clock, .Fs, .Net, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "nostr.client", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
+}

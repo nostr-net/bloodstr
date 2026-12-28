@@ -1,0 +1,110 @@
+/// Relay connections over the `WebSocket` of the page. A page has one thread, so messages move
+/// while the program waits: the client runs its relays inside the calls that wait, and `turn` is
+/// where the module sleeps.
+namespace nostr.browser
+
+priv linear struct Socket {
+    id: u32
+    pipe: wsocket.Pipe
+    /// Whether the page reported the socket open; only then is anything sent.
+    open: bool
+}
+
+/// The browser's `WebSocket` as the transport of `nostr.client`. A page cannot use a proxy. It
+/// sends the browser's headers, not those of `config`, and no pings: the browser answers those of
+/// relays itself.
+pub layer Transport: nostr.client.Transport needs { Page } {
+    let sockets: std.sync.Mutex<Vec<Socket>> = std.sync.Mutex.new(Vec.new_linear())
+    defer release_sockets(move sockets)
+
+    fn connect(url: nostr.RelayUrl, config: wsocket.Config) -> wsocket.Conn fails { wsocket.Error } {
+        if config.proxy.is_some() { fail wsocket.Error.Io { fault: std.sys.io_of(std.os.ENOTSUP, "a browser cannot use a proxy") } }
+        let ms: u64 = match config.handshake_timeout {
+            .Some(timeout) => std.num.min(timeout.ns.to_u64() / 1_000_000, 2_147_483_647)
+            .None => 0
+        }
+        let id = Page.open(url.as_str(), ms.to_u32())
+        let (conn, pipe) = wsocket.Conn.piped(config)
+        // The closure cannot take the socket by value, so it takes it out of this slot.
+        let slot: Option<Socket> = .Some(Socket { id, pipe, open: false })
+        sockets.with { mut all => if std.mem.take(mut slot) is .Some(socket) { all.push_linear(move socket) } }
+        if move slot is .Some(unused) { release(move unused) }
+        conn
+    }
+
+    fn is_hosted() -> bool { true }
+
+    fn turn(timeout: std.time.Duration) {
+        // Outgoing first, so that what was queued goes out before anything is waited for.
+        let sent = sockets.with { mut all => flush(mut all) }
+        let ms: u64 = if sent || timeout.ns <= 0 { 0 } else { std.num.min(timeout.ns.to_u64().saturating_add(999_999) / 1_000_000, 2_147_483_647) }
+        // The lock is not held while the module is suspended.
+        let size = Page.next(ms.to_u32())
+        while size > 0 {
+            let event: Vec<u8> = Vec.filled(size.to_u64(), 0)
+            Page.take(mut event)
+            sockets.with { mut all => deliver(mut all, event.view_of()) }
+            size = Page.next(0)
+        }
+    }
+}
+
+priv fn release(move socket: Socket) {
+    let Socket { id: _, pipe, open: _ } = move socket
+    pipe.release()
+}
+
+priv fn release_sockets(move sockets: std.sync.Mutex<Vec<Socket>>) {
+    sockets.into_inner().drain_with { move socket => release(move socket) }
+}
+
+/// Hands the queued messages to the page and closes the sockets whose connection is gone; `true`
+/// if a message was sent.
+priv fn flush(mut all: Vec<Socket>) -> bool needs { Page } {
+    let sent = false
+    let i: u64 = 0
+    while i < all.len() {
+        if all[i].open {
+            while all[i].pipe.take() is .Some(message) {
+                match message {
+                    .Text(text) => { Page.send(all[i].id, 0, text); sent = true }
+                    .Binary(data) => { Page.send(all[i].id, 1, data.view_of()); sent = true }
+                    // Closing the socket sends the frame; a page sends no pings.
+                    .Close(_) | .Ping(_) | .Pong(_) => {}
+                }
+            }
+        }
+        if all[i].pipe.is_released() {
+            Page.close(all[i].id)
+            match move try all.swap_remove(i) {
+                .Ok(gone) => release(move gone)
+                .Err(_) => break
+            }
+        } else {
+            i += 1
+        }
+    }
+    sent
+}
+
+/// Hands one event of the page to its connection.
+priv fn deliver(mut all: Vec<Socket>, event: [u8]) {
+    let id = event[0].to_u32() | (event[1].to_u32() << 8) | (event[2].to_u32() << 16) | (event[3].to_u32() << 24)
+    for i in 0..all.len() {
+        if all[i].id != id { continue }
+        match event[4] {
+            1 => match move try std.text.from_utf8_slice(event[5..]) {
+                .Ok(text) => all[i].pipe.deliver(.Text(text.clone()))
+                .Err(_) => all[i].pipe.end(.InvalidUtf8)
+            }
+            2 => all[i].pipe.deliver(.Binary(std.slice.to_vec(event[5..])))
+            3 => {
+                all[i].open = true
+                all[i].pipe.connected()
+            }
+            4 => all[i].pipe.end(.Closed)
+            _ => all[i].pipe.end(.Reset)
+        }
+        return
+    }
+}

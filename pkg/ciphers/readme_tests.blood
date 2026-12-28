@@ -1,0 +1,16 @@
+/// The code of README.md.
+namespace ciphers.readme
+
+priv fn example() fails { std.crypto.AeadSealError, std.crypto.AeadOpenError } {
+    let key: [u8; 32] = [1; 32]
+    let nonce: [u8; 24] = [2; 24]
+    let sealed = std.bytes.Bytes.new()
+    ciphers.xchacha20_poly1305_seal(key, nonce, b"header", b"secret", mut sealed)?
+    let opened = std.bytes.Bytes.new()
+    ciphers.xchacha20_poly1305_open(key, nonce, b"header", sealed.view_of(), mut opened)?
+    assert opened.view_of() == std.bytes.of_str("secret")
+}
+
+test "the README example" {
+    example()?
+}

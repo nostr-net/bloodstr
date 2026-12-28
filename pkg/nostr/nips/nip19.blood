@@ -1,0 +1,274 @@
+/// NIP-19: bech32-encoded entities.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/19.md>
+namespace nostr.nip19
+
+/// TLV record types.
+priv const SPECIAL: u8 = 0
+priv const RELAY: u8 = 1
+priv const AUTHOR: u8 = 2
+priv const KIND: u8 = 3
+
+/// A public key with relays where its user can be found (`nprofile`).
+@derive(Eq, Hash, Show)
+pub struct Profile {
+    pub pubkey: nostr.PublicKey
+    pub relays: Vec<nostr.RelayUrl> = []
+}
+
+/// An event ID with hints on where to find the event (`nevent`).
+@derive(Eq, Hash, Show)
+pub struct Event {
+    pub id: nostr.EventId
+    pub author: Option<nostr.PublicKey> = .None
+    pub kind: Option<nostr.Kind> = .None
+    pub relays: Vec<nostr.RelayUrl> = []
+}
+
+/// An event address with relays where the event can be found (`naddr`).
+@derive(Eq, Hash, Show)
+pub struct Address {
+    pub address: nostr.Address
+    pub relays: Vec<nostr.RelayUrl> = []
+}
+
+/// Any entity except secrets: decode an `nsec` with `nostr.Keys.from_bech32`.
+@derive(Eq, Hash, Show)
+pub enum Entity {
+    /// `npub`
+    PublicKey(nostr.PublicKey)
+    /// `nprofile`
+    Profile(Profile)
+    /// `note`
+    EventId(nostr.EventId)
+    /// `nevent`
+    Event(Event)
+    /// `naddr`
+    Address(Address)
+}
+
+/// Decodes any entity by its prefix.
+pub fn decode(text: str) -> Entity fails { nostr.Error } {
+    let decoded = read_bech32(text)?
+    // Prefixes are matched as written, so an all-uppercase string is refused here.
+    if decoded.uppercase { fail nostr.Error.WrongPrefix { prefix: text_prefix(text) } }
+    match decoded.hrp {
+        "npub" => .PublicKey(nostr.PublicKey.from_bytes(decoded.data)?)
+        "nprofile" => .Profile(read_profile(decoded.data)?)
+        "note" => .EventId(nostr.EventId.from_bytes(decoded.data)?)
+        "nevent" => .Event(read_event(decoded.data)?)
+        "naddr" => .Address(read_address(decoded.data)?)
+        _ => fail nostr.Error.WrongPrefix { prefix: decoded.hrp.clone() }
+    }
+}
+
+pub fn encode(entity: Entity) -> str fails { nostr.Error } {
+    match entity {
+        .PublicKey(key) => key.to_bech32()
+        .Profile(profile) => profile.to_bech32()?
+        .EventId(id) => id.to_bech32()
+        .Event(event) => event.to_bech32()?
+        .Address(address) => address.to_bech32()?
+    }
+}
+
+pub fn Profile.from_bech32(text: str) -> Profile fails { nostr.Error } { read_profile(decode_as(text, "nprofile")?)? }
+
+pub fn Profile.to_bech32(p: Profile) -> str fails { nostr.Error } {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, p.pubkey.bytes)?
+    push_relays(mut out, p.relays)?
+    write_bech32("nprofile", out)?
+}
+
+/// The ID, author and kind of an event.
+pub fn Event.from_event(e: nostr.Event) -> Event { Event { id: e.id, author: .Some(e.pubkey), kind: .Some(e.kind) } }
+
+pub fn Event.from_bech32(text: str) -> Event fails { nostr.Error } { read_event(decode_as(text, "nevent")?)? }
+
+pub fn Event.to_bech32(e: Event) -> str fails { nostr.Error } {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, e.id.bytes)?
+    push_relays(mut out, e.relays)?
+    if e.author is .Some(author) { push_tlv(mut out, AUTHOR, author.bytes)? }
+    if e.kind is .Some(kind) { push_kind(mut out, kind)? }
+    write_bech32("nevent", out)?
+}
+
+pub fn Address.from_bech32(text: str) -> Address fails { nostr.Error } { read_address(decode_as(text, "naddr")?)? }
+
+pub fn Address.to_bech32(a: Address) -> str fails { nostr.Error } { encode_address(a.address, a.relays)? }
+
+/// Accepts `npub` and `nprofile`.
+pub fn nostr.PublicKey.from_bech32(text: str) -> nostr.PublicKey fails { nostr.Error } {
+    let decoded = read_bech32(text)?
+    match decoded.hrp {
+        "npub" => nostr.PublicKey.from_bytes(decoded.data)?
+        "nprofile" => read_profile(decoded.data)?.pubkey
+        _ => fail nostr.Error.WrongPrefix { prefix: decoded.hrp.clone() }
+    }
+}
+
+/// The `npub` form.
+pub fn nostr.PublicKey.to_bech32(key: nostr.PublicKey) -> str { encode_32("npub", key.bytes) }
+
+/// Accepts `note` and `nevent`.
+pub fn nostr.EventId.from_bech32(text: str) -> nostr.EventId fails { nostr.Error } {
+    let decoded = read_bech32(text)?
+    match decoded.hrp {
+        "note" => nostr.EventId.from_bytes(decoded.data)?
+        "nevent" => read_event(decoded.data)?.id
+        _ => fail nostr.Error.WrongPrefix { prefix: decoded.hrp.clone() }
+    }
+}
+
+/// The `note` form.
+pub fn nostr.EventId.to_bech32(id: nostr.EventId) -> str { encode_32("note", id.bytes) }
+
+/// Decodes an `naddr`, dropping its relays.
+pub fn nostr.Address.from_bech32(text: str) -> nostr.Address fails { nostr.Error } {
+    let full = Address.from_bech32(text)?
+    move full.address
+}
+
+/// The `naddr` form without relays.
+pub fn nostr.Address.to_bech32(a: nostr.Address) -> str fails { nostr.Error } { encode_address(a, [])? }
+
+/// Decodes an `nsec`.
+pub fn nostr.Keys.from_bech32(text: str) -> nostr.Keys fails { nostr.Error } {
+    let data = decode_as(text, "nsec")?
+    nostr.Keys.from_secret(mut data.items.slice_mut(0, data.len()))?
+}
+
+/// The `nsec` text, which gives away the secret key.
+pub fn nostr.Keys.to_bech32(k: nostr.Keys) -> std.crypto.Secret<Vec<u8>> {
+    // 32 bytes are far below the length limit of bech32.
+    let text = bech32.encode("nsec", k.expose_secret()) ?? ""
+    let secret = std.crypto.Secret.new(std.bytes.of_str(text))
+    std.text.zeroize(mut text)
+    secret
+}
+
+priv fn read_bech32(text: str) -> bech32.Decoded fails { nostr.Error } {
+    bech32.decode(text) catch { e => fail nostr.Error.Bech32 { cause: e } }
+}
+
+/// The data of a bech32 string with the prefix `prefix`.
+priv fn decode_as(text: str, prefix: str) -> Vec<u8> fails { nostr.Error } {
+    let decoded = read_bech32(text)?
+    if decoded.hrp != prefix { fail nostr.Error.WrongPrefix { prefix: decoded.hrp.clone() } }
+    move decoded.data
+}
+
+priv fn write_bech32(prefix: str, data: [u8]) -> str fails { nostr.Error } {
+    bech32.encode(prefix, data) catch { e => fail nostr.Error.Bech32 { cause: e } }
+}
+
+/// Encodes the 32 bytes of a key or ID, which always fit.
+priv fn encode_32(prefix: str, data: [u8]) -> str { bech32.encode(prefix, data) ?? "" }
+
+/// What precedes the last `1`.
+priv fn text_prefix(text: str) -> str {
+    let at = text.len()
+    while at > 0 && text.byte(at - 1) != '1' { at -= 1 }
+    if at == 0 { return "" }
+    let prefix: view str = text[..at - 1]
+    prefix.to_owned()
+}
+
+priv fn push_tlv(mut out: Vec<u8>, kind: u8, value: [u8]) fails { nostr.Error } {
+    if value.len() > 255 { fail nostr.Error.TlvTooLong { len: value.len() } }
+    out.push(kind)
+    out.push(value.len().to_u8())
+    out.push_bytes(value)
+}
+
+priv fn push_relays(mut out: Vec<u8>, relays: [nostr.RelayUrl]) fails { nostr.Error } {
+    for relay in relays { push_tlv(mut out, RELAY, relay.as_str())? }
+}
+
+priv fn push_kind(mut out: Vec<u8>, kind: nostr.Kind) fails { nostr.Error } {
+    let number = kind.to_u16()
+    push_tlv(mut out, KIND, [0, 0, (number >> 8).to_u8(), number.to_u8()])?
+}
+
+/// Reads the next type-length-value record of `data`, or `.None` at the end.
+priv fn next_tlv(data: [u8], mut at: u64) -> Option<(u8, [u8])> from { data } fails { nostr.Error } {
+    if at == data.len() { return .None }
+    if data.len() - at < 2 { fail nostr.Error.InvalidTlv }
+    let kind = data[at]
+    let from = at + 2
+    let to = from + data[at + 1].to_u64()
+    if to > data.len() { fail nostr.Error.InvalidTlv }
+    at = to
+    .Some((kind, data[from..to]))
+}
+
+priv fn read_kind(value: [u8]) -> nostr.Kind fails { nostr.Error } {
+    if value.len() != 4 { fail nostr.Error.InvalidTlv }
+    let number = std.bytes.load_u32_be(value, 0)
+    if number > 65535 { fail nostr.Error.InvalidTlv }
+    nostr.Kind.from_u16(number.to_u16())
+}
+
+/// Appends the relay in `value`; an invalid one is ignored, as NIP-19 asks of hints.
+priv fn read_relay(value: [u8], mut relays: Vec<nostr.RelayUrl>) {
+    let relay = try nostr.RelayUrl.parse(std.text.from_utf8_lossy(value))
+    if move relay is .Ok(url) { relays.push(url) }
+}
+
+priv fn read_profile(data: [u8]) -> Profile fails { nostr.Error } {
+    let pubkey: Option<nostr.PublicKey> = .None
+    let relays: Vec<nostr.RelayUrl> = []
+    let at: u64 = 0
+    while next_tlv(data, mut at)? is .Some((kind, value)) {
+        if kind == SPECIAL && pubkey.is_none() { pubkey = .Some(nostr.PublicKey.from_bytes(value)?) }
+        if kind == RELAY { read_relay(value, mut relays) }
+    }
+    let .Some(pubkey) = pubkey else { fail nostr.Error.MissingTlv { kind: SPECIAL } }
+    Profile { pubkey, relays }
+}
+
+priv fn read_event(data: [u8]) -> Event fails { nostr.Error } {
+    let id: Option<nostr.EventId> = .None
+    let author: Option<nostr.PublicKey> = .None
+    let kind: Option<nostr.Kind> = .None
+    let relays: Vec<nostr.RelayUrl> = []
+    let at: u64 = 0
+    while next_tlv(data, mut at)? is .Some((record, value)) {
+        if record == SPECIAL && id.is_none() { id = .Some(nostr.EventId.from_bytes(value)?) }
+        // The author is optional, so an invalid one is dropped instead of refused.
+        if record == AUTHOR && author.is_none() { author = (try nostr.PublicKey.from_bytes(value)).ok() }
+        if record == RELAY { read_relay(value, mut relays) }
+        if record == KIND && kind.is_none() { kind = .Some(read_kind(value)?) }
+    }
+    let .Some(id) = id else { fail nostr.Error.MissingTlv { kind: SPECIAL } }
+    Event { id, author, kind, relays }
+}
+
+priv fn encode_address(a: nostr.Address, relays: [nostr.RelayUrl]) -> str fails { nostr.Error } {
+    let out: Vec<u8> = []
+    push_tlv(mut out, SPECIAL, a.identifier)?
+    push_relays(mut out, relays)?
+    push_tlv(mut out, AUTHOR, a.pubkey.bytes)?
+    push_kind(mut out, a.kind)?
+    write_bech32("naddr", out)?
+}
+
+priv fn read_address(data: [u8]) -> Address fails { nostr.Error } {
+    let identifier: Option<str> = .None
+    let pubkey: Option<nostr.PublicKey> = .None
+    let kind: Option<nostr.Kind> = .None
+    let relays: Vec<nostr.RelayUrl> = []
+    let at: u64 = 0
+    while next_tlv(data, mut at)? is .Some((record, value)) {
+        if record == SPECIAL && identifier.is_none() { identifier = .Some(std.text.from_utf8_lossy(value)) }
+        if record == RELAY { read_relay(value, mut relays) }
+        if record == AUTHOR && pubkey.is_none() { pubkey = .Some(nostr.PublicKey.from_bytes(value)?) }
+        if record == KIND && kind.is_none() { kind = .Some(read_kind(value)?) }
+    }
+    let .Some(kind) = kind else { fail nostr.Error.MissingTlv { kind: KIND } }
+    let .Some(pubkey) = pubkey else { fail nostr.Error.MissingTlv { kind: AUTHOR } }
+    let .Some(identifier) = identifier else { fail nostr.Error.MissingTlv { kind: SPECIAL } }
+    Address { address: nostr.Address { kind, pubkey, identifier }, relays }
+}

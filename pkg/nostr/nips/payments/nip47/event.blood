@@ -1,0 +1,177 @@
+/// NIP-47: Nostr Wallet Connect. A client holds a [[Uri]], signs a [[Request]] and reads the
+/// [[Response]]; a wallet parses the request and signs the response.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/47.md>
+namespace nostr.nip47
+
+/// The info event (kind 13194) by which a wallet says what it supports. A client takes it only
+/// from the wallet of its connection.
+@derive(Eq, Show)
+pub struct InfoEvent {
+    pub methods: Vec<Method>
+    /// The `encryption` tag. A wallet without one only knows NIP-04.
+    pub encryption: Vec<nostr.Cipher> = [.Nip04]
+    /// The `notifications` tag.
+    pub notifications: Vec<str> = []
+    /// The `extensions` tag.
+    pub extensions: Vec<str> = []
+}
+
+priv fn cipher_name(c: nostr.Cipher) -> view str {
+    match c { .Nip04 => "nip04", .Nip44 => "nip44_v2" }
+}
+
+priv fn cipher_named(name: str) -> Option<nostr.Cipher> {
+    match name { "nip04" => .Some(.Nip04), "nip44_v2" => .Some(.Nip44), _ => .None }
+}
+
+priv fn words(event: nostr.Event, tag: str) -> Vec<str> {
+    std.text.split_whitespace(event.tags.value(tag) ?? "")
+}
+
+pub fn InfoEvent.parse(event: nostr.Event) -> InfoEvent fails { nostr.Error } {
+    if event.kind != .WalletConnectInfo { fail .WrongKind { expected: .WalletConnectInfo, found: event.kind } }
+    let methods: Vec<Method> = []
+    for name in std.text.split_whitespace(event.content) { methods.push(Method.parse(name)) }
+    let encryption: Vec<nostr.Cipher> = if event.tags.value("encryption") is .Some(_) { [] } else { [.Nip04] }
+    for name in words(event, "encryption") {
+        if cipher_named(name) is .Some(cipher) { encryption.push(cipher) }
+    }
+    InfoEvent {
+        methods: move methods,
+        encryption: move encryption,
+        notifications: words(event, "notifications"),
+        extensions: words(event, "extensions"),
+    }
+}
+
+priv fn push_words(mut tags: nostr.Tags, name: str, words: Vec<str>) {
+    if !words.is_empty() { tags.push_row([name, std.text.join(words, " ")]) }
+}
+
+pub fn InfoEvent.to_draft(x: InfoEvent) -> nostr.Draft {
+    let methods: Vec<str> = []
+    for method in x.methods { methods.push(method.as_str().to_owned()) }
+    let ciphers: Vec<str> = []
+    // Newest first, the order wallets write.
+    for cipher in [nostr.Cipher.Nip44, nostr.Cipher.Nip04] {
+        if x.encryption.contains(cipher) { ciphers.push(cipher_name(cipher).to_owned()) }
+    }
+    let tags = nostr.Tags.new()
+    push_words(mut tags, "encryption", ciphers)
+    push_words(mut tags, "notifications", x.notifications)
+    push_words(mut tags, "extensions", x.extensions)
+    nostr.Draft { kind: .WalletConnectInfo, content: std.text.join(methods, " "), tags: move tags }
+}
+
+/// The cipher a client should use: NIP-44 where the wallet knows it. `.None`: none in common.
+pub fn InfoEvent.cipher(x: InfoEvent) -> Option<nostr.Cipher> {
+    if x.encryption.contains(.Nip44) { return .Some(.Nip44) }
+    if x.encryption.contains(.Nip04) { .Some(.Nip04) } else { .None }
+}
+
+priv fn encrypt(keys: nostr.Keys, peer: nostr.PublicKey, plaintext: str, cipher: nostr.Cipher) -> str
+    needs { std.sys.Random }
+    fails { Error } {
+    match cipher {
+        .Nip04 => nostr.nip04.encrypt(keys, peer, plaintext) catch { e => fail Error.Nip04 { cause: e } }
+        .Nip44 => nostr.nip44.encrypt(keys, peer, plaintext) catch { e => fail Error.Nip44 { cause: e } }
+    }
+}
+
+/// The content of a verified event of `kind`, decrypted with its author as the peer.
+priv fn open(keys: nostr.Keys, event: nostr.Event, kind: nostr.Kind, cipher: nostr.Cipher) -> str fails { nostr.Error, Error } {
+    if event.kind != kind { fail nostr.Error.WrongKind { expected: kind, found: event.kind } }
+    event.verify()?
+    match cipher {
+        .Nip04 => nostr.nip04.decrypt(keys, event.pubkey, event.content) catch { e => fail Error.Nip04 { cause: e } }
+        .Nip44 => nostr.nip44.decrypt(keys, event.pubkey, event.content) catch { e => fail Error.Nip44 { cause: e } }
+    }
+}
+
+/// How long after it is made a request may still be carried out, in seconds.
+priv const REQUEST_LIFETIME_SECS: u64 = 300
+
+/// The request event for the wallet of `uri`, signed with its secret. It names NIP-44 in an
+/// `encryption` tag; no tag means NIP-04.
+pub fn Request.sign(r: Request, uri: Uri, cipher: nostr.Cipher) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, Error } {
+    let tags = nostr.Tags.new()
+    tags.push(uri.wallet)
+    if cipher == .Nip44 { tags.push_row(["encryption", cipher_name(cipher)]) }
+    let now = nostr.Timestamp.now()
+    // NIP-40: a wallet that sees the request later must not carry it out.
+    let until: str = "${now.secs + REQUEST_LIFETIME_SECS}"
+    tags.push_row(["expiration", until])
+    let content = encrypt(uri.secret, uri.wallet, std.json.encode(r), cipher)?
+    nostr.Draft { kind: .WalletConnectRequest, content: move content, tags: move tags, created_at: .Some(now) }.sign(uri.secret)?
+}
+
+/// The cipher of a request event, which its response uses too.
+pub fn Request.cipher(event: nostr.Event) -> nostr.Cipher fails { Error } {
+    let .Some(name) = event.tags.value("encryption") else { return .Nip04 }
+    let .Some(cipher) = cipher_named(name) else { fail .UnsupportedEncryption { scheme: name.to_owned() } }
+    cipher
+}
+
+/// For the wallet: the command of a request event addressed to `wallet`. Whether its author may
+/// give it, and whether it has expired ([[nostr.Event.is_expired]]), is for the caller to decide.
+pub fn Request.parse(wallet: nostr.Keys, event: nostr.Event) -> Request fails { nostr.Error, Error, std.json.Bad } {
+    let text = open(wallet, event, .WalletConnectRequest, Request.cipher(event)?)?
+    let envelope = std.json.decode<RequestEnvelope>(text)?
+    let .Some(request) = request_of(envelope)? else {
+        fail Error.UnsupportedMethod { method: envelope.method.as_str().to_owned() }
+    }
+    request
+}
+
+/// The response event of the wallet to the request event `request`, encrypted as that one was.
+pub fn Response.sign<T: std.Json>(r: Response<T>, wallet: nostr.Keys, request: nostr.Event) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, Error } {
+    let tags = nostr.Tags.new()
+    tags.push(request.pubkey)
+    tags.push(request.id)
+    let content = encrypt(wallet, request.pubkey, std.json.encode(r), Request.cipher(request)?)?
+    nostr.Draft { kind: .WalletConnectResponse, content: move content, tags: move tags }.sign(wallet)?
+}
+
+/// Verifies and decrypts a response event of the wallet of `uri`. `cipher` is that of the request.
+/// [[Response.into_result]] gives the result.
+pub fn Response.parse<T: std.Json>(uri: Uri, event: nostr.Event, cipher: nostr.Cipher) -> Response<T>
+    fails { nostr.Error, Error, std.json.Bad } {
+    // The author comes first: the shared key authenticates whoever is supplied as the peer.
+    if event.pubkey != uri.wallet { fail Error.WrongAuthor }
+    std.json.decode<Response<T>>(open(uri.secret, event, .WalletConnectResponse, cipher)?)?
+}
+
+priv fn notification_kind(cipher: nostr.Cipher) -> nostr.Kind {
+    match cipher { .Nip04 => .WalletConnectNotification, .Nip44 => .WalletConnectNotificationNip44V2 }
+}
+
+/// The notification event of the wallet for the client `client`.
+pub fn Notification.sign(n: Notification, wallet: nostr.Keys, client: nostr.PublicKey, cipher: nostr.Cipher) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error, Error } {
+    let tags = nostr.Tags.new()
+    tags.push(client)
+    let content = encrypt(wallet, client, std.json.encode(n), cipher)?
+    nostr.Draft { kind: notification_kind(cipher), content: move content, tags: move tags }.sign(wallet)?
+}
+
+/// Verifies and decrypts a notification event of the wallet of `uri`. Its kind tells the cipher.
+pub fn Notification.parse(uri: Uri, event: nostr.Event) -> Notification fails { nostr.Error, Error, std.json.Bad } {
+    if event.pubkey != uri.wallet { fail Error.WrongAuthor }
+    let cipher: nostr.Cipher = if event.kind == .WalletConnectNotification { .Nip04 } else { .Nip44 }
+    match move std.json.decode<Notification>(open(uri.secret, event, notification_kind(cipher), cipher)?)? {
+        .PaymentReceived { notification } => .PaymentReceived { notification: tidied(move notification) }
+        .PaymentSent { notification } => .PaymentSent { notification: tidied(move notification) }
+        .HoldInvoiceAccepted { notification } => .HoldInvoiceAccepted { notification: tidied(move notification) }
+    }
+}
+
+priv fn tidied(move t: Transaction) -> Transaction {
+    Answer.drop_blanks(mut t)
+    t
+}

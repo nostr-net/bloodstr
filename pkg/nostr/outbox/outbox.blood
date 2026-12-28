@@ -1,0 +1,166 @@
+/// The outbox model: which relays to use for which public key (NIP-65, NIP-17).
+namespace nostr
+
+/// Learns relay lists and hints from events and answers which relays to use. Every operation may
+/// be called from several tasks at once.
+pub shareable service Outbox default Outbox.None {
+    /// `false` when nothing is kept, so that relays have to be chosen by hand.
+    fn is_enabled() -> bool
+    /// Learns from a verified event and the relay it came from.
+    fn learn(event: Event, relay: Option<RelayUrl>) fails { Outbox.Error }
+    fn freshness(public_key: PublicKey, list: Outbox.List) -> Outbox.Freshness fails { Outbox.Error }
+    /// Records that the list was looked for just now, whether or not one was found.
+    fn mark_checked(public_key: PublicKey, list: Outbox.List) fails { Outbox.Error }
+    /// At most `limit` keys whose list is stale, the longest unchecked first.
+    fn stale(list: Outbox.List, limit: u64) -> Vec<PublicKey> fails { Outbox.Error }
+    /// The best relays of a key for a selection, without duplicates.
+    fn relays(public_key: PublicKey, selection: Outbox.Selection) -> Vec<RelayUrl> fails { Outbox.Error }
+}
+
+/// A list in which a key names its relays.
+@derive(Copy, Eq, Ord, Show)
+pub enum Outbox.List {
+    /// The NIP-65 list of relays to read from and write to.
+    ReadWrite
+    /// The NIP-17 list of relays that receive private messages.
+    PrivateMessages
+}
+
+/// The kind of the event that carries the list.
+pub fn Outbox.List.kind(l: Outbox.List) -> Kind {
+    match l { .ReadWrite => .RelayList, .PrivateMessages => .InboxRelays }
+}
+
+/// How current what is stored of a key's list is.
+@derive(Copy, Eq, Show)
+pub enum Outbox.Freshness {
+    /// The list was never looked for. Relays learned from events may be known.
+    Unchecked
+    Fresh
+    /// Checked longer ago than the outbox keeps a check.
+    Stale
+}
+
+/// How many relays to take from each source. The answers are concatenated in the order of the
+/// fields; within a source the relays that delivered most events come first.
+@derive(Copy)
+pub struct Outbox.Selection {
+    /// Relays the key reads from (NIP-65), where events mentioning it go.
+    pub read: u64 = 0
+    /// Relays the key writes to (NIP-65), where its events are.
+    pub write: u64 = 0
+    /// Relays that receive the key's private messages (NIP-17).
+    pub private_messages: u64 = 0
+    /// Relays other people's tags named for the key.
+    pub hints: u64 = 0
+    /// Relays that delivered events of the key.
+    pub delivered: u64 = 0
+    pub allowed: Outbox.Allowed = Outbox.Allowed {}
+}
+
+/// Which kinds of address may be picked.
+@derive(Copy, Eq, Show)
+pub struct Outbox.Allowed {
+    /// Tor onion services.
+    pub onion: bool = true
+    /// Addresses in local networks.
+    pub local: bool = false
+    /// Relays without TLS.
+    pub plaintext: bool = false
+}
+
+pub fn Outbox.Allowed.permits(a: Outbox.Allowed, url: RelayUrl) -> bool {
+    (a.onion || !url.is_onion()) && (a.local || !url.is_local_addr()) && (a.plaintext || url.is_secure())
+}
+
+/// The failure of an outbox backend.
+@derive(Eq)
+pub struct Outbox.Error {
+    pub kind: Outbox.Error.Kind
+    /// The message of the engine or file system underneath, if there is one.
+    pub detail: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Outbox.Error.Kind {
+    /// The engine or the file system refused.
+    Backend
+    /// Stored data cannot be read back.
+    Corrupt
+    /// The data was written by a newer version.
+    NewerSchema
+}
+
+impl Show for Outbox.Error {
+    fn show(x: Outbox.Error, mut s: str) {
+        s.push(match x.kind {
+            .Backend => "the outbox store failed"
+            .Corrupt => "stored outbox data is corrupt"
+            .NewerSchema => "the outbox store was written by a newer version"
+        })
+        if !x.detail.is_empty() {
+            s.push(": ")
+            s.push(x.detail)
+        }
+    }
+}
+
+/// Why a relay is associated with a key.
+@derive(Copy, Eq, Ord, Show)
+pub enum Outbox.Source { Read, Write, PrivateMessages, Hint, Delivered }
+
+/// What one event says about relays, so that every backend reads events the same way.
+///
+/// A backend applies a list by removing the sources it carries from all stored relays of the
+/// author and adding `listed`, unless it stored a newer list. Each entry of `seen` adds its
+/// source and counts one event for that relay.
+pub struct Outbox.Facts {
+    /// The list of the event's author that the event is.
+    pub list: Option<Outbox.List> = .None
+    /// The relays of that list.
+    pub listed: Vec<(RelayUrl, Outbox.Source)> = []
+    /// Hints in `p` tags, and the relay that delivered the event.
+    pub seen: Vec<(PublicKey, RelayUrl, Outbox.Source)> = []
+}
+
+pub fn Outbox.Facts.from_event(event: Event, relay: Option<RelayUrl>) -> Outbox.Facts {
+    let facts = Outbox.Facts {}
+    match event.kind {
+        .RelayList => {
+            facts.list = .Some(.ReadWrite)
+            if (try nostr.nip65.RelayList.parse(event)) is .Ok(list) {
+                for entry in list.relays {
+                    if entry.usage.reads() { facts.listed.push((entry.url.clone(), .Read)) }
+                    if entry.usage.writes() { facts.listed.push((entry.url.clone(), .Write)) }
+                }
+            }
+        }
+        .InboxRelays => {
+            facts.list = .Some(.PrivateMessages)
+            if (try nostr.nip17.InboxRelays.parse(event)) is .Ok(list) {
+                for url in list.relays { facts.listed.push((url.clone(), .PrivateMessages)) }
+            }
+        }
+        _ => {
+            for i in 0..event.tags.len() {
+                let tag = event.tags.at(i)
+                if tag.name() != "p" { continue }
+                if (try tag.public_key(1)) is .Ok(public_key) && (try tag.relay_url(2)) is .Ok(url) {
+                    facts.seen.push((public_key, url.clone(), .Hint))
+                }
+            }
+        }
+    }
+    if relay is .Some(url) { facts.seen.push((event.pubkey, url.clone(), .Delivered)) }
+    facts
+}
+
+/// No outbox model: nothing is kept and no relay is known.
+pub layer Outbox.None: Outbox {
+    fn is_enabled() -> bool { false }
+    fn learn(_event: Event, _relay: Option<RelayUrl>) {}
+    fn freshness(_public_key: PublicKey, _list: Outbox.List) -> Outbox.Freshness { .Fresh }
+    fn mark_checked(_public_key: PublicKey, _list: Outbox.List) {}
+    fn stale(_list: Outbox.List, _limit: u64) -> Vec<PublicKey> { [] }
+    fn relays(_public_key: PublicKey, _selection: Outbox.Selection) -> Vec<RelayUrl> { [] }
+}

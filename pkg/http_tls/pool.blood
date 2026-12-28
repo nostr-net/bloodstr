@@ -1,0 +1,272 @@
+/// What the requests of one [[Live]] share: idle connections, the origins that need TLS 1.2 and
+/// the open response bodies.
+namespace http_tls
+
+/// How long an unused connection stays in the pool.
+priv const IDLE_NS: u64 = 90_000_000_000
+priv const IDLE_PER_ORIGIN: u64 = 32
+priv const IDLE_TOTAL: u64 = 128
+/// Origins remembered as TLS 1.2 only; the oldest is forgotten first.
+priv const REMEMBER_MAX: u64 = 1024
+
+priv struct Idle {
+    origin: str
+    /// A `std.hot` box holding the `Wire`.
+    raw: u64
+    since: u64
+}
+
+/// What the requests of one `Transport` share.
+priv struct State {
+    /// The trust anchors, `.None` until the system's are first needed.
+    roots: Option<std.sync.Shared<tls.TrustStore>>
+    /// Oldest first.
+    idle: Vec<Idle>
+    /// Origins that could not speak TLS 1.3.
+    old: Vec<str>
+    /// The boxes of open response bodies.
+    bodies: Vec<u64>
+}
+
+priv fn new_state(move roots: Option<tls.TrustStore>) -> std.sync.Mutex<State> {
+    let shared: Option<std.sync.Shared<tls.TrustStore>> = match move roots {
+        .Some(store) => .Some(std.sync.Shared.new(move store)),
+        .None => .None,
+    }
+    std.sync.Mutex.new(State { roots: shared, idle: [], old: [], bodies: [] })
+}
+
+priv const WIRE_KEY: std.hot.BoxKey<Wire> = std.hot.box_key<Wire>()
+
+priv fn remembers(state: std.sync.Mutex<State>, origin: str) -> bool {
+    std.sync.Mutex.with(state, |mut s: State| -> bool { s.old.contains(origin) })
+}
+
+priv fn remember(state: std.sync.Mutex<State>, origin: str) {
+    std.sync.Mutex.with(state, |mut s: State| {
+        if s.old.contains(origin) { return }
+        if s.old.len() == REMEMBER_MAX { drop_at(mut s.old, 0) }
+        s.old.push(origin.clone())
+    })
+}
+
+priv fn forget(state: std.sync.Mutex<State>, origin: str) {
+    std.sync.Mutex.with(state, |mut s: State| { s.old.retain { o => o != origin } })
+}
+
+priv fn unbox_wire(raw: u64) -> Option<Wire> needs { std.sys.Net, std.sys.Poll } {
+    let .Claimed(ticket) = std.hot.try_box_ticket<Wire>(raw, WIRE_KEY) else { return .None }
+    let (lease, wire) = std.hot.box_open<Wire>(move ticket)
+    std.hot.box_retire_wipe<Wire>(move lease)
+    if quiet(wire) { return .Some(wire) }
+    wire_close(move wire)
+    .None
+}
+
+/// Whether an idle connection has nothing to say: a close or stray bytes make it unusable.
+priv fn quiet(w: Wire) -> bool needs { std.sys.Poll } {
+    match w {
+        Wire.Plain { fd } => !readable_now(fd.borrow())
+        Wire.Tls13 { stream } => stream.buffered_read() == 0 && !readable_now(stream.borrow_fd())
+        Wire.Tls12 { stream } => stream.buffered_read() == 0 && !readable_now(stream.borrow_fd())
+        Wire.Released => false
+    }
+}
+
+priv fn readable_now(fd: std.os.BorrowedFd) -> bool needs { std.sys.Poll } {
+    try {
+        let poller: std.sys.Poller = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut poller) ?? () }
+        std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut poller, mut events, .Some(0))? > 0
+    } catch { std.sys.IoError { .. } => true }
+}
+
+/// Removes `v[i]`, which exists.
+priv fn drop_at<T>(mut v: Vec<T>, i: u64) {
+    try { let _ = v.remove(i)? } catch { std.NotFound { .. } => return }
+}
+
+/// Removes the idle entry at `i`, which exists, and adds its connection to `taken`.
+priv fn take_at(mut s: State, i: u64, mut taken: Vec<u64>) {
+    taken.push(s.idle[i].raw)
+    drop_at(mut s.idle, i)
+}
+
+/// The newest live pooled connection to `origin`, after dropping the ones idle too long.
+priv fn take_idle(state: std.sync.Mutex<State>, origin: str) -> Option<u64> needs { std.sys.Net } {
+    let now: u64 = std.sync.wait_clock_ns()
+    let expired: Vec<u64> = []
+    let found: Option<u64> = std.sync.Mutex.with(state, |mut s: State| -> Option<u64> {
+        // `since` is stamped outside the lock, so another task's can be a little ahead of `now`.
+        while !s.idle.is_empty() && now.saturating_sub(s.idle[0].since) >= IDLE_NS { take_at(mut s, 0, mut expired) }
+        loop (i: u64 = s.idle.len()) {
+            if i == 0 { break .None }
+            if s.idle[i - 1].origin == origin {
+                let raw: u64 = s.idle[i - 1].raw
+                drop_at(mut s.idle, i - 1)
+                break .Some(raw)
+            }
+            continue(i - 1)
+        }
+    })
+    for raw in expired { close_boxed_wire(raw) }
+    found
+}
+
+priv fn close_boxed_wire(raw: u64) needs { std.sys.Net } {
+    if std.hot.try_box_ticket<Wire>(raw, WIRE_KEY) is .Claimed(ticket) {
+        let (lease, wire) = std.hot.box_open<Wire>(move ticket)
+        std.hot.box_retire_wipe<Wire>(move lease)
+        wire_close(move wire)
+    }
+}
+
+priv fn put_idle(state: std.sync.Mutex<State>, origin: str, move wire: Wire) needs { std.sys.Net } {
+    let raw: u64 = match std.hot.try_box_new_shared_with_key(move wire, WIRE_KEY) {
+        .Ok(raw) => raw
+        .Err(back) => {
+            wire_close(move back)
+            return
+        }
+    }
+    let now: u64 = std.sync.wait_clock_ns()
+    let evicted: Vec<u64> = []
+    std.sync.Mutex.with(state, |mut s: State| {
+        let same: u64 = 0
+        for entry in s.idle { if entry.origin == origin { same += 1 } }
+        if same >= IDLE_PER_ORIGIN {
+            for i in 0..s.idle.len() {
+                if s.idle[i].origin == origin {
+                    take_at(mut s, i, mut evicted)
+                    break
+                }
+            }
+        }
+        if s.idle.len() >= IDLE_TOTAL { take_at(mut s, 0, mut evicted) }
+        s.idle.push(Idle { origin: origin.clone(), raw, since: now })
+    })
+    for old in evicted { close_boxed_wire(old) }
+}
+
+/// Returns the connection to the pool once the whole response is off it.
+priv fn release(state: std.sync.Mutex<State>, mut body: Body) needs { std.sys.Net } {
+    if !body.reusable || !(body.framing is Framing.Done) || !body.rx.is_empty() || body.wire is Wire.Released { return }
+    let wire: Wire = std.mem.replace(mut body.wire, Wire.Released)
+    put_idle(state, body.origin, move wire)
+}
+
+priv const BODY_KEY: std.hot.BoxKey<Body> = std.hot.box_key<Body>()
+
+priv fn store_body(state: std.sync.Mutex<State>, cap: http.BodyMintCap, move body: Body) -> http.BodyHandle
+    needs { std.sys.Net } fails { http.ClientError } {
+    match std.hot.try_box_new_shared_with_key(move body, BODY_KEY) {
+        .Ok(raw) => {
+            std.sync.Mutex.with(state, |mut s: State| { s.bodies.push(raw) })
+            http.BodyHandle.mint(cap, (raw >> 32).to_u32(), (raw & 0xffff_ffff).to_u32())
+        }
+        .Err(back) => {
+            body_close(move back)
+            fail http.invalid_body_handle_error(.Get, "", "too many open response bodies")
+        }
+    }
+}
+
+priv fn forget_body(state: std.sync.Mutex<State>, raw: u64) {
+    std.sync.Mutex.with(state, |mut s: State| { s.bodies.retain { r => r != raw } })
+}
+
+priv fn close_raw(raw: u64) needs { std.sys.Net } {
+    if std.hot.try_box_ticket<Body>(raw, BODY_KEY) is .Claimed(ticket) {
+        let (lease, body) = std.hot.box_open<Body>(move ticket)
+        body_close(move body)
+        std.hot.box_retire_wipe<Body>(move lease)
+    }
+}
+
+priv fn close_all(move state: std.sync.Mutex<State>) needs { std.sys.Net } {
+    let State { roots, idle, bodies, .. } = std.sync.Mutex.into_inner(move state)
+    for raw in bodies { close_raw(raw) }
+    for entry in idle { close_boxed_wire(entry.raw) }
+    if move roots is .Some(shared) { std.sync.Shared.release(move shared) }
+}
+
+priv fn read_chunk(state: std.sync.Mutex<State>, cap: http.BodyMintCap, handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk
+    needs { std.sys.Net, std.sys.Poll } fails { http.ClientError } {
+    let .Some((slot, gen)) = http.BodyHandle.parts(cap, handle) else {
+        fail http.invalid_body_handle_error(.Get, "", "body handle of another client")
+    }
+    let raw: u64 = (slot.to_u64() << 32) | gen.to_u64()
+    let (lease, body) = match std.hot.try_box_ticket<Body>(raw, BODY_KEY) {
+        .Claimed(ticket) => std.hot.box_open<Body>(move ticket)
+        .Busy | .Invalid => fail http.invalid_body_handle_error(.Get, "", "stale or busy body handle")
+    }
+    let method: http.Method = body.method
+    let url: str = body.url.clone()
+    let filled: Body = try {
+        pull(move body)?
+    } catch {
+        e => {
+            std.hot.box_retire_wipe<Body>(move lease)
+            forget_body(state, raw)
+            fail client_error(method, url, move e)
+        }
+    }
+    release(state, mut filled)
+    let n: u64 = if filled.ready.len() < max_bytes { filled.ready.len() } else { max_bytes }
+    let data: Vec<u8> = std.slice.to_vec(filled.ready.view_of()[0..n])
+    filled.ready.consume(n)
+    let done: bool = filled.ready.is_empty() && filled.framing is Framing.Done
+    std.hot.box_restore<Body>(move lease, move filled)
+    http.ClientBodyChunk { data, done }
+}
+
+priv fn open_response(state: std.sync.Mutex<State>, cap: http.BodyMintCap, req: http.ClientRequest) -> http.OpenedResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.ClientError } {
+    let done: Exchange = try {
+        exchange(state, req)?
+    } catch { e => fail client_error(req.method, req.url, move e) }
+    let Exchange { status, headers, body } = done
+    release(state, mut body)
+    http.OpenedResponse.new(status, move headers, store_body(state, cap, move body)?)
+}
+
+/// `open` and the whole body, within the request's `max_response_bytes`.
+priv fn buffered(state: std.sync.Mutex<State>, cap: http.BodyMintCap, req: http.ClientRequest) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(open_response(state, cap, req)?)
+    let out: Vec<u8> = []
+    try {
+        loop {
+            let chunk: http.ClientBodyChunk = read_chunk(state, cap, handle, RECV_BYTES)?
+            if chunk.data.len() > req.max_response_bytes - out.len() {
+                fail http.ClientError.Response {
+                    method: req.method,
+                    url: req.url.clone(),
+                    status,
+                    headers: headers.clone(),
+                    body: [],
+                    kind: .BodyTooLarge { seen: out.len() + chunk.data.len(), max: req.max_response_bytes },
+                }
+            }
+            out.push_bytes(chunk.data.view_of())
+            if chunk.done { break }
+        }
+    } catch {
+        e => {
+            close_handle(state, cap, move handle)
+            fail e
+        }
+    }
+    close_handle(state, cap, move handle)
+    http.ClientResponse { status, headers, body: out, method: req.method, url: req.url.clone() }
+}
+
+priv fn close_handle(state: std.sync.Mutex<State>, cap: http.BodyMintCap, move handle: http.BodyHandle) needs { std.sys.Net } {
+    if http.BodyHandle.unpack(cap, move handle) is .Some((slot, gen)) {
+        let raw: u64 = (slot.to_u64() << 32) | gen.to_u64()
+        close_raw(raw)
+        forget_body(state, raw)
+    }
+}

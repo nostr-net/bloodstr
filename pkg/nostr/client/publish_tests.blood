@@ -1,0 +1,420 @@
+/// Publishing, fetching and counting over the relays of a client.
+namespace nostr.client
+
+
+/// The program of the design: it knows `nostr.Relays` and nothing else.
+priv fn greet(keys: nostr.Keys) needs { nostr.Relays, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Relays.Error } {
+    let note = nostr.Draft { kind: .TextNote, content: "Hello from Blood" }
+    let _ = nostr.Relays.publish(note.sign(keys)?)?
+}
+
+test "the example program publishes to the configured relay" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                provide { Live(client) } { greet(keys)? }
+            }?
+            assert count_frames(net, A, "[\"EVENT\"")? == 1
+        }
+    }
+}
+
+test "the example program runs without a network" {
+    provide { std.sys.Host, nostr.Relays.Memory } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        greet(keys)?
+        let found = nostr.Relays.fetch([kind_filter(.TextNote)])?
+        assert found.len() == 1
+        assert found[0].content == "Hello from Blood"
+    }
+}
+
+test "a receipt names the relays that took the event and those that refused" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, B) { mut r => r.refuse_events = "blocked: not on the list" }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    let event = note(keys, "hi")?
+                    let receipt = nostr.Relays.publish(event)?
+                    assert receipt.id == event.id
+                    assert receipt.accepted == [url(A)?]
+                    assert receipt.refused.len() == 1
+                    assert receipt.refused[0].relay == url(B)?
+                    assert "${receipt.refused[0].refusal}" == "the relay refused: blocked: not on the list"
+                }
+            }?
+        }
+    }
+}
+
+test "an event a relay already has is accepted" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let event = note(keys, "twice")?
+                    assert nostr.Relays.publish(event)?.is_accepted()
+                    assert nostr.Relays.publish(event)?.is_accepted()
+                }
+            }?
+        }
+    }
+}
+
+test "a forged event is refused before it is sent" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                provide { Live(client) } {
+                    let event = note(keys, "original")?
+                    event.content = "forged"
+                    let refused = try nostr.Relays.publish(event)
+                    assert refused is .Err(.InvalidEvent { cause: .IdMismatch })
+                }
+            }?
+            assert frames_of(net, A)?.len() == 0
+        }
+    }
+}
+
+test "publishing goes to the write relays, or to the named ones" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B, "wss://c.example"])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                let _ = client.add_relay(url(B)?, RelayOptions { roles: Roles.READ })?
+                provide { Live(client) } {
+                    let receipt = nostr.Relays.publish(note(keys, "to all")?)?
+                    assert receipt.accepted == [url(A)?]
+                    let targeted = nostr.Relays.publish(note(keys, "to one")?, .Some([url(B)?]))?
+                    assert targeted.accepted == [url(B)?]
+                    // A relay the client does not know is added, without roles.
+                    let other = nostr.Relays.publish(note(keys, "elsewhere")?, .Some([url("wss://c.example")?]))?
+                    assert other.accepted == [url("wss://c.example")?]
+                    assert client.relay(url("wss://c.example")?) is .Some(info) && info.roles == Roles.NONE
+                }
+            }?
+            assert count_frames(net, A, "[\"EVENT\"")? == 1
+            assert count_frames(net, B, "[\"EVENT\"")? == 1
+        }
+    }
+}
+
+test "without any relay there is nothing to ask" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run { client =>
+                provide { Live(client) } {
+                    assert (try nostr.Relays.publish(note(keys, "x")?)) is .Err(.NoRelays)
+                    assert (try nostr.Relays.fetch([kind_filter(.TextNote)])) is .Err(.NoRelays)
+                    assert (try nostr.Relays.count(kind_filter(.TextNote))) is .Err(.NoRelays)
+                    let none: [nostr.RelayUrl; 0] = []
+                    assert (try nostr.Relays.publish(note(keys, "y")?, .Some(none))) is .Err(.NoRelays)
+                }
+            }?
+        }
+    }
+}
+
+test "an event sent while the relay connects arrives once it is connected" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                assert status_of(client, A)? == .Connecting
+                provide { Live(client) } { assert nostr.Relays.publish(note(keys, "early")?)?.is_accepted() }
+                assert status_of(client, A)? == .Connected
+            }?
+            assert count_frames(net, A, "[\"EVENT\"")? == 1
+        }
+    }
+}
+
+test "a relay that does not answer times the publication out" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.silent = true }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A], publish_timeout: .Some(seconds(3))) { client =>
+                provide { Live(client) } {
+                    let started = now()
+                    let receipt = nostr.Relays.publish(note(keys, "x")?)?
+                    assert !receipt.is_accepted()
+                    assert receipt.refused[0].refusal is .TimedOut
+                    assert now() - started >= 3_000_000_000
+                    assert now() - started < 4_000_000_000
+                }
+            }?
+        }
+    }
+}
+
+test "a relay that cannot be reached refuses at once after it failed repeatedly" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.down = true }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            run(relays: [A]) { client =>
+                // Two failed attempts, the second after the backoff.
+                run_for(client, seconds(30))?
+                provide { Live(client) } {
+                    let started = now()
+                    let receipt = nostr.Relays.publish(note(keys, "x")?)?
+                    assert receipt.refused[0].refusal is .Unreachable { .. }
+                    assert now() == started
+                }
+            }?
+        }
+    }
+}
+
+test "fetch merges the answers of the relays, newest first and each event once" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            std.sim.ClockCtrl.advance(2_000_000_000)
+            let second = note(keys, "second")?
+            keep_event(net, A, first)?
+            keep_event(net, B, first)?
+            keep_event(net, B, second)?
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    let found = nostr.Relays.fetch([kind_filter(.TextNote)])?
+                    assert [e.content.clone() for e in found] == ["second", "first"]
+                    let only = nostr.Relays.fetch([kind_filter(.TextNote)], .Some([url(A)?]))?
+                    assert [e.content.clone() for e in only] == ["first"]
+                }
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"CLOSE\"")? == 2
+            }?
+        }
+    }
+}
+
+test "fetch fails when more events arrive than the client takes" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            for i in 0..4 { keep_event(net, A, note(keys, "note $i")?)? }
+            run(relays: [A], max_fetched_events: 3) { client =>
+                provide { Live(client) } {
+                    let found = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert found is .Err(.TooManyEvents { max: 3 })
+                }
+            }?
+        }
+    }
+}
+
+test "fetch keeps what one relay served when another refuses, and fails when all do" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, B) { mut r => r.refuse_requests = "blocked: reads denied" }?
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "here")?)?
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 1
+                    let refused = try nostr.Relays.fetch([kind_filter(.TextNote)], .Some([url(B)?]))
+                    assert refused is .Err(.Failed { failures }) && failures.len() == 1
+                        && "${failures[0].refusal}" == "the relay refused: blocked: reads denied"
+                }
+            }?
+        }
+    }
+}
+
+test "a fetch without answer ends at the fetch timeout" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.hold_eose = true }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A], fetch_timeout: .Some(seconds(4))) { client =>
+                provide { Live(client) } {
+                    let started = now()
+                    let found = try nostr.Relays.fetch([kind_filter(.TextNote)])
+                    assert found is .Err(.Failed { failures }) && failures[0].refusal is .TimedOut
+                    assert now() - started >= 4_000_000_000
+                }
+                run_for(client, seconds(1))?
+                assert count_frames(net, A, "[\"CLOSE\"")? == 1
+            }?
+        }
+    }
+}
+
+test "count answers the largest number any relay reports" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            keep_event(net, A, note(keys, "one")?)?
+            keep_event(net, B, note(keys, "one")?)?
+            keep_event(net, B, note(keys, "two")?)?
+            run(relays: [A, B]) { client =>
+                provide { Live(client) } {
+                    assert nostr.Relays.count(kind_filter(.TextNote))? == 2
+                    assert nostr.Relays.count(kind_filter(.Reaction))? == 0
+                }
+            }?
+        }
+    }
+}
+
+test "a refused count and an unanswered one fail with the reason" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.refuse_requests = "blocked: count rejected" }?
+        script(net, B) { mut r => r.silent = true }?
+        provide { Transport.Fake(net.share()) } {
+            run(fetch_timeout: .Some(seconds(2))) { client =>
+                provide { Live(client) } {
+                    let _ = client.add_relay(url(A)?)?
+                    let refused = try nostr.Relays.count(kind_filter(.TextNote))
+                    assert refused is .Err(.Failed { failures }) && failures[0].refusal is .Rejected { .. }
+                    client.remove_relay(url(A)?)?
+                    let _ = client.add_relay(url(B)?)?
+                    let unanswered = try nostr.Relays.count(kind_filter(.TextNote))
+                    assert unanswered is .Err(.Failed { failures }) && failures[0].refusal is .TimedOut
+                }
+            }?
+        }
+    }
+}
+
+test "a count interrupted by a disconnection fails before its timeout" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        script(net, A) { mut r => r.silent = true }?
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(5))?
+                script(net, A) { mut r => for i in 0..r.links.len() { r.links[i].pipe.end(.Closed) } }?
+                provide { Live(client) } {
+                    let started = now()
+                    let counted = try nostr.Relays.count(kind_filter(.TextNote))
+                    assert counted is .Err(.Failed { failures }) && failures[0].refusal is .ConnectionLost { .. }
+                    assert now() - started < 1_000_000_000
+                }
+            }?
+        }
+    }
+}
+
+test "a fetch that reaches its limit counts each event once" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            keep_event(net, A, first)?
+            let again = frame(.Event { subscription_id: nostr.SubscriptionId.new("SUB"), event: first })
+            let second = frame(.Event { subscription_id: nostr.SubscriptionId.new("SUB"), event: note(keys, "second")? })
+            script(net, A) { mut r =>
+                r.injected.push(again.clone())
+                r.injected.push(again.clone())
+                r.injected.push(second.clone())
+            }?
+            run(relays: [A], max_fetched_events: 2) { client =>
+                provide { Live(client) } { assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 2 }
+            }?
+        }
+    }
+}
+
+test "a subscription no relay can take is refused" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                provide { Live(client) } {
+                    // Nothing runs the relay while subscriptions are only opened.
+                    let open: Vec<nostr.Relays.Subscription> = Vec.new_linear()
+                    let refused = false
+                    while !refused && open.len() <= 5000 {
+                        match move try nostr.Relays.subscribe([kind_filter(.TextNote)]) {
+                            .Ok(sub) => open.push_linear(move sub)
+                            .Err(e) => refused = e is .Failed { .. }
+                        }
+                    }
+                    assert refused && open.len() > 4000
+                    open.drain_with { move sub => sub.close() }
+                    run_for(client, seconds(1))?
+                }
+                // Every subscription that was opened is closed again.
+                assert count_frames(net, A, "[\"REQ\"")? == count_frames(net, A, "[\"CLOSE\"")?
+            }?
+        }
+    }
+}

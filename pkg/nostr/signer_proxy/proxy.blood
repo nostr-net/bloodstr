@@ -1,0 +1,212 @@
+/// Lends the `window.nostr` of a browser extension (NIP-07) to a native program: a local HTTP
+/// server whose page, open in the browser, fetches the signing requests and posts the answers.
+namespace nostr.signer_proxy
+
+/// How long the server sleeps at most before it looks whether it was stopped.
+priv const STOP_POLL_MS: u64 = 25
+
+/// The largest answer of the page accepted.
+priv const MAX_BODY: u64 = 67_108_864
+
+/// Settings of [[run]].
+pub struct Config {
+    /// Keep it on loopback: whoever reaches it and loads the page can use the signer.
+    pub address: std.sys.SocketAddr = std.sys.SocketAddr.localhost(7400)
+    /// How long one request may take, the user's approval included.
+    pub timeout: std.time.Duration = std.time.seconds(30)
+    /// Served at `/` instead of the built-in page. It has to load `/proxy.js`, which shows the
+    /// state in the element with id `nip07-proxy-status` if there is one.
+    pub page: Option<str> = .None
+}
+
+/// Why [[run]] could not serve.
+pub enum Error {
+    Listen { cause: std.sys.IoError }
+    Random { errno: std.os.Errno }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .Listen { cause } => s.push("cannot listen on the proxy address: $cause")
+            .Random { errno } => s.push("no random bytes: $errno")
+        }
+    }
+}
+
+/// The answer to one request.
+priv enum Reply {
+    Result(std.json.Value)
+    Refused(str)
+    Stopped(str)
+}
+
+/// A request waiting for its answer.
+priv linear struct Waiter {
+    id: u64
+    sink: std.sync.Sink<Reply>
+}
+
+priv struct Requests {
+    /// Encoded requests the page has not fetched yet.
+    outgoing: Vec<str>
+    waiting: Vec<Waiter>
+    last_id: u64
+    /// `std.sys.Clock` time at which the page last asked for requests.
+    polled: Option<u64>
+    /// Why nothing is served any more.
+    stopped: Option<str>
+}
+
+/// The running proxy, as the body of [[run]] sees it. Provide [[Signer]] with it.
+pub struct Proxy {
+    priv url: str
+    priv timeout: std.time.Duration
+    priv requests: std.sync.Shared<std.sync.Mutex<Requests>>
+}
+
+priv fn new_proxy(url: str, timeout: std.time.Duration) -> Proxy {
+    Proxy {
+        url: url.clone(),
+        timeout,
+        requests: std.sync.Shared.new_mutex(Requests { outgoing: [], waiting: Vec.new_linear(), last_id: 0, polled: .None, stopped: .None }),
+    }
+}
+
+/// The address of the page to open in the browser.
+pub fn Proxy.url(p: Proxy) -> view str { p.url }
+
+/// Whether a tab has the page open, judged by whether it asked for requests in the last two seconds.
+pub fn Proxy.is_connected(p: Proxy) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match (p.requests.with_mutex { mut r => r.polled }) {
+        .Some(at) => now.saturating_sub(at) < 2_000_000_000
+        .None => false
+    }
+}
+
+/// Runs `body` while the proxy serves the page. Leaving it closes the server and its connections.
+@inline
+pub fn run<R: ?Discard>(move config: Config = .{}, body: Proxy -> R fails E) -> R
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Error, E } {
+    let secret = std.sys.Random.bytes(32) catch { errno => fail Error.Random { errno } }
+    let token = std.enc.hex_str(secret)
+    let listener = std.sys.Net.listen(config.address, std.sys.ListenOptions { backlog: 128 }) catch { cause => fail Error.Listen { cause } }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) catch { cause => fail Error.Listen { cause } }
+    let host = "${config.address.with_port(port)}"
+    let proxy = new_proxy("http://$host", config.timeout)
+    defer release_proxy(move proxy)
+    let page: str = config.page ?? PAGE.clone()
+    scope {
+        let server = fork { serve_until_stopped(listener, proxy, host, token, page) }
+        defer stop_and_join(proxy, move server)
+        body(proxy)?
+    }
+}
+
+priv fn serve_until_stopped(listener: std.os.Fd, proxy: Proxy, host: str, token: str, page: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let router = new_router(proxy, host, token, page.clone())
+    serve(listener, proxy, mut router) catch { cause => stop(proxy, "the signer proxy failed: $cause") }
+}
+
+priv fn serve(listener: std.os.Fd, proxy: Proxy, mut router: Router)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    let sockets = http.SocketTransport { listener: raw }
+    let config = http.Config { max_body: MAX_BODY, max_head: 65536, max_headers: 100 }
+    let reactor = http.Reactor.open(config, raw, 1024)?
+    defer reactor.close_sockets(sockets)
+    let date = http.DateCache.new()
+    let ms = std.sys.Clock.now() / 1_000_000
+    while !(proxy.requests.with_mutex { mut r => r.stopped.is_some() }) && !std.tasks.scope_cancelled() {
+        reactor.wait_capped(ms, STOP_POLL_MS)?
+        let now = date.now()
+        router.now_ns = std.sys.Clock.now()
+        reactor.dispatch_with_sockets(sockets, mut router, now)?
+        ms = now.ms
+    }
+}
+
+priv fn stop_and_join(proxy: Proxy, move server: std.tasks.Task<(), std.tasks.NoError>) needs { std.tasks.Tasks } {
+    stop(proxy, "the signer proxy is shut down")
+    server.join_ok()
+}
+
+/// Ends the server loop and every request that is waiting, and those made later.
+priv fn stop(p: Proxy, reason: str) {
+    p.requests.with_mutex { mut r =>
+        if r.stopped.is_none() { r.stopped = .Some(reason.clone()) }
+        r.outgoing.clear()
+        while r.waiting.len() > 0 {
+            match move try r.waiting.swap_remove(0) {
+                .Ok(waiter) => answer_waiter(move waiter, .Stopped(reason.clone()))
+                .Err(_) => break
+            }
+        }
+    }
+}
+
+priv fn release_proxy(move p: Proxy) {
+    let Proxy { url: _, timeout: _, requests } = move p
+    requests.release_mutex_with { move r =>
+        let Requests { outgoing: _, waiting, last_id: _, polled: _, stopped: _ } = move r
+        waiting.drain_with { move waiter => answer_waiter(move waiter, .Stopped("the signer proxy is shut down")) }
+    }
+}
+
+priv fn answer_waiter(move waiter: Waiter, move reply: Reply) {
+    let Waiter { id: _, sink } = move waiter
+    let _ = sink.try_send(move reply)
+    sink.release()
+}
+
+priv fn take_waiter(mut r: Requests, id: u64) -> Option<Waiter> {
+    for i in 0..r.waiting.len() {
+        if r.waiting[i].id == id { return try r.waiting.swap_remove(i) }
+    }
+    .None
+}
+
+/// Queues a request for the page and waits for its answer. `params` is JSON text.
+priv fn request(p: Proxy, method: str, params: str) -> std.json.Value fails { nostr.Signer.Error } {
+    let channel: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+    defer channel.release()
+    let id = enqueue(p, method, params, channel.sink())?
+    let reply = channel.recv_timeout(p.timeout.ns.to_u64())
+    p.requests.with_mutex { mut r =>
+        if take_waiter(mut r, id) is .Some(waiter) { answer_waiter(move waiter, .Stopped("given up")) }
+    }
+    match move reply {
+        .Ok(.Result(value)) => value
+        .Ok(.Refused(reason)) => fail .Rejected { reason }
+        .Ok(.Stopped(reason)) => fail .Unavailable { reason }
+        .Err(.Timeout) => fail .TimedOut
+        .Err(.Closed) => fail .Unavailable { reason: "the signer proxy is shut down" }
+    }
+}
+
+priv fn enqueue(p: Proxy, method: str, params: str, move sink: std.sync.Sink<Reply>) -> u64 fails { nostr.Signer.Error } {
+    // The closure cannot take the sink by value, so it takes it out of this slot.
+    let slot: Option<std.sync.Sink<Reply>> = .Some(move sink)
+    let queued: Result<u64, str> = p.requests.with_mutex { mut r =>
+        if r.stopped is .Some(reason) {
+            .Err(reason.clone())
+        } else {
+            r.last_id += 1
+            let id = r.last_id
+            if std.mem.take(mut slot) is .Some(taken) {
+                r.waiting.push_linear(Waiter { id, sink: move taken })
+                r.outgoing.push("{\"id\":\"$id\",\"method\":\"$method\",\"params\":$params}")
+            }
+            .Ok(id)
+        }
+    }
+    if move slot is .Some(unused) { unused.release() }
+    match move queued {
+        .Ok(id) => id
+        .Err(reason) => fail .Unavailable { reason }
+    }
+}

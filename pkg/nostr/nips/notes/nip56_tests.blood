@@ -1,0 +1,60 @@
+namespace nostr.nip56
+
+priv const NOTE: str = "378f145897eea948952674269945e88612420db35791784abf0616b4fed56ef7"
+priv const ACCOUNT: str = "13adc511de7e1cfcf1c6b7f6365fb5a03442d7bcacf565ea57fa7770912c023d"
+
+priv fn report_of(rows: [Vec<str>]) -> Report fails { nostr.Error } {
+    let tags = nostr.Tags.from_rows(rows)?
+    Report.parse(nostr.internal.event_of(nostr.Draft { kind: .Reporting, tags }))?
+}
+
+test "a report of an event puts the reason on its e tag" {
+    let report = Report {
+        pubkey: nostr.PublicKey.from_hex(ACCOUNT)?,
+        reason: .Nudity,
+        event: .Some(nostr.EventId.from_hex(NOTE)?),
+    }
+    let draft = report.to_draft()
+    assert draft.kind == nostr.Kind.Reporting
+    assert draft.tags == nostr.Tags.from_rows([["e", NOTE.clone(), "nudity"], ["p", ACCOUNT.clone()]])?
+    assert Report.parse(nostr.internal.event_of(draft))? == report
+}
+
+test "a report of an account puts the reason on its p tag" {
+    let report = Report { pubkey: nostr.PublicKey.from_hex(ACCOUNT)?, reason: .Impersonation }
+    let draft = report.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([["p", ACCOUNT.clone(), "impersonation"]])?
+    assert Report.parse(nostr.internal.event_of(draft))? == report
+}
+
+test "a report may give its reason on the account alone" {
+    let read = report_of([["e", NOTE.clone()], ["p", ACCOUNT.clone(), "spam"]])?
+    assert read.reason == .Spam
+    assert read.event == .Some(nostr.EventId.from_hex(NOTE)?)
+}
+
+test "a report needs an account" {
+    assert (try report_of([["e", NOTE.clone(), "spam"]])) is .Err(.MissingTag { .. })
+}
+
+test "a report needs a reason" {
+    assert (try report_of([["p", ACCOUNT.clone()]])) is .Err(.MissingField { .. })
+    assert (try report_of([["e", NOTE.clone()], ["p", ACCOUNT.clone()]])) is .Err(.MissingField { .. })
+}
+
+test "a reason outside the list is refused" {
+    assert (try report_of([["p", ACCOUNT.clone(), ""]])) is .Err(.InvalidTag { .. })
+    assert (try report_of([["e", NOTE.clone(), ""], ["p", ACCOUNT.clone()]])) is .Err(.InvalidTag { .. })
+}
+
+test "every report reads back" {
+    verify.property(name: "nip56_round_trip") { mut t =>
+        let reason: Reason = match t.pick(7) {
+            0 => .Nudity, 1 => .Malware, 2 => .Profanity, 3 => .Illegal, 4 => .Spam, 5 => .Impersonation, _ => .Other,
+        }
+        let event: Option<nostr.EventId> = if t.bool() { .Some(nostr.internal.draw_id(mut t)) } else { .None }
+        let report = Report { pubkey: nostr.internal.draw_pubkey(mut t), reason, event, content: t.utf8(16) }
+        let back = try Report.parse(nostr.internal.event_of(report.to_draft()))
+        back is .Ok(read) && read == report
+    }
+}

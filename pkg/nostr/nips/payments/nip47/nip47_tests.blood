@@ -1,0 +1,487 @@
+namespace nostr.nip47
+
+priv const PUBLIC_KEY: str = "b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4"
+priv const SECRET_KEY: str = "71a8c14c1407c113601079c4302dab36460f0ccd0ad506f1f2dc73b5100e4f3c"
+priv const URI: str = "nostr+walletconnect://b889ff5b1513b641e2a139f661a661364979c5beee91842f8f0ef42ab558e9d4?secret=71a8c14c1407c113601079c4302dab36460f0ccd0ad506f1f2dc73b5100e4f3c&relay=wss%3A%2F%2Frelay.damus.io&lud16=nostr%40nostr.com"
+
+priv const NOTIFICATION_JSON: str = r#"{
+    "notification_type": "payment_received",
+    "notification": {
+        "type": "incoming",
+        "state": "settled",
+        "invoice": "abcd",
+        "description": "string1",
+        "description_hash": "string2",
+        "preimage": "string3",
+        "payment_hash": "string4",
+        "amount": 1234,
+        "fees_paid": 123,
+        "created_at": 123456789,
+        "expires_at": 546132287,
+        "settled_at": 843548111,
+        "metadata": {}
+    }
+}"#
+
+priv fn text_of(uri: Uri) -> str fails { std.Malformed } {
+    let secret = uri.to_text()
+    let text = std.bytes.Bytes.with_capacity(secret.expose_bytes().len())
+    text.push_bytes(secret.expose_bytes())
+    secret.wipe()
+    text.into_str()?
+}
+
+priv fn listed() -> Transaction {
+    Transaction {
+        direction: .Some(.Incoming),
+        state: .Some(.Expired),
+        invoice: .Some("abcd"),
+        description: .Some("string"),
+        payment_hash: "",
+        amount: .Some(123),
+        fees_paid: .Some(1),
+        created_at: nostr.Timestamp.from_secs(123456),
+        expires_at: .Some(nostr.Timestamp.from_secs(1234567)),
+    }
+}
+
+test "a connection URI is read and written" {
+    let uri = Uri.parse(URI)?
+    defer uri.wipe()
+    assert uri.wallet == nostr.PublicKey.from_hex(PUBLIC_KEY)?
+    assert uri.relays.len() == 1 && uri.relays[0].as_str() == "wss://relay.damus.io"
+    let client = nostr.Keys.parse(SECRET_KEY)?
+    defer client.wipe()
+    assert uri.secret.public_key() == client.public_key()
+    assert uri.lud16 == .Some("nostr@nostr.com")
+    assert text_of(uri)? == URI
+}
+
+test "the URI of the NIP names its relay before the secret" {
+    let uri = Uri.parse("nostr+walletconnect://$PUBLIC_KEY?relay=wss%3A%2F%2Frelay.damus.io&secret=$SECRET_KEY")?
+    defer uri.wipe()
+    assert uri.relays[0].as_str() == "wss://relay.damus.io"
+    assert uri.lud16 == .None
+}
+
+test "a shown URI hides its secret" {
+    let uri = Uri.parse(URI)?
+    defer uri.wipe()
+    let shown = "$uri"
+    assert shown.contains("?secret=<REDACTED>&relay=wss%3A%2F%2Frelay.damus.io")
+    assert !shown.contains(SECRET_KEY)
+}
+
+priv fn refusal(text: str) -> Option<Error> {
+    match try Uri.parse(text) {
+        .Ok(uri) => { uri.wipe(); .None }
+        .Err(e) => .Some(e.clone())
+    }
+}
+
+test "the scheme is read in any case and a fragment ends the URI" {
+    let uri = Uri.parse("Nostr+WalletConnect://$PUBLIC_KEY?relay=wss%3A%2F%2Fr.example.com&secret=$SECRET_KEY#note")?
+    defer uri.wipe()
+    assert uri.relays[0].as_str() == "wss://r.example.com"
+    assert refusal("nostr+walletconnect://$PUBLIC_KEY?relay=wss%3A%2F%2Fr.exa#ple.com&secret=$SECRET_KEY") == .Some(.InvalidSecret)
+}
+
+test "a URI without the scheme, a wallet key, a secret or a usable relay is refused" {
+    let base = "nostr+walletconnect://$PUBLIC_KEY"
+    assert refusal("") == .Some(.WrongScheme)
+    assert refusal("nostrconnect://$PUBLIC_KEY?relay=wss%3A%2F%2Fr.example.com&secret=$SECRET_KEY") == .Some(.WrongScheme)
+    assert refusal("nostr+walletconnect:?relay=wss%3A%2F%2Fr.example.com&secret=$SECRET_KEY") == .Some(.WrongScheme)
+    assert refusal("nostr+walletconnect://wallet?relay=wss%3A%2F%2Fr.example.com&secret=$SECRET_KEY") == .Some(.InvalidWalletKey)
+    assert refusal("$base?secret=$SECRET_KEY") == .Some(.NoRelay)
+    assert refusal("$base?relay=http%3A%2F%2Fr.example.com&secret=$SECRET_KEY") == .Some(.NoRelay)
+    assert refusal("$base?relay=wss%3A%2F%2Fr.example.com") == .Some(.InvalidSecret)
+    assert refusal("$base?relay=wss%3A%2F%2Fr.example.com&secret=$SECRET_KEY&secret=zz") == .Some(.InvalidSecret)
+}
+
+priv fn check_json(request: Request, json: str) fails { std.json.Bad } {
+    assert std.json.encode(request) == json
+    assert std.json.decode<Request>(json)? == request
+}
+
+test "requests are written and read" {
+    check_json(.GetInfo, r#"{"method":"get_info","params":{}}"#)?
+    check_json(.GetBalance, r#"{"method":"get_balance","params":{}}"#)?
+    let invoice = "lnbc210n1pj99rx0pp5ehevgz9nf7d97h05fgkdeqxzytm6yuxd7048axru03fpzxxvzt7shp5gv7ef0s26pw5gy5dpwvsh6qgc8se8x2lmz2ev90l9vjqzcns6u6scqzzsxqyz5vqsp"
+    check_json(.PayInvoice(PayInvoice { invoice: invoice.clone() }), "{\"method\":\"pay_invoice\",\"params\":{\"invoice\":\"$invoice\"}}")?
+    check_json(
+        .ListTransactions(ListTransactions { limit: .Some(2), direction: .Some(.Outgoing) }),
+        r#"{"method":"list_transactions","params":{"limit":2,"type":"outgoing"}}"#,
+    )?
+    check_json(
+        .PayKeysend(PayKeysend { amount: 1, pubkey: "03ab", tlv_records: [TlvRecord { kind: 5482373484, value: "0a" }] }),
+        r#"{"method":"pay_keysend","params":{"amount":1,"pubkey":"03ab","tlv_records":[{"type":5482373484,"value":"0a"}]}}"#,
+    )?
+}
+
+test "a request is read in any key order and with unknown fields" {
+    let request = std.json.decode<Request>(r#"{"params":{"invoice":"lnbc210n1","extra":1},"method":"pay_invoice","id":7}"#)?
+    assert request.method() == .PayInvoice
+    assert request is .PayInvoice(pay) && pay.invoice == "lnbc210n1"
+    assert std.json.decode<Request>(r#"{"method":"get_balance"}"#)? == .GetBalance
+    assert std.json.decode<Request>(r#"{"method":"get_info","params":null}"#)? == .GetInfo
+}
+
+test "requests with bad parameters or unknown methods are refused" {
+    for json in [
+        r#"{"method":"pay_invoice"}"#,
+        r#"{"method":"pay_invoice","params":{"invoice":1}}"#,
+        r#"{"method":"pay_invoice","params":{"invoice":"a","amount":1.0}}"#,
+        r#"{"method":"pay_invoice","params":{"invoice":"a","amount":-1}}"#,
+        r#"{"method":"pay_invoice","params":{"invoice":"a","invoice":"b"}}"#,
+        r#"{"method":"dance","params":{}}"#,
+        "[]",
+        "",
+    ] {
+        assert (try std.json.decode<Request>(json)) is .Err(_)
+    }
+}
+
+test "method names keep their wire form" {
+    let names = ["pay_invoice", "pay_keysend", "make_invoice", "lookup_invoice", "list_transactions", "get_balance", "get_info",
+        "make_hold_invoice", "cancel_hold_invoice", "settle_hold_invoice", "pay", "receive"]
+    for name in names {
+        let known = Method.parse(name)
+        assert known.as_str() == name
+        assert !(known is .Unknown(_))
+    }
+    assert Method.parse("unknown_method") == .Unknown("unknown_method")
+    assert Method.parse("unknown_method").as_str() == "unknown_method"
+}
+
+test "a lookup answer tolerates missing and null amounts" {
+    let json = r#"{"type": "incoming", "state": "settled", "payment_hash": "0a1b2c", "fees_paid": null, "created_at": 1755000000}"#
+    let transaction = std.json.decode<Transaction>(json)?
+    assert transaction.state == .Some(.Settled)
+    assert transaction.amount == .None && transaction.fees_paid == .None
+}
+
+test "a list of transactions is read and written" {
+    let json = r#"{"result_type": "list_transactions", "result": {"transactions": [{"type": "incoming", "state": "expired",
+        "invoice": "abcd", "description": "string", "payment_hash": "", "amount": 123, "fees_paid": 1,
+        "created_at": 123456, "expires_at": 1234567}]}}"#
+    let response = std.json.decode<Response<Transactions>>(json)?
+    assert response.result_type == .ListTransactions
+    assert response.error == .None
+    let expected = Response<Transactions> { result_type: .ListTransactions, result: .Some(Transactions { transactions: [listed()] }) }
+    assert response == expected
+    assert std.json.decode<Response<Transactions>>(std.json.encode(expected))? == expected
+    assert std.json.encode(expected) == r#"{"result_type":"list_transactions","result":{"transactions":[{"type":"incoming","state":"expired","invoice":"abcd","description":"string","payment_hash":"","amount":123,"fees_paid":1,"created_at":123456,"expires_at":1234567}]}}"#
+}
+
+test "a reported error wins over the result" {
+    let json = r#"{"result_type":"get_balance","error":{"code":"RATE_LIMITED","message":"slow"},"result":{"balance":1}}"#
+    let response = std.json.decode<Response<Balance>>(json)?
+    assert std.json.encode(response) == json
+    assert (try response.into_result(.GetBalance)) is .Err(e) && e == Error.Refused(Refusal { code: .RateLimited, message: "slow" })
+}
+
+test "a code added by an extension is kept" {
+    let json = r#"{"result_type":"pay_invoice","error":{"code":"BUDGET_PAUSED","message":"later"},"result":null}"#
+    let response = std.json.decode<Response<Payment>>(json)?
+    assert response.error == .Some(Refusal { code: .Unknown("BUDGET_PAUSED"), message: "later" })
+    assert std.json.encode(response) == r#"{"result_type":"pay_invoice","error":{"code":"BUDGET_PAUSED","message":"later"}}"#
+}
+
+test "a result of another method or no result is refused" {
+    let other = std.json.decode<Response<Balance>>(r#"{"result_type":"get_balance","result":{"balance":10}}"#)?
+    assert (try other.into_result(.GetInfo)) is .Err(e) && e == Error.WrongResultType { expected: .GetInfo, found: .GetBalance }
+    let empty = std.json.decode<Response<Balance>>(r#"{"result_type":"get_balance","error":null,"result":null}"#)?
+    assert (try empty.into_result(.GetBalance)) is .Err(.MissingResult)
+}
+
+test "empty strings of a wallet are absent values" {
+    let json = r#"{"result_type":"get_info","result":{"alias":"","color":"","pubkey":"","network":"","block_height":0,"block_hash":"","methods":["pay_invoice","pay_keysend","get_info","get_balance"],"notifications":[],"lud16":""}}"#
+    let info = std.json.decode<Response<Info>>(json)?.into_result(.GetInfo)?
+    assert info == Info { block_height: .Some(0), methods: [.PayInvoice, .PayKeysend, .GetInfo, .GetBalance] }
+}
+
+test "notifications are read and written" {
+    let parsed = std.json.decode<Notification>(NOTIFICATION_JSON)?
+    let expected = Notification.PaymentReceived {
+        notification: Transaction {
+            direction: .Some(.Incoming),
+            state: .Some(.Settled),
+            invoice: .Some("abcd"),
+            description: .Some("string1"),
+            description_hash: .Some("string2"),
+            preimage: .Some("string3"),
+            payment_hash: "string4",
+            amount: .Some(1234),
+            fees_paid: .Some(123),
+            created_at: nostr.Timestamp.from_secs(123456789),
+            expires_at: .Some(nostr.Timestamp.from_secs(546132287)),
+            settled_at: .Some(nostr.Timestamp.from_secs(843548111)),
+            metadata: .Some(std.json.Value.parse("{}")?),
+        },
+    }
+    assert parsed == expected
+    assert std.json.decode<Notification>(std.json.encode(parsed))? == parsed
+}
+
+test "the info event lists methods and ciphers" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.parse(SECRET_KEY)?
+        defer wallet.wipe()
+        let event = signed(.WalletConnectInfo, "pay_invoice get_balance  notifications", [["encryption", "nip44_v2  nip04 new_cipher"], ["notifications", "payment_received payment_sent"]], wallet)?
+        let info = InfoEvent.parse(event)?
+        assert info.methods == [Method.PayInvoice, .GetBalance, .Unknown("notifications")]
+        assert info.encryption == [nostr.Cipher.Nip44, .Nip04]
+        assert info.cipher() == .Some(.Nip44)
+        assert info.notifications == ["payment_received", "payment_sent"]
+        let draft = info.to_draft()
+        assert draft.content == "pay_invoice get_balance notifications"
+        assert draft.tags == nostr.Tags.from_rows([["encryption", "nip44_v2 nip04"], ["notifications", "payment_received payment_sent"]])?
+    }
+}
+
+priv fn info_with(tags: [Vec<str>]) -> InfoEvent needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let wallet = nostr.Keys.parse(SECRET_KEY)?
+    defer wallet.wipe()
+    InfoEvent.parse(signed(.WalletConnectInfo, "get_info", tags, wallet)?)?
+}
+
+test "a wallet without an encryption tag only knows NIP-04" {
+    provide { std.sys.Host } {
+        assert info_with([])?.cipher() == .Some(.Nip04)
+        assert info_with([["encryption", "new_cipher new_cipher_v2"]])?.cipher() == .None
+        assert info_with([["encryption", ""]])?.cipher() == .None
+    }
+}
+
+priv fn signed(kind: nostr.Kind, content: str, tags: [Vec<str>], keys: nostr.Keys) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random }
+    fails { nostr.Error } {
+    nostr.Draft { kind, content: content.clone(), tags: nostr.Tags.from_rows(tags)? }.sign(keys)?
+}
+
+priv fn connection(wallet: nostr.Keys, client: nostr.Keys) -> Uri fails { nostr.Error } {
+    Uri.new(wallet.public_key(), [nostr.RelayUrl.parse("wss://relay.example.com")?], client.duplicate())
+}
+
+priv fn balance() -> Response<Balance> {
+    Response<Balance> { result_type: .GetBalance, result: .Some(Balance { balance: 43_000 }) }
+}
+
+test "a request event reaches the wallet with either cipher" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+
+        let event = Request.GetBalance.sign(uri, .Nip04)?
+        assert event.kind == .WalletConnectRequest
+        assert event.pubkey == client.public_key()
+        let until: str = "${event.created_at.secs + 300}"
+        assert event.tags == nostr.Tags.from_rows([["p", wallet.public_key().to_hex()], ["expiration", until]])?
+        assert nostr.nip04.decrypt(wallet, client.public_key(), event.content)? == r#"{"method":"get_balance","params":{}}"#
+        assert Request.parse(wallet, event)? == .GetBalance
+
+        let event = Request.PayInvoice(PayInvoice { invoice: "lnbc1" }).sign(uri, .Nip44)?
+        let until: str = "${event.created_at.secs + 300}"
+        assert event.tags == nostr.Tags.from_rows([["p", wallet.public_key().to_hex()], ["encryption", "nip44_v2"], ["expiration", until]])?
+        assert Request.cipher(event)? == .Nip44
+        assert Request.parse(wallet, event)? == .PayInvoice(PayInvoice { invoice: "lnbc1" })
+    }
+}
+
+priv fn request_refusal(wallet: nostr.Keys, event: nostr.Event) -> Option<Error> fails { nostr.Error, Error, std.json.Bad } {
+    let _ = Request.parse(wallet, event) catch {
+        Error.UnsupportedMethod { method } => return .Some(.UnsupportedMethod { method: method.clone() })
+        Error.UnsupportedEncryption { scheme } => return .Some(.UnsupportedEncryption { scheme: scheme.clone() })
+        _ => ?
+    }
+    .None
+}
+
+test "the wallet learns which method it does not know" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let content = nostr.nip44.encrypt(client, wallet.public_key(), r#"{"method":"dance","params":{}}"#)?
+        let event = signed(.WalletConnectRequest, content, [["encryption", "nip44_v2"]], client)?
+        assert request_refusal(wallet, event)? == .Some(.UnsupportedMethod { method: "dance" })
+        let event = signed(.WalletConnectRequest, content, [["encryption", "rot13"]], client)?
+        assert request_refusal(wallet, event)? == .Some(.UnsupportedEncryption { scheme: "rot13" })
+    }
+}
+
+test "a response event answers its request" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+        for cipher in [nostr.Cipher.Nip44, .Nip04] {
+            let request = Request.GetBalance.sign(uri, cipher)?
+            let event = balance().sign(wallet, request)?
+            assert event.kind == .WalletConnectResponse
+            assert event.tags == nostr.Tags.from_rows([["p", client.public_key().to_hex()], ["e", request.id.to_hex()]])?
+            assert Response.parse<Balance>(uri, event, cipher)? == balance()
+        }
+    }
+}
+
+priv fn response_refusal(uri: Uri, event: nostr.Event) -> str fails { nostr.Error, Error, std.json.Bad } {
+    let _ = Response.parse<Balance>(uri, event, .Nip44) catch {
+        Error.WrongAuthor => return "wrong author"
+        _ => ?
+    }
+    "accepted"
+}
+
+priv fn notification_refusal(uri: Uri, event: nostr.Event) -> str fails { nostr.Error, Error, std.json.Bad } {
+    let _ = Notification.parse(uri, event) catch {
+        Error.WrongAuthor => return "wrong author"
+        nostr.Error.WrongKind { .. } => return "wrong kind"
+        nostr.Error.BadSignature => return "bad signature"
+        _ => ?
+    }
+    "accepted"
+}
+
+test "events of another author are refused before decryption" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let attacker = nostr.Keys.generate()?
+        defer attacker.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+        let content = nostr.nip44.encrypt(attacker, client.public_key(), std.json.encode(balance()))?
+        let event = signed(.WalletConnectResponse, content, [], attacker)?
+        assert response_refusal(uri, event)? == "wrong author"
+        let event = signed(.WalletConnectNotificationNip44V2, content, [], attacker)?
+        assert notification_refusal(uri, event)? == "wrong author"
+    }
+}
+
+test "events with a wrong kind or signature are refused" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+        let content = nostr.nip44.encrypt(wallet, client.public_key(), NOTIFICATION_JSON)?
+        let event = signed(.TextNote, content, [], wallet)?
+        assert notification_refusal(uri, event)? == "wrong kind"
+        let event = signed(.WalletConnectNotificationNip44V2, content, [], wallet)?
+        event.sig = signed(.TextNote, "other", [], wallet)?.sig
+        assert notification_refusal(uri, event)? == "bad signature"
+    }
+}
+
+test "a notification event reaches the client, its kind naming the cipher" {
+    provide { std.sys.Host } {
+        let wallet = nostr.Keys.generate()?
+        defer wallet.wipe()
+        let client = nostr.Keys.generate()?
+        defer client.wipe()
+        let uri = connection(wallet, client)?
+        defer uri.wipe()
+        let notification = std.json.decode<Notification>(NOTIFICATION_JSON)?
+        for (cipher, kind) in [(nostr.Cipher.Nip44, nostr.Kind.WalletConnectNotificationNip44V2), (.Nip04, .WalletConnectNotification)] {
+            let event = notification.sign(wallet, client.public_key(), cipher)?
+            assert event.kind == kind
+            assert event.tags.public_keys() == [client.public_key()]
+            assert Notification.parse(uri, event)? == notification
+        }
+    }
+}
+
+priv fn some_text(mut t: std.Tape) -> str { t.utf8(12) }
+
+priv fn maybe_text(mut t: std.Tape) -> Option<str> {
+    if t.bool() { .Some(some_text(mut t)) } else { .None }
+}
+
+priv fn maybe_number(mut t: std.Tape) -> Option<u64> {
+    if t.bool() { .Some(t.uint_span(0, std.u64.MAX)) } else { .None }
+}
+
+priv fn maybe_time(mut t: std.Tape) -> Option<nostr.Timestamp> {
+    match maybe_number(mut t) { .Some(secs) => .Some(nostr.Timestamp.from_secs(secs)), .None => .None }
+}
+
+priv fn some_request(mut t: std.Tape) -> Request {
+    match t.pick(6) {
+        0 => .PayInvoice(PayInvoice { id: maybe_text(mut t), invoice: some_text(mut t), amount: maybe_number(mut t) })
+        1 => .MakeInvoice(MakeInvoice { amount: t.uint_span(0, 1 << 50), description: maybe_text(mut t), expiry: maybe_number(mut t) })
+        2 => .LookupInvoice(LookupInvoice { payment_hash: maybe_text(mut t), invoice: maybe_text(mut t) })
+        3 => .ListTransactions(ListTransactions { from: maybe_time(mut t), until: maybe_time(mut t), limit: maybe_number(mut t) })
+        4 => .Pay(Pay { payment: some_text(mut t), max_fee: maybe_number(mut t), payer_note: maybe_text(mut t) })
+        _ => .GetBalance
+    }
+}
+
+test "any request survives the round trip" {
+    verify.property(name: "nip47_request_round_trip", trials: 200) { mut t =>
+        let request = some_request(mut t)
+        match try std.json.decode<Request>(std.json.encode(request)) {
+            .Ok(back) => back == request
+            .Err(_) => false
+        }
+    }
+}
+
+test "any transaction survives the round trip" {
+    verify.property(name: "nip47_transaction_round_trip", trials: 200) { mut t =>
+        let transaction = Transaction {
+            direction: if t.bool() { .Some(.Outgoing) } else { .None },
+            state: if t.bool() { .Some(.Accepted) } else { .None },
+            invoice: maybe_text(mut t),
+            preimage: maybe_text(mut t),
+            payment_hash: some_text(mut t),
+            amount: maybe_number(mut t),
+            fees_paid: maybe_number(mut t),
+            created_at: nostr.Timestamp.from_secs(t.uint_span(0, std.u64.MAX)),
+            settled_at: maybe_time(mut t),
+        }
+        let response = Response<Transaction> { result_type: .LookupInvoice, result: .Some(move transaction) }
+        match try std.json.decode<Response<Transaction>>(std.json.encode(response)) {
+            .Ok(back) => back == response
+            .Err(_) => false
+        }
+    }
+}
+
+test "any connection survives the round trip through its URI" {
+    let relays = [nostr.RelayUrl.parse("wss://relay.damus.io")?, nostr.RelayUrl.parse("ws://relay.onion:7000/nostr?a=1&b=2")?]
+    let wallet = nostr.PublicKey.from_hex(PUBLIC_KEY)?
+    let secret = nostr.Keys.parse(SECRET_KEY)?
+    verify.property(name: "nip47_uri_round_trip", trials: 100) { mut t =>
+        let chosen: Vec<nostr.RelayUrl> = []
+        for _ in 0..t.uint_span(1, 3) { chosen.push(relays[t.pick(2)].clone()) }
+        let uri = Uri { wallet, relays: move chosen, secret: secret.duplicate(), lud16: maybe_text(mut t) }
+        let same = match try text_of(uri) {
+            .Ok(text) => match try Uri.parse(text) {
+                .Ok(back) => {
+                    let equal = back.wallet == uri.wallet && back.relays == uri.relays && back.lud16 == uri.lud16
+                        && back.secret.public_key() == secret.public_key()
+                    back.wipe()
+                    equal
+                }
+                .Err(_) => false
+            }
+            .Err(_) => false
+        }
+        uri.wipe()
+        same
+    }
+    secret.wipe()
+}

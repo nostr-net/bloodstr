@@ -1,0 +1,23 @@
+// The example of README.md.
+namespace nostr.blossom
+
+test "a blob is uploaded and downloaded again" {
+    let server = nostr.Url.parse("https://cdn.example.com")?
+    let data = std.bytes.of_str("Hello from Blood")
+    let hash = nostr.Sha256Hash.digest(data.view_of())
+    // Stands in for the server. A program provides a real `http.Client`, such as `http_tls.Live(.None)`.
+    let stored = "{\"url\":\"https://cdn.example.com/$hash.txt\",\"sha256\":\"$hash\",\"size\":16,\"type\":\"text/plain\",\"uploaded\":1}"
+    let routes: Vec<http.StubRoute> = [
+        http.StubRoute.text(.Put, .Exact { path: "/upload" }, 201, stored),
+        http.StubRoute.text(.Get, .Exact { path: "/$hash" }, 200, "Hello from Blood"),
+    ]
+    provide { std.sys.Host, http.Client.Stub(http.ClientStubConfig { routes: move routes }) } {
+        // Without these two, requests carry no authorization and no signer is needed.
+        provide { nostr.Signer.Local(nostr.Keys.generate()?), nostr.blossom.Authorizer.Signed } {
+            let blob = nostr.blossom.upload(server, data.clone(), content_type: .Some("text/plain"))?
+            assert blob.sha256 == hash
+            // Downloaded bytes are checked against the hash.
+            assert nostr.blossom.download(server, hash)? == data
+        }
+    }
+}

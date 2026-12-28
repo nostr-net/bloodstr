@@ -1,0 +1,166 @@
+/// What a program does with relays: publish, fetch, count and subscribe.
+namespace nostr
+
+/// The relays of a program. A layer decides which relays carry a request: the ones it is
+/// configured with, the outbox model's, or for a gift wrap the recipient's inbox relays. `to` names
+/// the relays instead. Every operation may be called from several tasks at once.
+pub shareable service Relays {
+    /// Sends an event and reports each relay's answer.
+    fn publish_to(event: Event, to: Option<[RelayUrl]>) -> Relays.Receipt fails { Relays.Error }
+    /// The stored events matching any of the filters, each once, newest first, then by ID.
+    fn fetch_from(filters: [Filter], to: Option<[RelayUrl]>) -> Vec<Event> fails { Relays.Error }
+    /// How many events match (NIP-45): the largest answer of any relay.
+    fn count(filter: Filter) -> u64 fails { Relays.Error }
+    /// Opens a subscription: the stored matches, then new ones as they arrive.
+    fn subscribe_to(filters: [Filter], to: Option<[RelayUrl]>) -> Relays.Subscription fails { Relays.Error }
+    /// Behind [[Relays.Subscription.next]].
+    fn receive(id: u64, deadline: Option<u64>) -> Option<Relays.Update> fails { Relays.Error }
+    /// Behind [[Relays.Subscription.close]].
+    fn unsubscribe(id: u64)
+}
+
+pub fn Relays.publish(event: Event, to: Option<[RelayUrl]> = .None) -> Relays.Receipt
+    needs { Relays } fails { Relays.Error }
+{
+    Relays.publish_to(event, to)?
+}
+
+/// See [[Relays.fetch_from]].
+pub fn Relays.fetch(filters: [Filter], to: Option<[RelayUrl]> = .None) -> Vec<Event> needs { Relays } fails { Relays.Error } {
+    Relays.fetch_from(filters, to)?
+}
+
+/// See [[Relays.subscribe_to]]. Close the subscription when done.
+pub fn Relays.subscribe(filters: [Filter], to: Option<[RelayUrl]> = .None) -> Relays.Subscription
+    needs { Relays } fails { Relays.Error }
+{
+    Relays.subscribe_to(filters, to)?
+}
+
+/// An open subscription of the [[Relays]] layer that made it.
+pub linear struct Relays.Subscription {
+    priv id: u64
+}
+
+/// For layers: the handle of a subscription they know by `id`.
+pub fn Relays.Subscription.new(id: u64) -> Relays.Subscription { Relays.Subscription { id } }
+
+pub fn Relays.Subscription.id(s: Relays.Subscription) -> u64 { s.id }
+
+/// The next thing that happens. `deadline` is in the nanoseconds of `std.sys.Clock.now`; without
+/// one the call waits for as long as something can still come.
+///
+/// `.None` once the deadline has passed. `.None` before it means the subscription has ended:
+/// nothing more will come. It is said once, and a further call fails with `.Closed`, so that a
+/// loop which takes `.None` for "nothing yet" cannot spin on an ended subscription.
+pub fn Relays.Subscription.next(mut s: Relays.Subscription, deadline: Option<u64> = .None) -> Option<Relays.Update>
+    needs { Relays } fails { Relays.Error }
+{
+    Relays.receive(s.id, deadline)?
+}
+
+pub fn Relays.Subscription.close(move s: Relays.Subscription) needs { Relays } {
+    let Relays.Subscription { id } = move s
+    Relays.unsubscribe(id)
+}
+
+/// What a subscription delivers.
+pub enum Relays.Update {
+    /// A matching event, once, with the relay that delivered it first.
+    Event { event: Event, relay: RelayUrl }
+    /// Comes once: the stored events are through, what follows is new.
+    CaughtUp
+    /// A relay ended the subscription; the others go on.
+    Closed { relay: RelayUrl, refusal: Relays.Refusal }
+    /// The reader was too slow: a bounded queue dropped this many events.
+    Lagged { missed: u64 }
+}
+
+/// Each relay's answer to a published event.
+pub struct Relays.Receipt {
+    pub id: EventId
+    pub accepted: Vec<RelayUrl> = []
+    pub refused: Vec<Relays.Failure> = []
+}
+
+/// Whether at least one relay took the event.
+pub fn Relays.Receipt.is_accepted(r: Relays.Receipt) -> bool { !r.accepted.is_empty() }
+
+/// One relay that did not do what was asked.
+pub struct Relays.Failure {
+    pub relay: RelayUrl
+    pub refusal: Relays.Refusal
+}
+
+/// Why a relay did not do what was asked.
+pub enum Relays.Refusal {
+    /// `OK` false or `CLOSED`, with the word before the colon (NIP-01) and the whole message.
+    Rejected { prefix: Option<RelayMessage.Prefix>, message: str }
+    /// The request was sent and not answered in time: the relay may have acted on it.
+    TimedOut
+    /// The request was never sent, so the relay cannot have acted on it.
+    Unreachable { detail: str }
+    /// The connection ended after the request was sent: the relay may have acted on it.
+    ConnectionLost { detail: str }
+}
+
+/// The refusal a relay's message stands for.
+pub fn Relays.Refusal.rejected(message: str) -> Relays.Refusal {
+    .Rejected { prefix: RelayMessage.Prefix.parse(message), message: message.clone() }
+}
+
+impl Show for Relays.Refusal {
+    fn show(x: Relays.Refusal, mut s: str) {
+        match x {
+            .Rejected { message, .. } => {
+                if message.is_empty() {
+                    s.push("the relay refused")
+                } else {
+                    s.push("the relay refused: ")
+                    s.push(message)
+                }
+            }
+            .TimedOut => s.push("the relay did not answer in time")
+            .Unreachable { detail } => {
+                s.push("the relay is unreachable: ")
+                s.push(detail)
+            }
+            .ConnectionLost { detail } => {
+                s.push("the connection was lost before the relay answered: ")
+                s.push(detail)
+            }
+        }
+    }
+}
+
+/// Why a request to the relays failed as a whole.
+pub enum Relays.Error {
+    /// There is no relay to send the request to.
+    NoRelays
+    /// Every relay asked failed.
+    Failed { failures: Vec<Relays.Failure> }
+    /// The event to publish has a wrong ID or signature.
+    InvalidEvent { cause: Error }
+    /// The relays sent more events than the layer accepts.
+    TooManyEvents { max: u64 }
+    /// The layer was shut down, or the subscription is not open.
+    Closed
+}
+
+impl Show for Relays.Error {
+    fn show(x: Relays.Error, mut s: str) {
+        match x {
+            .NoRelays => s.push("no relay to ask")
+            .Failed { failures } => {
+                s.push("every relay failed")
+                for i in 0..failures.len() {
+                    s.push(if i == 0 { ": " } else { ", " })
+                    s.push("${failures[i].relay} (${failures[i].refusal})")
+                }
+            }
+            .InvalidEvent { cause } => s.push("invalid event: $cause")
+            .TooManyEvents { max } => s.push("the relays sent more than $max events")
+            .Closed => s.push("the relays or the subscription are closed")
+        }
+    }
+}

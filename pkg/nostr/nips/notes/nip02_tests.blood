@@ -1,0 +1,61 @@
+namespace nostr.nip02
+
+priv fn key() -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_hex(nostr.internal.BOB)? }
+
+test "a p tag reads and writes its relay and petname" {
+    let relay = nostr.RelayUrl.parse(nostr.internal.RELAY)?
+    let cases: [(Vec<str>, Contact); 4] = [
+        (["p", nostr.internal.BOB.clone()], Contact { pubkey: key()? }),
+        (["p", nostr.internal.BOB.clone(), nostr.internal.RELAY.clone()], Contact { pubkey: key()?, relay: .Some(relay.clone()) }),
+        (["p", nostr.internal.BOB.clone(), nostr.internal.RELAY.clone(), "alice"], Contact { pubkey: key()?, relay: .Some(relay), petname: .Some("alice") }),
+        (["p", nostr.internal.BOB.clone(), "", "alice"], Contact { pubkey: key()?, petname: .Some("alice") }),
+    ]
+    for case in cases {
+        let tags = nostr.Tags.from_rows([case.0.clone()])?
+        assert Contact.parse(tags.at(0))? == case.1
+        let written = nostr.Tags.new()
+        written.push(case.1)
+        assert written == tags
+    }
+}
+
+test "a p tag without a public key is refused" {
+    let tags = nostr.Tags.from_rows([["p", "hello"], ["p"]])?
+    assert (try Contact.parse(tags.at(0))) is .Err(.InvalidPublicKey)
+    assert (try Contact.parse(tags.at(1))) is .Err(.MissingField { .. })
+}
+
+test "a relay field that is no relay URL does not lose the follow" {
+    let tags = nostr.Tags.from_rows([["p", nostr.internal.BOB.clone(), "relay.damus.io", "bob"]])?
+    assert Contact.parse(tags.at(0))? == Contact { pubkey: key()?, petname: .Some("bob") }
+}
+
+test "a follow list is kind 3 with a p tag for each contact" {
+    let list = FollowList { contacts: [Contact { pubkey: key()? }] }
+    let draft = list.to_draft()
+    assert draft.kind == nostr.Kind.FollowList
+    assert draft.content.is_empty()
+    assert draft.tags == nostr.Tags.from_rows([["p", nostr.internal.BOB.clone()]])?
+    assert FollowList.parse(nostr.internal.event_of(draft))? == list
+}
+
+test "another kind is no follow list" {
+    let note = nostr.internal.event_of(nostr.Draft { kind: .TextNote })
+    assert (try FollowList.parse(note)) is .Err(.WrongKind { .. })
+}
+
+priv fn draw_contact(mut t: std.Tape) -> Contact {
+    Contact {
+        pubkey: nostr.internal.draw_pubkey(mut t),
+        relay: nostr.internal.draw_relay(mut t),
+        petname: nostr.internal.draw_optional_text(mut t),
+    }
+}
+
+test "every follow list reads back" {
+    verify.property(name: "nip02_round_trip") { mut t =>
+        let list = FollowList { contacts: t.vec(4, draw_contact) }
+        let back = try FollowList.parse(nostr.internal.event_of(list.to_draft()))
+        back is .Ok(read) && read == list
+    }
+}

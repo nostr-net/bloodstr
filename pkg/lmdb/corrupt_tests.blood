@@ -1,0 +1,499 @@
+// A damaged data file is untrusted input: every operation answers or fails, and none traps.
+namespace lmdb;
+
+priv fn seed_data(env: Env) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let plain = w.create_db("plain")?
+        let dup = w.create_multi_db("dup")?
+        let fixed = w.create_multi_db("fixed", width: .Fixed)?
+        for i in 0u64..600 {
+            let key: str = "key$i"
+            w.put(plain, key, Vec.filled(if i % 97 == 0 { 9000 } else { i % 60 }, 1u8))?
+            w.put(dup, "many", key)?
+            w.put(dup, "k${i % 40}", key)?
+            w.put(fixed, "f${i % 3}", Vec.filled(16, (i % 251).to_u8()))?
+        }
+        // Enough values under one key for its tree to branch.
+        for i in 0u64..600 {
+            let v: Vec<u8> = Vec.filled(16, (i % 251).to_u8())
+            v[0] = (i / 251).to_u8()
+            w.put(fixed, "f1", v.view_of())?
+        }
+    }?
+    env.write { mut w =>
+        let plain = w.as_read().open_db("plain")?
+        for i in 0u64..600 {
+            if i % 3 == 0 { let _ = w.delete(plain, "key$i")? }
+        }
+    }?
+}
+
+priv fn scan_up(t: ReadTxn, db: OrderedDb) fails { Error } {
+    let c = t.cursor(db)
+    defer c.close()
+    let steps: u64 = 0
+    while steps < 3000 && c.next(t)? is .Some(_) { steps += 1 }
+}
+
+priv fn scan_down(t: ReadTxn, db: OrderedDb) fails { Error } {
+    let c = t.cursor(db)
+    defer c.close()
+    let steps: u64 = 0
+    while steps < 3000 && c.prev(t)? is .Some(_) { steps += 1 }
+}
+
+priv fn ends(t: ReadTxn, db: OrderedDb) fails { Error } {
+    let c = t.cursor(db)
+    defer c.close()
+    let _ = c.first(t)?
+    let _ = c.next_value(t)?
+    let _ = c.next_key(t)?
+    let _ = c.prev_key(t)?
+    let _ = c.last(t)?
+    let _ = c.prev_value(t)?
+    let _ = t.stat(db)?
+}
+
+priv fn probe_key(t: ReadTxn, db: OrderedDb, key: str) fails { Error } {
+    let c = t.cursor(db)
+    defer c.close()
+    let _ = t.get(db, key)?
+    let _ = c.seek(t, key)?
+    let _ = c.prev(t)?
+    if c.find(t, key)?.is_some() {
+        let _ = c.value_count(t)?
+        let _ = c.last_value(t)?
+        let _ = c.prev_value(t)?
+        let _ = c.current(t)?
+        let _ = c.first_value(t)?
+    }
+    let _ = c.find_value(t, key, "key7")?
+    let _ = c.seek_value(t, key, "key5")?
+}
+
+/// The handle of the named database, of either kind.
+priv fn any_db(t: ReadTxn, name: str) -> OrderedDb fails { Error } {
+    let .Some((slot, tree)) = find_db(t, name)? else { fail .DatabaseNotFound }
+    if (tree.flags & MD_DUPSORT) != 0 { multi(slot, tree)?.ordered() } else { single(slot, tree)?.ordered() }
+}
+
+/// Calls every cursor operation and reads, ignoring which pairs and errors come back.
+priv fn wander(t: ReadTxn, name: str) fails { Error } {
+    let db = any_db(t, name)?
+    let _: Result<(), Error> = try scan_up(t, db)
+    let _: Result<(), Error> = try scan_down(t, db)
+    let _: Result<(), Error> = try ends(t, db)
+    for key in ["many", "few", "k2", "k9", "f1", "key300", "zzz"] {
+        let _: Result<(), Error> = try probe_key(t, db, key)
+    }
+}
+
+priv fn grow_and_shrink(mut w: WriteTxn, name: str, round: u64) fails { Error } {
+    let db = any_db(w.as_read(), name)?
+    for i in 0u64..40 {
+        w.put(db, "k$i", Vec.filled(16, i.to_u8()))?
+        w.put(db, "many", Vec.filled(16, (i + round * 40).to_u8()))?
+        let _ = w.delete(db, "key${i * 7 + round}")?
+        let _ = w.delete_value(OrderedMultiDb { db }, "f1", Vec.filled(16, (i * 3 + 1).to_u8()))?
+    }
+    w.put(db, "big$round", Vec.filled(9000, 4u8))?
+    let gone = w.as_read().cursor(db)
+    defer gone.close()
+    for _ in 0..200 {
+        if gone.next(w.as_read())?.is_none() { break }
+        gone.delete(mut w)?
+        let _ = gone.current(w.as_read())?
+    }
+}
+
+priv fn drop_all(mut w: WriteTxn, choice: u64) fails { Error } {
+    if choice == 0 {
+        for name in ["plain", "dup", "fixed"] {
+            let db = any_db(w.as_read(), name)?
+            w.remove_db(db)?
+        }
+    } else {
+        let root = w.as_read().main_db()
+        w.clear(root)?
+    }
+}
+
+/// Reads, then commits several writers so that freed pages are reclaimed, ignoring errors.
+priv fn exercise(env: Env, seed: u64) needs { std.sys.Fs } {
+    for name in ["plain", "dup", "fixed"] {
+        let _: Result<(), Error> = try env.read { t => wander(t, name)? }
+    }
+    for round in 0u64..3 {
+        for name in ["plain", "dup", "fixed"] {
+            let _: Result<(), Error> = try env.write { mut w => grow_and_shrink(mut w, name, round)? }
+        }
+    }
+    let _: Result<(), Error> = try env.write { mut w => drop_all(mut w, seed % 2)? }
+}
+
+/// A value at or near a limit of some on-disk field, or a page number of this file.
+priv fn edge(mut r: std.rand.Rng, pages: u64) -> u64 {
+    let pick: u64 = r.below(16)
+    if pick == 0 { return 0 }
+    if pick == 1 { return 1 }
+    if pick == 2 { return 2 }
+    if pick == 3 { return 16 }
+    if pick == 4 { return 18 }
+    if pick == 5 { return 4095 }
+    if pick == 6 { return 4096 }
+    if pick == 7 { return 0xffff }
+    if pick == 8 { return 0xfffe }
+    if pick == 9 { return std.u64.MAX }
+    if pick == 10 { return std.u64.MAX - 1 }
+    if pick == 11 { return pages }
+    if pick == 12 { return 8176 }
+    r.below(pages + 2)
+}
+
+priv fn patch(mut data: Vec<u8>, at: u64, v: u64, width: u64) {
+    for b in 0..width {
+        if at + b < data.len() { data[at + b] = ((v >> (b * 8)) & 255).to_u8() }
+    }
+}
+
+/// Damages one thing on a page: a header field, a node pointer or header, a child, a field of a
+/// database record, a meta field, or plain bytes.
+priv fn damage_once(mut data: Vec<u8>, mut r: std.rand.Rng) {
+    let pages: u64 = data.len() / 4096
+    let v: u64 = edge(mut r, pages)
+    if r.below(20) == 0 {
+        // Meta page fields: map size, both tree records, last page, transaction id.
+        let base: u64 = r.below(2) * 4096
+        let at: u64 = [32u64, 40, 44, 46, 48, 56, 64, 72, 80, 88, 92, 94, 96, 104, 112, 120, 128, 136, 144][r.below(19)]
+        patch(mut data, base + at, v, if at == 44 || at == 46 || at == 92 || at == 94 { 2 } else { 8 })
+        return
+    }
+    let page: u64 = 2 + r.below(pages - 2)
+    let base: u64 = page * 4096
+    let lower: u64 = get_u16(data, base + 12)
+    let count: u64 = if lower >= 16 && lower <= 4096 { (lower - 16) / 2 } else { 0 }
+    let what: u64 = r.below(10)
+    if what == 0 {
+        // pgno, pad, flags, lower, upper (or the overflow page count).
+        let field: u64 = r.below(5)
+        if field == 0 { patch(mut data, base, v, 8) }
+        if field == 1 { patch(mut data, base + 8, v, 2) }
+        if field == 2 { patch(mut data, base + 10, [1u64, 2, 3, 4, 6, 0x21, 0x22, 0x23, 0x42, 0x52, 0x72, 0][r.below(12)], 2) }
+        if field == 3 { patch(mut data, base + 12, v, 2) }
+        if field == 4 { patch(mut data, base + 14, v, 2) }
+    } else if what == 1 {
+        patch(mut data, base + 10, 0x22, 2)
+        patch(mut data, base + 8, [1u64, 2, 8, 16, 0][r.below(5)], 2)
+        patch(mut data, base + 12, [8176u64, 18, 16, 526][r.below(4)], 2)
+        patch(mut data, base + 14, v, 2)
+    } else if what < 9 && count > 0 {
+        let slot: u64 = base + 16 + r.below(count) * 2
+        let off: u64 = get_u16(data, slot)
+        if what == 2 || off + 8 > 4096 {
+            patch(mut data, slot, v, 2)
+            return
+        }
+        let node_base: u64 = base + off
+        let ksize: u64 = get_u16(data, node_base + 6)
+        let data_at: u64 = node_base + 8 + ksize
+        if what == 3 { patch(mut data, node_base, v, 4) }
+        if what == 4 { patch(mut data, node_base + 4, [0u64, 1, 2, 4, 6, 7, 3, 0xffff][r.below(8)], 2) }
+        if what == 5 { patch(mut data, node_base + 6, v, 2) }
+        if what == 6 {
+            // A child pointer of a branch: often its own page or another node's child.
+            patch(mut data, node_base, if r.below(2) == 0 { page } else { v }, 4)
+            patch(mut data, node_base + 4, 0, 2)
+        }
+        if what == 7 {
+            // A field of a database record, or an overflow page number.
+            let field: u64 = [0u64, 4, 6, 8, 16, 24, 32, 40][r.below(8)]
+            patch(mut data, data_at + field, v, if field == 0 { 4 } else if field == 4 || field == 6 { 2 } else { 8 })
+        }
+        if what == 8 {
+            // A field of a sub-page.
+            let field: u64 = [8u64, 10, 12, 14, 16, 18][r.below(6)]
+            patch(mut data, data_at + field, v, 2)
+        }
+    } else {
+        let at: u64 = base + if r.below(2) == 0 { r.below(40) } else { r.below(4096) }
+        patch(mut data, at, r.below(256), 1)
+    }
+}
+
+priv fn damaged_run(path: str, clean: [u8], seed: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let r: std.rand.Rng = std.rand.seeded(seed)
+    let data: Vec<u8> = Vec.with_capacity(clean.len())
+    for b in clean { data.push(b) }
+    let changes: u64 = if r.below(2) == 0 { 1 } else { 1 + r.below(8) }
+    for _ in 0..changes { damage_once(mut data, mut r) }
+    std.sys.Fs.write("$path/data.mdb", data)?
+    // Any error is a fine answer; only a trap or a hang fails the test.
+    let _: Result<(), Error> = try open_and_exercise(path, seed)
+}
+
+priv fn open_and_exercise(path: str, seed: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Error } {
+    with_env(path, Options { max_dbs: 4, durability: .Deferred, map_size: 16777216 }) { env => exercise(env, seed) }?
+}
+
+priv fn corrupt_cases(path: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError, Error } {
+    with_env(path, Options { max_dbs: 4, durability: .Deferred }) { env => seed_data(env)? }?
+    let clean: Vec<u8> = std.sys.Fs.read("$path/data.mdb")?
+    for seed in from..to { damaged_run(path, clean.view_of(), seed)? }
+}
+
+test "random damage to a data file yields errors, never a trap" {
+    provide { std.sys.Host } { with_dir { path => corrupt_cases(path, 0, 1000)? }? }
+}
+
+// Deterministic damage: each case patches one field of a healthy file.
+
+priv fn value8(i: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_u64_be(i)
+    out
+}
+
+/// Three databases: "p" with a branch root, "d" with a key in a sub-page, "f" with a key whose
+/// fixed-size values fill a tree.
+priv fn shapes(env: Env) needs { std.sys.Fs } fails { Error } {
+    env.write { mut w =>
+        let p = w.create_db("p")?
+        let d = w.create_multi_db("d")?
+        let f = w.create_multi_db("f", width: .Fixed)?
+        for i in 0u64..300 { w.put(p, value8(i), Vec.filled(40, 1u8))? }
+        w.put(p, "big", Vec.filled(9000, 2u8))?
+        for v in ["1", "2", "3"] { w.put(d, "few", v)? }
+        for i in 0u64..2000 { w.put(f, "many", value8(i))? }
+    }?
+}
+
+priv fn newest_of(data: [u8]) -> Meta fails { Error } {
+    let a: Meta = parse_meta(data[0..META_BYTES])?
+    let b: Meta = parse_meta(data[4096..4096 + META_BYTES])?
+    if b.txnid > a.txnid { b } else { a }
+}
+
+/// The file offset and size of the data of the node `name` in the leaf that is page `pg`.
+priv fn node_at(data: [u8], pg: u64, name: str) -> (u64, u64) fails { Error } {
+    let p: [u8] = data[pg * 4096..(pg + 1) * 4096]
+    for i in 0..nkeys(p) {
+        let n = node(p, i)?
+        if std.bytes.cmp(node_key(p, n), name) is .Equal { return (pg * 4096 + n.off + 8 + n.ksize, n.lohi) }
+    }
+    fail .DatabaseNotFound
+}
+
+/// The offset of the record of the named database, in a main database that is one leaf.
+priv fn record_at(data: [u8], name: str) -> u64 fails { Error } {
+    let main: Tree = newest_of(data)?.main
+    node_at(data, main.root, name)?.0
+}
+
+priv fn put_u64(mut data: Vec<u8>, at: u64, v: u64) {
+    for b in 0u64..8 { data[at + b] = ((v >> (b * 8)) & 255).to_u8() }
+}
+
+priv fn put_u16(mut data: Vec<u8>, at: u64, v: u64) {
+    data[at] = (v & 255).to_u8()
+    data[at + 1] = ((v >> 8) & 255).to_u8()
+}
+
+/// Creates the shapes, applies `damage` to the file and runs `probe` on the reopened environment.
+priv fn broken(path: str, damage: fn(mut Vec<u8>) -> (), probe: Env -> () from { probe } fails E)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, Error, E } {
+    let options: Options = Options { max_dbs: 4, durability: .Deferred }
+    with_env(path, options) { env => shapes(env)? }?
+    let data: Vec<u8> = std.sys.Fs.read("$path/data.mdb")?
+    damage(mut data)
+    std.sys.Fs.write("$path/data.mdb", data)?
+    with_env(path, options) { env => probe(env)? }?
+}
+
+/// Sets `txnid` of the newest meta page to the largest value.
+priv fn last_txnid(mut data: Vec<u8>) {
+    let newest: u64 = if get_u64(data, 4096 + 144) > get_u64(data, 144) { 4096 } else { 0 }
+    put_u64(mut data, newest + 144, std.u64.MAX)
+}
+
+priv fn expect_older_meta(env: Env) needs { std.sys.Fs } fails { Error } {
+    assert env.info()?.last_txn == 0
+    env.write { mut w =>
+        let p = w.create_db("p")?
+        w.put(p, "k", "v")?
+    }?
+}
+
+test "a meta page with the largest transaction id is not used" {
+    provide { std.sys.Host } {
+        with_dir { path => broken(path, last_txnid) { env => expect_older_meta(env)? }? }?
+    }
+}
+
+priv fn clear_main(mut w: WriteTxn) {
+    let root = w.as_read().main_db()
+    assert (try w.clear(root)) is .Err(.Corrupted)
+    assert (try w.put(root, "k", "v")) is .Err(.TxnFailed)
+}
+
+/// Makes the record of "p" name the main database's own root.
+priv fn point_record_at_main(mut data: Vec<u8>) {
+    let found: Result<(u64, u64), Error> = try main_and_record(data, "p")
+    if found is .Ok(at) { put_u64(mut data, at.1 + 40, at.0) }
+}
+
+priv fn main_and_record(data: [u8], name: str) -> (u64, u64) fails { Error } {
+    (newest_of(data)?.main.root, record_at(data, name)?)
+}
+
+test "clearing the main database stops at a record that names its root" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, point_record_at_main) { env =>
+                let w = env.begin_write()?
+                clear_main(mut w)
+                w.abort()
+            }?
+        }?
+    }
+}
+
+/// Turns the branch root of "p" into a `LEAF2` leaf of 1-byte items with 4080 of them.
+priv fn leaf2_of_bytes(mut data: Vec<u8>) {
+    let found: Result<u64, Error> = try record_at(data, "p")
+    if found is .Ok(record) {
+        let root: u64 = get_u64(data, record + 40) * 4096
+        put_u16(mut data, root + 8, 1)
+        put_u16(mut data, root + 10, 0x22)
+        put_u16(mut data, root + 12, 8176)
+        put_u16(mut data, root + 14, 8176)
+    }
+}
+
+priv fn expect_p_corrupted(mut w: WriteTxn) fails { Error } {
+    let p = w.as_read().open_db("p")?
+    assert (try probe_read(w.as_read(), p)) is .Err(.Corrupted)
+    assert (try w.put(p, "zz", "v")) is .Err(.Corrupted)
+}
+
+priv fn probe_read(t: ReadTxn, db: Db) fails { Error } {
+    let c = t.cursor(db)
+    defer c.close()
+    while c.next(t)? is .Some(_) {}
+    let _ = t.get(db, value8(299))?
+}
+
+test "a LEAF2 page claiming more items than fit pointers is refused" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, leaf2_of_bytes) { env =>
+                let w = env.begin_write()?
+                let out: Result<(), Error> = try expect_p_corrupted(mut w)
+                w.abort()
+                out?
+            }?
+        }?
+    }
+}
+
+/// Gives every `LEAF2` page more free space than a page holds.
+priv fn wild_leaf2_room(mut data: Vec<u8>) {
+    for pg in 2..data.len() / 4096 {
+        if data[pg * 4096 + 10] == 0x22u8 { put_u16(mut data, pg * 4096 + 14, 0xfffe) }
+    }
+}
+
+priv fn delete_fixed(mut w: WriteTxn) fails { Error } {
+    let f = w.as_read().open_multi_db("f")?
+    for i in 0u64..2000 { assert w.delete_value(f, "many", value8((i * 7) % 2000))? }
+    assert w.as_read().len(f)? == 0
+}
+
+test "a LEAF2 page with impossible free space is still rebalanced" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, wild_leaf2_room) { env => env.write { mut w => delete_fixed(mut w)? }? }?
+        }?
+    }
+}
+
+/// Empties the sub-page of "few".
+priv fn empty_sub_page(mut data: Vec<u8>) {
+    let found: Result<(u64, u64), Error> = try sub_page_at(data)
+    if found is .Ok(at) {
+        put_u16(mut data, at.0 + 12, 16)
+        put_u16(mut data, at.0 + 14, at.1)
+    }
+}
+
+priv fn sub_page_at(data: [u8]) -> (u64, u64) fails { Error } {
+    let record: u64 = record_at(data, "d")?
+    node_at(data, get_u64(data, record + 40), "few")?
+}
+
+priv fn expect_empty_values_refused(t: ReadTxn) fails { Error } {
+    let d = t.open_multi_db("d")?
+    let c = t.cursor(d)
+    defer c.close()
+    assert (try to_last(t, mut c)) is .Err(.Corrupted)
+    assert (try step_back(t, mut c)) is .Err(.Corrupted)
+    assert (try to_last_value(t, mut c)) is .Err(.Corrupted)
+    assert (try read_few(t, d)) is .Err(.Corrupted)
+}
+
+priv fn to_last(t: ReadTxn, mut c: Cursor) fails { Error } { let _ = c.last(t)? }
+
+priv fn step_back(t: ReadTxn, mut c: Cursor) fails { Error } { let _ = c.prev(t)? }
+
+priv fn to_last_value(t: ReadTxn, mut c: Cursor) fails { Error } {
+    let _ = c.find(t, "few")?
+    let _ = c.last_value(t)?
+}
+
+priv fn read_few(t: ReadTxn, db: MultiDb) fails { Error } { let _ = t.get(db, "few")? }
+
+test "a sub-page without values is refused" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, empty_sub_page) { env => env.read { t => expect_empty_values_refused(t)? }? }?
+        }?
+    }
+}
+
+/// Zeroes the page counts and depth of every record and sets its entry count to the largest.
+priv fn wild_counts(mut data: Vec<u8>) {
+    for name in ["p", "d", "f"] {
+        let found: Result<u64, Error> = try record_at(data, name)
+        if found is .Ok(record) {
+            put_u16(mut data, record + 6, 0)
+            for field in [8u64, 16, 24] { put_u64(mut data, record + field, 0) }
+            put_u64(mut data, record + 32, std.u64.MAX)
+        }
+    }
+}
+
+/// Grows, shrinks and removes every database.
+priv fn churn(mut w: WriteTxn) fails { Error } {
+    let p = w.as_read().open_db("p")?
+    let d = w.as_read().open_multi_db("d")?
+    let f = w.as_read().open_multi_db("f")?
+    for i in 300u64..600 { w.put(p, value8(i), Vec.filled(40, 3u8))? }
+    w.put(p, "huge", Vec.filled(20000, 3u8))?
+    for i in 0u64..600 { let _ = w.delete(p, value8(i))? }
+    assert w.delete(p, "big")?
+    w.put(d, "few", "4")?
+    assert w.delete_value(d, "few", "1")?
+    for i in 0u64..2000 { assert w.delete_value(f, "many", value8(i))? }
+    w.put(f, "many", value8(1))?
+    w.remove_db(p)?
+    w.remove_db(d)?
+    w.remove_db(f)?
+}
+
+test "tree records with impossible counts do not overflow them" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            broken(path, wild_counts) { env => env.write { mut w => churn(mut w)? }? }?
+        }?
+    }
+}

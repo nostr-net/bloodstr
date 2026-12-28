@@ -1,0 +1,63 @@
+namespace nostr.lmdb
+
+priv fn encoded(event: nostr.Event) -> Vec<u8> {
+    let buffer = std.bytes.Bytes.new()
+    let start = encode_event(event, mut buffer)
+    buffer.view_of()[start..].to_vec()
+}
+
+priv fn read_back(bytes: [u8]) -> nostr.Event fails { lmdb.Error } { to_event(decode_event(bytes)?)? }
+
+priv fn sample(keys: nostr.Keys, kind: u16, created_at: u64, content: str, rows: [Vec<str>]) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let draft = nostr.Draft {
+        kind: nostr.Kind.from_u16(kind)
+        content: content.clone()
+        tags: nostr.Tags.from_rows(rows)?
+        created_at: .Some(nostr.Timestamp.from_secs(created_at))
+    }
+    draft.sign(keys)?
+}
+
+priv fn round_trips(kind: u16, created_at: u64, content: str, rows: [Vec<str>])
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error, lmdb.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let event = sample(keys, kind, created_at, content, rows)?
+    let bytes = encoded(event)
+    assert read_back(bytes.view_of())? == event
+    // Past the padding at the end, every cut leaves a required part outside the buffer.
+    for cut in 0..bytes.len() - 3 {
+        let cut_read: Option<EventView> = try decode_event(bytes.view_of()[..cut])
+        assert cut_read is .None
+    }
+}
+
+test "events survive the flatbuffer form, truncated ones are refused" {
+    provide { std.sys.Host } {
+        round_trips(1, 1700000000, "hello", [["t", "nostr"], ["p", "abc", ""]])?
+        round_trips(0, 0, "", [])?
+        round_trips(65535, std.u64.MAX, "ünïcode", [[""], ["d", ""]])?
+    }
+}
+
+test "damaged buffers never trap" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let bytes = encoded(sample(keys, 1, 1700000000, "x", [["t", "y"]])?)
+        let damaged = bytes.clone()
+        let refused: u64 = 0
+        for i in 0..bytes.len() {
+            for bit in 0..8u8 {
+                damaged[i] = bytes[i] ^ (1u8 << bit)
+                let read: Option<nostr.Event> = try read_back(damaged.view_of())
+                if read is .None { refused += 1 }
+            }
+            damaged[i] = bytes[i]
+        }
+        assert refused > 0
+    }
+}

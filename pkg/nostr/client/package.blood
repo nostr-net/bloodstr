@@ -1,0 +1,20 @@
+/// `nostr.client`: connections to Nostr relays, `nostr.Relays` over them, NIP-77 sync, remote
+/// signing (NIP-46) and Wallet Connect (NIP-47). `.Fs` is declared only because `wsocket` declares
+/// it.
+Package {
+    name: "nostr.client"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Random, .Scheduler]
+    test_caps: [.Scheduler, .Stdio]
+    deps: [
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+        Dep { name: "wsocket", caps: [.Clock, .Fs, .Net, .Random] }
+        Dep { name: "negentropy" }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "cache", source: .Blood }
+        Dep { name: "schedule", source: .Blood, caps: [.Clock] }
+    ]
+    test_deps: [
+        Dep { name: "nostr.relay", caps: [.Clock, .Fs, .Net, .Random, .Scheduler] }
+    ]
+}

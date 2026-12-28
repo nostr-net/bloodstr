@@ -1,0 +1,382 @@
+/// NIP-77: reconciles the program's `nostr.Store` with relays, so that only the events one side
+/// lacks travel.
+namespace nostr.client
+
+/// Which way a sync moves events.
+@derive(Copy, Eq, Show)
+pub enum SyncDirection {
+    /// Fetch what only the relays have.
+    Down
+    /// Publish what only the store has.
+    Up
+    Both
+    /// Move nothing: only report the difference.
+    Compare
+}
+
+pub struct SyncOptions {
+    pub direction: SyncDirection = .Down
+    /// The relays to sync with, instead of the outbox relays of the filter or the read and write
+    /// relays.
+    pub to: Option<Vec<nostr.RelayUrl>> = .None
+    /// How long a relay has to show that it speaks NIP-77.
+    pub support_timeout: std.time.Duration = std.time.seconds(10)
+    /// The longest silence accepted from a relay afterwards.
+    pub idle_timeout: std.time.Duration = std.time.seconds(10)
+    /// Told the progress as it grows; a full channel misses updates.
+    pub progress: Option<view std.sync.Channel<SyncProgress>> = .None
+}
+
+/// Transfers found to be needed, and made: an upload counts once for every relay that lacks the
+/// event, a download once.
+@derive(Copy, Eq, Show)
+pub struct SyncProgress {
+    pub total: u64 = 0
+    pub done: u64 = 0
+}
+
+/// One relay or event a sync did not get through.
+pub struct SyncFailure {
+    pub relay: nostr.RelayUrl
+    pub refusal: nostr.Relays.Refusal
+    /// The event the relay did not take, or announced and did not deliver.
+    pub id: Option<nostr.EventId> = .None
+}
+
+/// What a sync found and did, over all its relays.
+pub struct SyncReport {
+    /// Only the store had them.
+    pub local: Vec<nostr.EventId> = []
+    /// Only relays had them.
+    pub remote: Vec<nostr.EventId> = []
+    /// Fetched and handed to the store.
+    pub received: Vec<nostr.EventId> = []
+    /// Accepted by a relay.
+    pub sent: Vec<nostr.EventId> = []
+    pub failed: Vec<SyncFailure> = []
+}
+
+/// A relay being synced with, and the IDs its requests go under.
+priv struct Peer {
+    target: Target
+    side: Side
+    id: str
+    download: str = ""
+}
+
+/// The IDs already in a list of the report that several relays add to.
+priv struct Reported {
+    local: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    remote: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    sent: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+}
+
+/// Whether `id` was new to the list.
+priv fn report_id(mut seen: std.BTreeMap<nostr.EventId, ()>, mut list: Vec<nostr.EventId>, id: nostr.EventId) -> bool {
+    if seen.contains(id) { return false }
+    seen.insert(id, ())
+    list.push(id)
+    true
+}
+
+/// Takes back what the relay still works on.
+priv fn close_peer(c: Hub, ticket: Ticket, peer: Peer) {
+    // Uploads still queued when the caller stops waiting are not sent.
+    if peer.side.uploading.len() > 0 { let _ = send_to(c, peer.target.key, .Withdraw { ticket }) }
+    if !peer.side.reconciled { let _ = send_to(c, peer.target.key, .Close { id: peer.id.clone() }) }
+    if peer.side.downloading { let _ = send_to(c, peer.target.key, .Close { id: peer.download.clone() }) }
+}
+
+priv fn fail_peer(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTreeMap<nostr.EventId, Fetch>,
+    move refusal: nostr.Relays.Refusal, mut report: SyncReport) {
+    if peer.side.over { return }
+    close_peer(c, ticket, peer)
+    abandon_side(mut peer.side, mut fetches)
+    report.failed.push(SyncFailure { relay: peer.target.url.clone(), refusal: move refusal })
+}
+
+priv fn queue_full() -> nostr.Relays.Refusal { .Unreachable { detail: "too many queued requests" } }
+
+/// The items of the store a reconciliation of `filter` starts from.
+priv fn local_items(filter: nostr.Filter) -> Vec<negentropy.Item> needs { nostr.Store } fails { Error } {
+    let ids: Vec<(nostr.EventId, nostr.Timestamp)> = nostr.Store.ids(filter) catch { e => fail Error.Store { cause: e } }
+    [negentropy.Item { timestamp: entry.1.secs, id: negentropy.Id { bytes: entry.0.bytes } } for entry in ids]
+}
+
+/// The relays to sync with, each with its filter.
+priv fn sync_targets(c: Hub, filter: nostr.Filter, to: Option<[nostr.RelayUrl]>, mut failures: Vec<nostr.Relays.Failure>)
+    -> (Vec<Target>, Vec<nostr.Filter>) needs { Services } {
+    let targets: Vec<Target> = []
+    if to is .Some(urls) {
+        reach_all(c, urls, mut targets, mut failures)
+    } else if nostr.Outbox.is_enabled() {
+        let own: Vec<nostr.Filter> = []
+        for share in outbox_split(c, filter) {
+            let .Some(target) = move reach(c, share.url, mut failures) else { continue }
+            if url_of(targets.view_of(), target.key) is .Some(_) { continue }
+            targets.push(move target)
+            own.push(share.filter.clone())
+        }
+        return (targets, own)
+    } else {
+        targets = role_targets(c, Roles.READ_WRITE)
+    }
+    let own: Vec<nostr.Filter> = [filter.clone() for _ in 0..targets.len()]
+    (targets, own)
+}
+
+/// Reconciles the events matching `filter` between the program's store and relays (NIP-77):
+/// `client.sync(filter, direction: .Both)?`. A relay that fails is reported in the result and
+/// keeps none of the others from syncing; an event only relays have is fetched from one of them.
+pub fn Client.sync(c: Client, filter: nostr.Filter, options: SyncOptions = SyncOptions {}) -> SyncReport
+    needs { Services, nostr.Store }
+    fails { Error } {
+    let done: Result<SyncReport, Error> = c.hub.with { h => try sync_with(h, filter, options) }
+    done?
+}
+
+priv fn sync_with(c: Hub, filter: nostr.Filter, options: SyncOptions)
+    -> SyncReport needs { Services, nostr.Store } fails { Error } {
+    let failures: Vec<nostr.Relays.Failure> = []
+    let to: Option<[nostr.RelayUrl]> = match options.to { .Some(urls) => .Some(urls.view_of()), .None => .None }
+    let (targets, own) = sync_targets(c, filter, to, mut failures)
+    if targets.len() == 0 && failures.len() == 0 { fail Error.NoRelays }
+    let report = SyncReport {
+        failed: [SyncFailure { relay: f.relay.clone(), refusal: f.refusal.clone() } for f in failures],
+    }
+    // The store is read for every relay before any is asked: a store that fails leaves no relay
+    // with an open request.
+    let peers: Vec<Peer> = []
+    let idle = nanoseconds(options.idle_timeout)
+    for i in 0..targets.len() {
+        let side = new_side(local_items(own[i])?, own[i], options.direction, idle)
+        peers.push(Peer { target: targets[i].clone(), side: move side, id: request_id() })
+    }
+    let ticket = open_box(c)?
+    defer release_box(c, ticket)
+    let patience = nanoseconds(options.support_timeout)
+    for i in 0..peers.len() {
+        let message = open_side(mut peers[i].side, std.sys.Clock.now(), patience)
+        let open: Command = .Open {
+            ticket, id: peers[i].id.clone(), filters: [own[i].clone()], mode: .Sync { message: move message, patience }
+        }
+        if !send_to(c, peers[i].target.key, move open) {
+            peers[i].side.over = true
+            report.failed.push(SyncFailure { relay: peers[i].target.url.clone(), refusal: queue_full() })
+        }
+    }
+    let outcome: Result<(), Error> = try reconcile(c, ticket, mut peers, options, mut report)
+    // Relays are left over only when the store failed.
+    for peer in peers { if !peer.side.over { close_peer(c, ticket, peer) } }
+    outcome?
+    report
+}
+
+/// Starts what can be started with the relay without waiting: uploads and the next download.
+priv fn start_work(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTreeMap<nostr.EventId, Fetch>,
+    mut report: SyncReport)
+    needs { nostr.Store, std.sys.Random, std.sys.Clock }
+    fails { Error } {
+    while take_upload(mut peer.side) is .Some(id) {
+        // An event that is gone meanwhile is not uploaded.
+        let found: Option<nostr.Event> = nostr.Store.event(id) catch { e => fail Error.Store { cause: e } }
+        let .Some(event) = move found else { continue }
+        let frame = std.json.encode(nostr.ClientMessage.Event(move event))
+        if !send_to(c, peer.target.key, .Publish { ticket, event_id: id, frame: move frame }) {
+            fail_peer(c, ticket, mut peer, mut fetches, queue_full(), mut report)
+            return
+        }
+        upload_queued(mut peer.side, id, std.sys.Clock.now())
+    }
+    if take_batch(mut peer.side, mut fetches, std.sys.Clock.now()) is .Some(ids) {
+        // Each batch has its own ID: a late `CLOSED` of the previous one must not end the next.
+        peer.download = request_id()
+        let filter = nostr.Filter { ids: .Some(ids.clone()) }
+        let open: Command = .Open { ticket, id: peer.download.clone(), filters: [move filter], mode: .Stored { limit: ids.len() } }
+        if !send_to(c, peer.target.key, move open) {
+            fail_peer(c, ticket, mut peer, mut fetches, queue_full(), mut report)
+            return
+        }
+    }
+    if side_done(peer.side) { peer.side.over = true }
+}
+
+priv fn peer_of(peers: [Peer], key: u64) -> Option<u64> {
+    for i in 0..peers.len() {
+        if peers[i].target.key == key && !peers[i].side.over { return .Some(i) }
+    }
+    .None
+}
+
+/// The first instant at which a relay has been silent too long.
+priv fn next_due(peers: [Peer]) -> Option<u64> {
+    let next: Option<u64> = .None
+    for peer in peers {
+        if side_due(peer.side) is .Some(at) { next = .Some(std.num.min(next ?? std.u64.MAX, at)) }
+    }
+    next
+}
+
+priv fn all_over(peers: [Peer]) -> bool {
+    for peer in peers { if !peer.side.over { return false } }
+    true
+}
+
+/// Why a relay did not answer in time.
+priv fn silence(c: Hub, key: u64) -> nostr.Relays.Refusal {
+    c.table.with { mut table =>
+        for entry in table {
+            if entry.key != key || entry.status == .Connected { continue }
+            return .Unreachable { detail: if entry.failure.is_empty() { "not connected" } else { entry.failure.clone() } }
+        }
+        .TimedOut
+    }
+}
+
+/// Whether the progress moved by a step a watcher can see: more was found, or another hundredth
+/// of it has moved.
+priv fn worth_telling(told: SyncProgress, progress: SyncProgress) -> bool {
+    progress.total != told.total || progress.done - told.done >= std.num.max(progress.total / 100, 1)
+}
+
+priv fn tell_progress(options: SyncOptions, progress: SyncProgress) {
+    if options.progress is .Some(channel) { let _ = channel.try_send(progress) }
+}
+
+priv fn reconcile(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, options: SyncOptions, mut report: SyncReport)
+    needs { Services, nostr.Store }
+    fails { Error } {
+    let seen = Reported {}
+    let fetches: std.BTreeMap<nostr.EventId, Fetch> = std.BTreeMap.new()
+    let progress = SyncProgress {}
+    let told = progress
+    loop {
+        if std.tasks.scope_cancelled() {
+            for i in 0..peers.len() {
+                let why = silence(c, peers[i].target.key)
+                fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
+            }
+            return
+        }
+        for i in 0..peers.len() {
+            if !peers[i].side.over { start_work(c, ticket, mut peers[i], mut fetches, mut report)? }
+        }
+        let over = all_over(peers.view_of())
+        if progress != told && (over || worth_telling(told, progress)) {
+            tell_progress(options, progress)
+            told = progress
+        }
+        if over { return }
+        // Nothing expected of anybody: a relay that failed just now left work to the others.
+        let .Some(due) = next_due(peers.view_of()) else { continue }
+        if move await_reply(c, ticket, .Some(due)) is .Some(answer) {
+            take_answer(c, ticket, mut peers, move answer, mut fetches, mut seen, mut progress, mut report)?
+        }
+        // Checked whether or not something came: a relay that keeps talking is silent all the same
+        // when nothing it says gets the sync further.
+        let now = std.sys.Clock.now()
+        for i in 0..peers.len() {
+            if side_due(peers[i].side) is .Some(at) && now >= at {
+                let why = silence(c, peers[i].target.key)
+                fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
+            }
+        }
+    }
+}
+
+priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: Reply,
+    mut fetches: std.BTreeMap<nostr.EventId, Fetch>, mut seen: Reported, mut progress: SyncProgress, mut report: SyncReport)
+    needs { nostr.Store, std.sys.Clock }
+    fails { Error } {
+    match move answer {
+        .Negentropy { from, message } => {
+            let .Some(i) = peer_of(peers.view_of(), from) else { return }
+            let answered: Result<Option<Round>, nostr.Relays.Refusal> = try take_neg_msg(mut peers[i].side, message, std.sys.Clock.now())
+            let round: Option<Round> = match move answered {
+                .Ok(round) => round
+                .Err(why) => {
+                    fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
+                    return
+                }
+            }
+            let .Some(found) = move round else { return }
+            for id in found.local {
+                let _ = report_id(mut seen.local, mut report.local, id)
+                // Every relay that lacks an event gets it.
+                if peers[i].side.direction is .Up | .Both { progress.total += 1 }
+            }
+            for id in found.remote {
+                // An event several relays have is fetched once.
+                if report_id(mut seen.remote, mut report.remote, id) && peers[i].side.direction is .Down | .Both {
+                    progress.total += 1
+                }
+            }
+            match move found.reply {
+                .Some(payload) => {
+                    let frame = std.json.encode(nostr.ClientMessage.NegMsg {
+                        subscription_id: nostr.SubscriptionId.new(peers[i].id), message: move payload
+                    })
+                    if !send_to(c, peers[i].target.key, .Send { frame: move frame }) {
+                        fail_peer(c, ticket, mut peers[i], mut fetches, queue_full(), mut report)
+                    }
+                }
+                // Sends `NEG-CLOSE`.
+                .None => { let _ = send_to(c, peers[i].target.key, .Close { id: peers[i].id.clone() }) }
+            }
+        }
+        .Event { from, event } => {
+            let .Some(i) = peer_of(peers.view_of(), from) else { return }
+            if !take_fetched(mut peers[i].side, event, mut fetches, std.sys.Clock.now()) { return }
+            let id = event.id
+            let _ = nostr.Store.save(event) catch { e => fail Error.Store { cause: e } }
+            report.received.push(id)
+            progress.done += 1
+        }
+        .Ok { from, event_id, refusal } => {
+            let .Some(i) = peer_of(peers.view_of(), from) else { return }
+            if !take_ok(mut peers[i].side, event_id, std.sys.Clock.now()) { return }
+            match move refusal {
+                .None => {
+                    let _ = report_id(mut seen.sent, mut report.sent, event_id)
+                    progress.done += 1
+                }
+                .Some(why) => report.failed.push(SyncFailure { relay: peers[i].target.url.clone(), refusal: move why, id: .Some(event_id) })
+            }
+        }
+        .Ended { from, request, refusal, complete } => {
+            let .Some(i) = peer_of(peers.view_of(), from) else { return }
+            if peers[i].side.downloading && request == peers[i].download {
+                let undelivered = end_batch(mut peers[i].side, mut fetches, std.sys.Clock.now())
+                // `EOSE` ends a batch whatever arrived; a bare `CLOSED` only once everything has.
+                if move refusal is .Some(why) {
+                    fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
+                } else if !complete && !undelivered.is_empty() {
+                    fail_peer(c, ticket, mut peers[i], mut fetches,
+                        nostr.Relays.Refusal.rejected("the download was closed before all requested events arrived"), mut report)
+                } else {
+                    for id in undelivered {
+                        report.failed.push(SyncFailure {
+                            relay: peers[i].target.url.clone(),
+                            refusal: nostr.Relays.Refusal.rejected("the event did not arrive"),
+                            id: .Some(id),
+                        })
+                    }
+                }
+            } else if !peers[i].side.reconciled && request == peers[i].id {
+                let why: nostr.Relays.Refusal = match move refusal {
+                    .Some(why) => why
+                    .None => nostr.Relays.Refusal.rejected("the reconciliation was closed")
+                }
+                fail_peer(c, ticket, mut peers[i], mut fetches, move why, mut report)
+            }
+        }
+        .Notice { from, message } => {
+            let .Some(i) = peer_of(peers.view_of(), from) else { return }
+            if refused_by(peers[i].side, message) {
+                fail_peer(c, ticket, mut peers[i], mut fetches,
+                    .Rejected { prefix: .Some(.Unsupported), message: "negentropy not supported: $message" }, mut report)
+            }
+        }
+        _ => {}
+    }
+}

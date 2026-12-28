@@ -1,0 +1,45 @@
+namespace nostr.client
+
+/// What a client lets in. A program that wants other rules provides its own layer; a wrapping
+/// layer with `..` changes one of them.
+pub shareable service Admission default Admission.All {
+    /// Whether the relay may be added.
+    fn add(relay: nostr.RelayUrl) -> bool
+    /// Asked before every connection attempt. Cancelled when the relay is no longer wanted.
+    fn connect(relay: nostr.RelayUrl) -> bool
+    /// Whether to take a verified event the relay sent.
+    fn event(relay: nostr.RelayUrl, event: nostr.Event) -> bool
+    /// The event answering the relay's NIP-42 `challenge`, or `.None` to stay anonymous. It is
+    /// asked in a task of its own, so a slow signer holds up nothing else.
+    fn authenticate(relay: nostr.RelayUrl, challenge: str) -> Option<nostr.Event>
+}
+
+/// Admits everything and never authenticates.
+pub layer Admission.All: Admission {
+    fn add(_relay: nostr.RelayUrl) -> bool { true }
+    fn connect(_relay: nostr.RelayUrl) -> bool { true }
+    fn event(_relay: nostr.RelayUrl, _event: nostr.Event) -> bool { true }
+    fn authenticate(_relay: nostr.RelayUrl, _challenge: str) -> Option<nostr.Event> { .None }
+}
+
+/// Authenticates to relays that ask, with the signer around it:
+/// `provide { nostr.Signer.Local(keys), nostr.client.Admission.Signing } { .. }`.
+pub layer Admission.Signing: Admission needs { Admission, nostr.Signer, std.Log } {
+    fn authenticate(relay: nostr.RelayUrl, challenge: str) -> Option<nostr.Event> {
+        match move try nostr.Signer.sign(nostr.nip42.auth(relay, challenge)) {
+            .Ok(event) => .Some(event)
+            .Err(e) => {
+                if std.Log.enabled(.Error, LOG) {
+                    let url = "$relay"
+                    let why = "$e"
+                    std.Log.log(.Error, LOG, "Cannot sign the authentication.", [.Str("url", url), .Str("error", why)])
+                }
+                .None
+            }
+        }
+    }
+    ..
+}
+
+/// The log target of the client.
+priv const LOG: str = "nostr.client"

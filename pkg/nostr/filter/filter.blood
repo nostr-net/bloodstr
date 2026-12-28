@@ -1,0 +1,137 @@
+namespace nostr
+
+/// Selects events (`REQ`, `COUNT`, stores). Values of one list are alternatives, and all
+/// given fields must match. An absent list matches everything, an empty one nothing.
+@derive(Eq, Show)
+pub struct Filter {
+    pub ids: Option<Vec<EventId>> = .None
+    pub authors: Option<Vec<PublicKey>> = .None
+    pub kinds: Option<Vec<Kind>> = .None
+    /// The `#<letter>` queries.
+    pub tags: std.BTreeMap<TagLetter, Vec<str>> = std.BTreeMap.new()
+    /// Events must not be older than this.
+    pub since: Option<Timestamp> = .None
+    /// Events must not be newer than this.
+    pub until: Option<Timestamp> = .None
+    /// NIP-50 search text.
+    pub search: Option<str> = .None
+    /// How many stored events to return at most.
+    pub limit: Option<u64> = .None
+}
+
+/// The `tags` of a filter literal: `Filter { tags: Filter.tag_queries([(TagLetter.T, "blood")]) }`.
+/// Values of the same letter are alternatives.
+pub fn Filter.tag_queries(values: [(TagLetter, view str)]) -> std.BTreeMap<TagLetter, Vec<str>> {
+    let f = Filter {}
+    for (name, value) in values { f.insert_tag(name, value.to_owned()) }
+    let Filter { tags, .. } = f
+    tags
+}
+
+/// Accepts one more value for the tag `name`.
+pub fn Filter.insert_tag(mut f: Filter, name: TagLetter, value: str) {
+    let values = f.tags.remove(name) ?? []
+    values.push(value.clone())
+    f.tags.insert(name, move values)
+}
+
+/// The public keys the filter names, as authors or in `#p`, sorted and each once.
+pub fn Filter.public_keys(f: Filter) -> Vec<PublicKey> {
+    let keys: Vec<PublicKey> = []
+    if f.authors is .Some(authors) { keys.append_copy(authors) }
+    if f.tags.get_view(TagLetter.P) is .Some(values) {
+        for value in values { if (try PublicKey.from_hex(value)) is .Ok(key) { keys.push(key) } }
+    }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+/// The same filter with each value of each list once, sorted. A list costs what a client writes
+/// into it: whoever walks an index once per value does so over this.
+pub fn Filter.deduped(f: Filter) -> Filter {
+    let ids: Option<Vec<EventId>> = match f.ids { .Some(ids) => .Some(distinct(ids)), .None => .None }
+    let authors: Option<Vec<PublicKey>> = match f.authors { .Some(keys) => .Some(distinct(keys)), .None => .None }
+    let kinds: Option<Vec<Kind>> = match f.kinds { .Some(kinds) => .Some(distinct(kinds)), .None => .None }
+    let tags: std.BTreeMap<TagLetter, Vec<str>> = std.BTreeMap.new()
+    f.tags.for_each { name, values =>
+        let once = [value.clone() for value in values]
+        once.sort()
+        once.dedup()
+        tags.insert(name, move once)
+    }
+    Filter { ids, authors, kinds, tags, since: f.since, until: f.until, search: f.search.clone(), limit: f.limit }
+}
+
+priv fn distinct<T: Ord + std.Eq + std.Copy>(values: Vec<T>) -> Vec<T> {
+    let once: Vec<T> = []
+    once.append_copy(values)
+    once.sort()
+    once.dedup()
+    once
+}
+
+priv fn read_slot<T: std.Json>(mut pull: std.json.Pull, name: str, mut slot: Option<T>, mut seen: u32, bit: u32) fails { std.json.Bad } {
+    if (seen & (1 << bit)) != 0 { fail json_duplicate(pull.offset(), name) }
+    seen |= 1 << bit
+    slot = pull.decode<Option<T>>()?
+}
+
+priv fn put_field<T: std.Json>(mut out: [u8], mut at: u64, name: str, value: Option<T>, mut first: bool) {
+    if value is .Some(v) {
+        put_key(mut out, mut at, name, mut first)
+        std.Json.to_json(v, mut out, mut at)
+    }
+}
+
+impl std.Json for Filter {
+    fn to_json(x: Filter, mut out: [u8], mut at: u64) {
+        let first = true
+        put_bytes(mut out, mut at, b"{")
+        put_field(mut out, mut at, "ids", x.ids, mut first)
+        put_field(mut out, mut at, "authors", x.authors, mut first)
+        put_field(mut out, mut at, "kinds", x.kinds, mut first)
+        put_field(mut out, mut at, "search", x.search, mut first)
+        put_field(mut out, mut at, "since", x.since, mut first)
+        put_field(mut out, mut at, "until", x.until, mut first)
+        put_field(mut out, mut at, "limit", x.limit, mut first)
+        x.tags.for_each { name, values =>
+            put_key(mut out, mut at, "#$name", mut first)
+            std.Json.to_json(values, mut out, mut at)
+        }
+        put_bytes(mut out, mut at, b"}")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Filter fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    /// Unknown keys are ignored, except `#` and a character that is no letter.
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Filter fails { std.json.Bad } {
+        let f = Filter {}
+        let seen: u32 = 0
+        let pull = json_pull(bytes[at..])
+        pull.enter_object()?
+        while pull.next_field_key()? is .Some(raw) {
+            let key = std.json.key_str(raw)?
+            match key {
+                "ids" => read_slot(mut pull, key, mut f.ids, mut seen, 0)?
+                "authors" => read_slot(mut pull, key, mut f.authors, mut seen, 1)?
+                "kinds" => read_slot(mut pull, key, mut f.kinds, mut seen, 2)?
+                "search" => read_slot(mut pull, key, mut f.search, mut seen, 3)?
+                "since" => read_slot(mut pull, key, mut f.since, mut seen, 4)?
+                "until" => read_slot(mut pull, key, mut f.until, mut seen, 5)?
+                "limit" => read_slot(mut pull, key, mut f.limit, mut seen, 6)?
+                _ => {
+                    if key.starts_with("#") && key.char_count() == 2 {
+                        let here = at + pull.offset()
+                        let name = TagLetter.of(key[1..]) ?? fail json_expected(here, "a `#<letter>` key")
+                        let values: Vec<str> = pull.decode()?
+                        f.tags.insert(name, move values)
+                    } else {
+                        let _ = pull.read_raw()?
+                    }
+                }
+            }
+        }
+        at += pull.offset()
+        f
+    }
+    fn absent() -> Filter fails { std.json.Bad } { fail json_missing("a filter") }
+}

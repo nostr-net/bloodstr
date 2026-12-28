@@ -1,0 +1,81 @@
+/// Which relays are reached through a SOCKS5 proxy, and what a connection says of its client.
+namespace nostr.client
+
+priv const HIDDEN: str = "ws://2jsnlhfnelig5acq6iacydmzdbdmg7xwunm4xl6qwbvzacw4lwrjmlyd.onion"
+
+/// The proxy each relay was dialed through, as `url proxy`.
+priv fn proxies(net: view std.sync.Shared<std.sync.Mutex<FakeNet>>) -> Vec<str> {
+    net.with_mutex { mut n =>
+        let out: Vec<str> = []
+        for dial in n.dials {
+            let via: str = match dial.proxy { .Some(address) => "$address", .None => "direct" }
+            out.push("${dial.url} $via")
+        }
+        out.sort()
+        out
+    }
+}
+
+/// Dials a clearnet and an onion relay with `proxy` as the client's setting.
+priv fn dialed_with(proxy: Proxy) -> Vec<str>
+    needs { std.tasks.Tasks, Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sim.ClockCtrl }
+    fails { nostr.Error, Error } {
+    let net = new_net([A, HIDDEN])?
+    defer close_net(move net)
+    provide { Transport.Fake(net.share()) } {
+        run(relays: [A, HIDDEN], proxy: proxy) { client =>
+            assert client.wait_connected(seconds(5))? == 2
+        }?
+    }
+    proxies(net)
+}
+
+test "without a proxy every relay is dialed directly" {
+    provide { Virtual } {
+        assert dialed_with(.Direct)? == ["$HIDDEN direct", "$A direct"]
+    }
+}
+
+test "a SOCKS5 proxy carries every relay" {
+    provide { Virtual } {
+        let proxy = std.sys.SocketAddr.localhost(9050)
+        assert dialed_with(.Socks5(proxy))? == ["$HIDDEN $proxy", "$A $proxy"]
+    }
+}
+
+test "an onion proxy carries onion relays only" {
+    provide { Virtual } {
+        let proxy = std.sys.SocketAddr.localhost(9050)
+        assert dialed_with(.Onion(proxy))? == ["$HIDDEN $proxy", "$A direct"]
+    }
+}
+
+test "a relay's own proxy setting replaces the client's" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            let own = std.sys.SocketAddr.localhost(1080)
+            run(proxy: .Socks5(std.sys.SocketAddr.localhost(9050))) { client =>
+                let _ = client.add_relay(url(A)?, RelayOptions { proxy: .Some(.Direct) })?
+                let _ = client.add_relay(url(B)?, RelayOptions { proxy: .Some(.Socks5(own)) })?
+                assert client.wait_connected(seconds(5))? == 2
+            }?
+            assert proxies(net) == ["$A direct", "$B $own"]
+        }
+    }
+}
+
+test "the upgrade request names the client" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()) } {
+            run(relays: [A]) { client => assert client.wait_connected(seconds(5))? == 1 }?
+            let sent: Vec<str> = net.with_mutex { mut n => ["${h.0}: ${h.1}" for h in n.dials[0].headers] }
+            assert sent == ["user-agent: bloodstr/0.1.0"]
+        }
+    }
+}

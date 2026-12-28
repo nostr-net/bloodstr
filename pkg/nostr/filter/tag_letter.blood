@@ -1,0 +1,42 @@
+namespace nostr
+
+/// A tag name of exactly one ASCII letter, the only names relays index.
+///
+/// Letters order alphabetically with the lowercase one first: `a < A < b < B`.
+@derive(Copy, Eq, Hash)
+pub struct TagLetter { priv byte: u8 }
+
+pub const TagLetter.A: TagLetter = TagLetter { byte: 'a' }
+pub const TagLetter.D: TagLetter = TagLetter { byte: 'd' }
+pub const TagLetter.E: TagLetter = TagLetter { byte: 'e' }
+pub const TagLetter.K: TagLetter = TagLetter { byte: 'k' }
+pub const TagLetter.P: TagLetter = TagLetter { byte: 'p' }
+pub const TagLetter.Q: TagLetter = TagLetter { byte: 'q' }
+pub const TagLetter.R: TagLetter = TagLetter { byte: 'r' }
+pub const TagLetter.T: TagLetter = TagLetter { byte: 't' }
+pub const TagLetter.UPPER_A: TagLetter = TagLetter { byte: 'A' }
+pub const TagLetter.UPPER_E: TagLetter = TagLetter { byte: 'E' }
+pub const TagLetter.UPPER_K: TagLetter = TagLetter { byte: 'K' }
+pub const TagLetter.UPPER_P: TagLetter = TagLetter { byte: 'P' }
+
+/// The letter, if `text` is exactly one ASCII letter.
+@inline
+pub fn TagLetter.of(text: str) -> Option<TagLetter> {
+    if text.len() == 1 && std.text.is_ascii_alpha(text.byte(0)) { .Some(TagLetter { byte: text.byte(0) }) } else { .None }
+}
+
+/// Parses a string of exactly one ASCII letter.
+pub fn TagLetter.parse(text: str) -> TagLetter fails { Error } {
+    TagLetter.of(text) ?? fail Error.InvalidTag { name: text.clone() }
+}
+
+/// The ASCII letter.
+pub fn TagLetter.to_byte(t: TagLetter) -> u8 { t.byte }
+
+impl Ord for TagLetter {
+    fn cmp(a: TagLetter, b: TagLetter) -> Ordering {
+        std.text.ascii_lower(a.byte).cmp(std.text.ascii_lower(b.byte)).then(b.byte.cmp(a.byte))
+    }
+    fn unordered(_v: TagLetter) -> bool { false }
+}
+impl Show for TagLetter { fn show(x: TagLetter, mut s: str) { s.push_byte(x.byte & 127) } }

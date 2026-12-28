@@ -1,0 +1,85 @@
+/// The Nostr protocol: events, keys, filters, messages and NIPs.
+namespace nostr
+
+/// Why a core operation, or a NIP that only reads events, failed.
+@derive(Eq)
+pub enum Error {
+    /// Not hex of the required length.
+    InvalidHex
+    /// A byte string of the wrong length.
+    WrongLength { expected: u64, len: u64 }
+    InvalidPublicKey
+    /// Zero, or not below the curve order.
+    InvalidSecretKey
+    InvalidEventId
+    InvalidAddress
+    /// Not a decimal number in the range of its field.
+    InvalidNumber
+    /// The ID is not the hash of the event.
+    IdMismatch
+    BadSignature
+    WrongKind { expected: Kind, found: Kind }
+    /// A tag without any field.
+    EmptyTag
+    MissingTag { name: str }
+    MissingField { tag: str, index: u64 }
+    /// A typed `parse` met a tag it does not define.
+    UnknownTag { name: str }
+    /// A field of the tag has a value its NIP does not allow.
+    InvalidTag { name: str }
+    InvalidUrl { at: u64 }
+    /// A relay URL that is neither `ws` nor `wss`.
+    UnsupportedScheme { scheme: str }
+    UrlTooLong { len: u64, max: u64 }
+    InvalidDomain
+    Bech32 { cause: bech32.Error }
+    /// A bech32 string of another kind of entity.
+    WrongPrefix { prefix: str }
+    InvalidTlv
+    /// A NIP-19 entity without a record it needs.
+    MissingTlv { kind: u8 }
+    TlvTooLong { len: u64 }
+    /// The operating system gave no random bytes.
+    Random { errno: std.os.Errno }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .InvalidHex => s.push("not hex of the required length")
+            .WrongLength { expected, len } => s.push("expected $expected bytes, found $len")
+            .InvalidPublicKey => s.push("not a public key")
+            .InvalidSecretKey => s.push("not a secret key")
+            .InvalidEventId => s.push("not an event ID")
+            .InvalidAddress => s.push("not an event address")
+            .InvalidNumber => s.push("not a decimal number in range")
+            .IdMismatch => s.push("the event ID is not the hash of the event")
+            .BadSignature => s.push("the signature does not match the event")
+            .WrongKind { expected, found } => s.push("expected an event of kind $expected, found kind $found")
+            .EmptyTag => s.push("a tag has no fields")
+            .MissingTag { name } => s.push("no `$name` tag")
+            .MissingField { tag, index } => s.push("the `$tag` tag has no field $index")
+            .UnknownTag { name } => s.push("unknown tag `$name`")
+            .InvalidTag { name } => s.push("invalid `$name` tag")
+            .InvalidUrl { at } => s.push("invalid URL at byte $at")
+            .UnsupportedScheme { scheme } => s.push("`$scheme` is not a relay URL scheme")
+            .UrlTooLong { len, max } => s.push("a URL of $len bytes, at most $max are allowed")
+            .InvalidDomain => s.push("invalid international domain name")
+            .Bech32 { cause } => s.push("$cause")
+            .WrongPrefix { prefix } => s.push("a bech32 string of another kind, `$prefix`")
+            .InvalidTlv => s.push("broken TLV data")
+            .MissingTlv { kind } => s.push("no TLV record of type $kind")
+            .TlvTooLong { len } => s.push("a TLV value of $len bytes, at most 255 fit")
+            .Random { errno } => s.push("no random bytes: $errno")
+        }
+    }
+}
+
+/// 32 bytes from the operating system.
+priv fn random_32() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let bytes = std.sys.Random.bytes(32) catch { errno => fail Error.Random { errno } }
+    let out: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut out, bytes)
+    std.mem.volatile_zero(mut bytes)
+    out
+}

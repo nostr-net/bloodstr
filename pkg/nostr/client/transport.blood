@@ -1,0 +1,32 @@
+namespace nostr.client
+
+/// How connections to relays are made: sockets by default, the page's `WebSocket` in a browser,
+/// a fake network in a test.
+pub shareable service Transport default Transport.Sockets {
+    fn connect(url: nostr.RelayUrl, config: wsocket.Config) -> wsocket.Conn fails { wsocket.Error }
+    /// `true` on a host with one thread, where connections only move while the host gets a turn:
+    /// the client then starts no task and runs its relays inside the calls that wait. The
+    /// services a relay uses there are those around the waiting call, not those around `run`.
+    fn is_hosted() -> bool
+    /// Hosted transports only: lets the host deliver, waiting at most `timeout`.
+    fn turn(timeout: std.time.Duration)
+}
+
+/// TCP, TLS and SOCKS5 sockets (`wsocket`).
+pub layer Transport.Sockets: Transport
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } {
+    fn connect(url: nostr.RelayUrl, config: wsocket.Config) -> wsocket.Conn fails { wsocket.Error } {
+        wsocket.connect(url.as_url().parts.clone(), config)?
+    }
+    fn is_hosted() -> bool { false }
+    fn turn(_timeout: std.time.Duration) {}
+}
+
+/// The layers a client needs: `provide { std.sys.Host, std.tasks.PoolTasks,
+/// nostr.client.Defaults }`. Provide one of the services again inside to change it alone.
+pub bundle Defaults = { Transport.Sockets, Admission.All, AuthPrompt.Ignore, nostr.Outbox.None, std.Log.Null }
+
+/// The services of code that waits on a client: the rows of the functions calling it.
+pub bundle Services = {
+    Transport, Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll,
+}

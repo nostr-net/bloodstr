@@ -1,0 +1,24 @@
+namespace unicode
+
+test "hashtags are lowercased with the full Unicode mapping" {
+    assert lowercase("NoStR ÄÖ") == "nostr äö"
+    assert lowercase("İ") == "i\u{307}"
+    assert lowercase("ΟΔΟΣ ΣΟΦΟΣ. Σ") == "οδος σοφος. σ"
+    assert lowercase("Α'Σ'Α") == "α'σ'α"
+    // A combining mark far from the Latin ones is looked past.
+    assert lowercase("ΑΣ\u{e0100}Α") == "ασ\u{e0100}α"
+    assert lowercase("\u{a7ce}") == "\u{a7cf}"
+}
+
+test "lowercase of ascii keeps everything but the capitals" {
+    assert lowercase("") == ""
+    assert lowercase("Blood-25_Ok") == "blood-25_ok"
+}
+
+test "lowercasing twice changes nothing" {
+    verify.property(name: "lowercase_twice", trials: 500) { mut t =>
+        let s = t.utf8(64)
+        let once = lowercase(s)
+        lowercase(once) == once
+    }
+}

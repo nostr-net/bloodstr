@@ -1,0 +1,53 @@
+/// `nostr.browser.Signer` against the `window.nostr` of a page; `../signer.mjs` drives it.
+namespace wasm_check.signer
+
+/// The NIP-19 test key used as the other side of the encryption.
+priv const PEER: str = "npub1drvpzev3syqt0kjrls50050uzf25gehpz9vgdw08hvex7e0vgfeq0eseet"
+
+/// The text the operations sign and encrypt.
+priv const TEXT: str = "Testing browser signer"
+
+priv fn operation(op: u32) -> str needs { nostr.Signer } fails { nostr.Signer.Error } {
+    if op == 0 { return "${nostr.Signer.public_key()?}" }
+    if op == 1 {
+        let draft = nostr.Draft { kind: .TextNote, content: TEXT, created_at: .Some(nostr.Timestamp { secs: 1700000000 }) }
+        return std.json.encode(nostr.Signer.sign(draft)?)
+    }
+    let peer = nostr.PublicKey.parse(PEER) catch { e => fail nostr.Signer.Error.Failed { cause: e } }
+    match op {
+        2 => nostr.Signer.encrypt(peer, TEXT, .Nip04)?
+        3 => nostr.Signer.decrypt(peer, TEXT, .Nip04)?
+        4 => nostr.Signer.encrypt(peer, TEXT, .Nip44)?
+        _ => nostr.Signer.decrypt(peer, TEXT, .Nip44)?
+    }
+}
+
+priv fn report(op: u32) -> str needs { nostr.browser.Window, std.sys.Clock } {
+    if !nostr.browser.is_available() { return "error:no window.nostr" }
+    provide { nostr.browser.Signer } {
+        match (try operation(op)) {
+            .Ok(result) => "ok:$result"
+            .Err(e) => match e {
+                nostr.Signer.Error.Unavailable { reason } => "error:unavailable: $reason"
+                nostr.Signer.Error.Unsupported { .. } => "error:unsupported"
+                nostr.Signer.Error.Rejected { reason } => "error:rejected: $reason"
+                nostr.Signer.Error.BadResponse => "error:bad response"
+                _ => "error:failed"
+            }
+        }
+    }
+}
+
+/// Runs one operation and writes `ok:<result>` or `error:<why>` into `out`, returning the length.
+///
+/// `op`: 0 public key, 1 sign a note, 2 and 3 NIP-04 encrypt and decrypt, 4 and 5 NIP-44.
+@export("app_run")
+pub fn run(op: u32, mut out: [u8]) -> u32 {
+    let text = provide { nostr.browser.Page, std.sys.Clock.Live } {
+        provide { nostr.browser.Window.Page } { report(op) }
+    }
+    let bytes: [u8] = text
+    let n = std.num.min(bytes.len(), out.len())
+    let _ = std.slice.copy_bytes(mut out[0..n], bytes[0..n])
+    n.to_u32()
+}

@@ -1,0 +1,404 @@
+/// Connections: one owner task sends, receives and waits.
+namespace wsocket;
+
+/// What ended [[Conn.wait]] or [[Listener.wait]].
+@derive(std.Eq, std.Show, Copy)
+pub enum Wake {
+    /// The connection has a message or an error to report without blocking, or the listener a
+    /// pending connection.
+    Socket,
+    /// The caller's source at this index is ready.
+    Source(u32),
+    Timeout,
+}
+
+/// An open WebSocket connection. It must be consumed by [[Conn.close]] or [[Conn.abort]].
+pub linear struct Conn {
+    priv link: Link,
+    priv slot: std.sync.IoSlot,
+    priv proto: Proto,
+    /// A decoded message that has not been delivered yet.
+    priv ready: Option<Message> = .None,
+    /// A failure that has not been reported yet.
+    priv failed: Option<Error> = .None,
+    /// The last wake of `wait` was the socket, so ready sources go first.
+    priv socket_turn_used: bool = false,
+}
+
+/// Performs the server side of the upgrade on an accepted TCP (or Unix) socket within
+/// `config.handshake_timeout`.
+pub fn accept(move fd: std.os.Fd, config: Config = Config {}) -> Conn needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let deadline = deadline_after(config.handshake_timeout)
+    let socket = set_nonblocking(move fd)?
+    serve_handshake(.Plain { fd: socket }, std.sync.IoSlot.new(), config, deadline)?
+}
+
+/// Like [[accept]], with a TLS handshake as `server` first.
+pub fn accept_tls(move fd: std.os.Fd, server: tls.TlsServer, config: Config = Config {}) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(config.handshake_timeout)
+    let socket = set_nonblocking(move fd)?
+    let seed: [u8; 32] = match move try random_seed() {
+        .Ok(seed) => seed,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move socket)
+            fail e
+        }
+    }
+    let hs = tls.io.Handshake.server_manual(server, move socket, seed)
+    std.mem.volatile_zero(mut seed)
+    let slot = std.sync.IoSlot.new()
+    match move try finish_tls(move hs, mut slot, deadline) {
+        .Ok(finished) => match move finished {
+            .Ok(stream) => serve_handshake(.Tls { stream }, move slot, config, deadline)?,
+            .Err(e) => {
+                close_slot(move slot)
+                fail tls_error(e)
+            }
+        },
+        .Err(e) => {
+            close_slot(move slot)
+            fail e
+        }
+    }
+}
+
+priv fn serve_handshake(move link: Link, move slot: std.sync.IoSlot, config: Config, deadline: Option<u64>) -> Conn
+    needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    match move try server_handshake(mut link, mut slot, deadline) {
+        .Ok(_) => Conn { link, slot, proto: proto_new(.Server, config, "") },
+        .Err(e) => {
+            link_release(move link, false)
+            close_slot(move slot)
+            fail e
+        }
+    }
+}
+
+priv fn set_nonblocking(move fd: std.os.Fd) -> std.os.Fd needs { std.sys.Net } fails { Error } {
+    match move try std.sys.Net.set_nonblocking(fd, true) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail io_error(e)
+        }
+    }
+}
+
+/// A connection over a socket whose upgrade was done elsewhere. `buffered` holds bytes already
+/// read past the HTTP head.
+pub fn Conn.from_upgraded(move fd: std.os.Fd, role: Role, buffered: [u8] = "", config: Config = Config {}) -> Conn
+    needs { std.sys.Net } fails { Error } {
+    let socket = set_nonblocking(move fd)?
+    Conn { link: .Plain { fd: socket }, slot: std.sync.IoSlot.new(), proto: proto_new(role, config, buffered) }
+}
+
+/// Like [[Conn.from_upgraded]] for an established TLS stream over a non-blocking socket.
+pub fn Conn.from_upgraded_tls(move stream: tls.io.Stream, role: Role, buffered: [u8] = "", config: Config = Config {}) -> Conn {
+    Conn { link: .Tls { stream }, slot: std.sync.IoSlot.new(), proto: proto_new(role, config, buffered) }
+}
+
+priv fn conn_fail(mut c: Conn, e: Error) needs { std.sys.Net } {
+    // A reset after the closing handshake is an ordinary end.
+    let ended = e == .Closed || (e is .Io && (c.proto.state == .ClosedByPeer || c.proto.state == .Acked))
+    link_close(mut c.link, ended)
+    c.failed = .Some(if ended { Error.Closed } else { e })
+}
+
+/// Writes queued frames without blocking and answers whether all are out. A server drops the
+/// transport once the closing handshake is.
+priv fn conn_flush(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Random } fails { Error } {
+    loop {
+        if !link_is_open(c.link) { return true }
+        flush_pong(mut c.proto)?
+        if !link_write(mut c.link, mut c.proto.tx, mut c.proto.tx_at)? { return false }
+        if c.proto.pong is .None { break }
+    }
+    if proto_server_done(c.proto) { link_close(mut c.link, true) }
+    true
+}
+
+priv fn wants_write(c: Conn) -> bool {
+    c.proto.tx.len() > 0 || link_pending(c.link)
+}
+
+priv fn has_news(c: Conn) -> bool {
+    c.ready is .Some || c.failed is .Some || !link_is_open(c.link)
+}
+
+@derive(std.Eq, Copy)
+priv enum Progress {
+    /// There is a message or an error to report.
+    News,
+    /// Input arrived but completes no message yet.
+    More,
+    /// Nothing to do until the socket is ready.
+    Idle,
+}
+
+priv fn advance(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Random } fails { Error } {
+    if c.link is .Piped { state } {
+        return match move pipe_receive(state, c.proto.max_message)? {
+            .None => .Idle
+            .Some(message) => {
+                c.ready = .Some(message)
+                .News
+            }
+        }
+    }
+    if proto_decode(mut c.proto)? is .Some(message) {
+        c.ready = .Some(message)
+        conn_flush(mut c)?
+        return .News
+    }
+    conn_flush(mut c)?
+    if !link_is_open(c.link) { return .News }
+    proto_compact(mut c.proto)
+    match link_read(mut c.link, mut c.proto.rx)? {
+        .Data => .More,
+        .Blocked => .Idle,
+        .Eof => fail proto_eof(c.proto),
+    }
+}
+
+/// Moves the connection forward as far as one read without blocking.
+priv fn pump(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Random } {
+    if has_news(c) { return .News }
+    match move try advance(mut c) {
+        .Ok(progress) => progress,
+        .Err(e) => {
+            conn_fail(mut c, e)
+            .News
+        }
+    }
+}
+
+/// Reads `Conn.poll` makes before giving up on a peer that keeps sending without completing a
+/// message.
+priv const MAX_POLL_READS: u64 = 16
+
+/// Decodes what the last read brought, without reading again.
+priv fn decode_buffered(mut c: Conn) needs { std.sys.Net, std.sys.Random } {
+    let decoded: Result<Option<Message>, Error> = try proto_decode(mut c.proto)
+    match move decoded {
+        .Ok(message) => c.ready = message,
+        .Err(e) => conn_fail(mut c, e),
+    }
+}
+
+/// The next message, waiting at most `timeout` for it (then `Timeout`). A Ping is answered
+/// automatically and still delivered. After the closing handshake this fails `Closed`. A
+/// [[Conn.piped]] connection never waits.
+pub fn Conn.recv(mut c: Conn, timeout: Option<std.time.Duration> = .None) -> Message
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let deadline = deadline_after(timeout)
+    let .Some(message) = receive_until(mut c, deadline)? else { fail .Timeout }
+    message
+}
+
+/// The next message, or `.None` once `deadline` has passed; a past deadline only takes what is
+/// already there.
+priv fn receive_until(mut c: Conn, deadline: Option<u64>) -> Option<Message>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let late = false
+    loop {
+        if c.ready is .Some { return std.mem.replace(mut c.ready, .None) }
+        if std.mem.replace(mut c.failed, .None) is .Some(e) { fail e }
+        if !link_is_open(c.link) { fail .Closed }
+        match pump(mut c) {
+            .News => (),
+            .More => {
+                if past(deadline) {
+                    // One more round, then give up with everything read decoded.
+                    if late {
+                        decode_buffered(mut c)
+                        if !has_news(c) { return .None }
+                    }
+                    late = true
+                }
+            }
+            .Idle => {
+                if c.link is .Piped { return .None }
+                let src = link_watch(c.link, mut c.slot, wants_write(c))?
+                let ready: Result<Option<u32>, Error> = try wait_sources(mut c.slot, [src], deadline)
+                unwatch(mut c.slot, src)?
+                if (ready?) is .None { return .None }
+            }
+        }
+    }
+}
+
+/// Blocks until [[Conn.poll]] has something to report, one of `sources` (minted by `slot`) is
+/// ready, or `deadline_ns` (on `std.sync.wait_clock_ns`, as `std.sync.wait_any` takes it)
+/// passes. Data already buffered counts, and a busy socket does not starve `sources`. Frames left
+/// by [[Conn.queue]] are written meanwhile; the last of them going out is reported as `.Socket`
+/// too.
+pub fn Conn.wait(mut c: Conn, mut slot: std.sync.IoSlot, sources: [std.sync.WaitSource], deadline_ns: Option<u64> = .None) -> Wake
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let writing = wants_write(c)
+    loop {
+        if writing && !wants_write(c) { return .Socket }
+        if has_news(c) {
+            if c.socket_turn_used && sources.len() > 0 {
+                if wait_sources(mut slot, sources, .Some(std.sync.wait_clock_ns()))? is .Some(i) {
+                    c.socket_turn_used = false
+                    return .Source(i)
+                }
+            }
+            c.socket_turn_used = true
+            return .Socket
+        }
+        match pump(mut c) {
+            .News => (),
+            .More => {
+                if sources.len() > 0 {
+                    if wait_sources(mut slot, sources, .Some(std.sync.wait_clock_ns()))? is .Some(i) {
+                        c.socket_turn_used = false
+                        return .Source(i)
+                    }
+                }
+                if past(deadline_ns) { return .Timeout }
+            }
+            .Idle => {
+                if c.link is .Piped {
+                    if sources.len() > 0 {
+                        if wait_sources(mut slot, sources, .Some(std.sync.wait_clock_ns()))? is .Some(i) { return .Source(i) }
+                    }
+                    return .Timeout
+                }
+                let src = link_watch(c.link, mut slot, wants_write(c))?
+                let all: Vec<std.sync.WaitSource> = Vec.with_capacity(sources.len() + 1)
+                all.push(src)
+                for s in sources {
+                    all.push(s)
+                }
+                let ready: Result<Option<u32>, Error> = try wait_sources(mut slot, all.view_of(), deadline_ns)
+                unwatch(mut slot, src)?
+                match ready? {
+                    .None => return .Timeout,
+                    .Some(i) => {
+                        if i > 0 {
+                            c.socket_turn_used = false
+                            return .Source(i - 1)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn drain(mut c: Conn, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    loop {
+        if conn_flush(mut c)? { return }
+        await_writable(c.link, mut c.slot, deadline)?
+    }
+}
+
+/// Sends one message and flushes it, waiting at most `timeout` for the socket. A Close message
+/// starts the closing handshake; keep receiving to finish it. On `Timeout` the unsent bytes stay
+/// queued and go out with later calls.
+pub fn Conn.send(mut c: Conn, message: Message, timeout: Option<std.time.Duration> = .None)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    send_until(mut c, message, deadline_after(timeout))?
+}
+
+priv fn send_until(mut c: Conn, message: Message, deadline: Option<u64>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    if !link_is_open(c.link) || c.failed is .Some { fail .Closed }
+    if c.link is .Piped { state } {
+        pipe_send(state, message)
+        return
+    }
+    proto_send(mut c.proto, message)?
+    match move try drain(mut c, deadline) {
+        .Ok(_) => (),
+        .Err(e) => {
+            if e != .Timeout && e != .Cancelled {
+                link_close(mut c.link, false)
+            }
+            fail e
+        }
+    }
+}
+
+/// Queues a message without writing it; [[Conn.flush]] writes. For owners that serve several
+/// connections from one task and must not block on any of them.
+pub fn Conn.queue(mut c: Conn, message: Message) needs { std.sys.Random } fails { Error } {
+    if !link_is_open(c.link) || c.failed is .Some { fail .Closed }
+    if c.link is .Piped { state } {
+        pipe_send(state, message)
+        return
+    }
+    proto_send(mut c.proto, message)?
+}
+
+/// Writes queued frames as far as the socket takes them and answers whether all are out.
+pub fn Conn.flush(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Random } fails { Error } {
+    match move try conn_flush(mut c) {
+        .Ok(done) => done,
+        .Err(e) => {
+            conn_fail(mut c, e.clone())
+            fail e
+        }
+    }
+}
+
+/// The next message that can be had without waiting, or `.None` when the socket has no more or
+/// after a bounded number of reads that completed none. Failures are those of [[Conn.recv]].
+pub fn Conn.poll(mut c: Conn) -> Option<Message> needs { std.sys.Net, std.sys.Random } fails { Error } {
+    let reads: u64 = 0
+    loop {
+        if c.ready is .Some { return std.mem.replace(mut c.ready, .None) }
+        if std.mem.replace(mut c.failed, .None) is .Some(e) { fail e }
+        if !link_is_open(c.link) { fail .Closed }
+        match pump(mut c) {
+            .News => (),
+            .Idle => return .None,
+            .More => {
+                reads += 1
+                if reads >= MAX_POLL_READS {
+                    decode_buffered(mut c)
+                    if !has_news(c) { return .None }
+                }
+            }
+        }
+    }
+}
+
+/// Performs the closing handshake, waiting at most `timeout` for the peer, and releases the
+/// connection. Messages still in flight are discarded.
+pub fn Conn.close(move c: Conn, frame: Option<CloseFrame> = .None, timeout: std.time.Duration = std.time.seconds(5))
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let deadline = deadline_after(.Some(timeout))
+    if link_is_open(c.link) && c.failed is .None && c.proto.state == .Open {
+        // A reason too long to encode still closes, without a frame body.
+        let body: Option<CloseFrame> = match frame.clone() {
+            .Some(f) if f.reason.len() > MAX_CONTROL - 2 => .None,
+            other => other,
+        }
+        match try { send_until(mut c, .Close(body), deadline)? } {
+            .Ok(_) => (),
+            .Err(_) => link_close(mut c.link, false),
+        }
+    }
+    // A peer that keeps sending must not outlast `timeout`.
+    while !past(deadline) {
+        match move try receive_until(mut c, deadline) {
+            .Ok(message) => if message is .None { break },
+            .Err(_) => break,
+        }
+    }
+    release(move c)
+}
+
+/// Releases the connection at once, without a Close frame.
+pub fn Conn.abort(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    release(move c)
+}
+
+priv fn release(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let Conn { link, slot, proto, ready, failed, socket_turn_used } = move c
+    link_release(move link, false)
+    close_slot(move slot)
+}

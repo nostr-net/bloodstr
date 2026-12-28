@@ -1,0 +1,65 @@
+namespace nostr
+
+/// A normalized WHATWG URL. Two URLs are equal when their serializations are.
+pub struct Url { pub parts: std.url.Url }
+
+/// Parses and normalizes an absolute URL.
+pub fn Url.parse(text: str) -> Url fails { Error } {
+    let parts = std.url.parse(text) catch { std.Malformed { at } => fail Error.InvalidUrl { at } }
+    // `std.url` leaves out some checks of domain names; hosts of other schemes are opaque.
+    if parts.host.contains("xn--") && is_special(parts.scheme) && !is_valid_idna(parts.host) { fail .InvalidDomain }
+    Url { parts }
+}
+
+/// Whether the hosts of the scheme are domain names or IP addresses.
+priv fn is_special(scheme: str) -> bool {
+    match scheme { "http" | "https" | "ws" | "wss" | "ftp" | "file" => true, _ => false }
+}
+
+/// The serialized URL.
+pub fn Url.as_str(u: Url) -> view str { u.parts.text }
+/// The lowercase scheme, without the colon.
+pub fn Url.scheme(u: Url) -> view str { u.parts.scheme }
+/// The path, starting with `/` for hierarchical URLs.
+pub fn Url.path(u: Url) -> view str { u.parts.path }
+/// The query without its `?`.
+pub fn Url.query(u: Url) -> Option<view str> { match u.parts.query { .Some(q) => .Some(q), .None => .None } }
+/// The port as written; `.None` when absent or the scheme's default.
+pub fn Url.port(u: Url) -> Option<u16> { u.parts.port }
+/// The port, or the default one of `http`, `https`, `ws`, `wss` and `ftp`.
+pub fn Url.port_or_default(u: Url) -> Option<u16> {
+    if u.parts.port is .Some(port) { return .Some(port) }
+    match u.parts.scheme {
+        "http" | "ws" => .Some(80)
+        "https" | "wss" => .Some(443)
+        "ftp" => .Some(21)
+        _ => .None
+    }
+}
+
+/// The host as serialized (an IPv6 address in brackets); `.None` when there is none.
+pub fn Url.host(u: Url) -> Option<view str> { if u.parts.host.is_empty() { .None } else { .Some(u.parts.host) } }
+
+/// The host when it is a name and not an IP address.
+pub fn Url.domain(u: Url) -> Option<view str> {
+    let host = u.host()?
+    if host.starts_with("[") || (is_special(u.parts.scheme) && (try std.sys.Ipv4Addr.parse(host)).is_ok()) { .None } else { .Some(host) }
+}
+
+impl Eq for Url { fn eq(a: Url, b: Url) -> bool { a.parts.text == b.parts.text } }
+impl Ord for Url {
+    fn cmp(a: Url, b: Url) -> Ordering { std.text.cmp(a.parts.text, b.parts.text) }
+    fn unordered(_v: Url) -> bool { false }
+}
+impl Hash for Url { fn hash(v: Url) -> u64 { Hash.hash(v.parts.text) } }
+impl Show for Url { fn show(x: Url, mut s: str) { s.push(x.parts.text) } }
+impl std.Json for Url {
+    fn to_json(x: Url, mut out: [u8], mut at: u64) { std.json.put_str(mut out, mut at, x.parts.text) }
+    fn from_json(bytes: [u8], mut at: u64) -> Url fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Url fails { std.json.Bad } {
+        let start = at
+        let text = json_string(bytes, mut at)?
+        (try Url.parse(text)).ok() ?? fail json_expected(start, "a URL")
+    }
+    fn absent() -> Url fails { std.json.Bad } { fail json_missing("a URL") }
+}

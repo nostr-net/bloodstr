@@ -1,0 +1,82 @@
+namespace nostr.client
+
+/// Where the connection to a relay stands.
+@derive(Copy, Eq, Ord, Show)
+pub enum Status {
+    /// Added, and never asked to connect.
+    Initialized
+    Connecting
+    Connected
+    /// The connection failed or was lost; another attempt is due.
+    Disconnected
+    /// Closed after [[Config]]`.sleep_after` without use; the next request connects again.
+    Sleeping
+    /// Closed by [[Client.disconnect]], or after a failed single attempt. Nothing is retried.
+    Stopped
+    /// Never connects again.
+    Banned
+    /// Removed from the client, or the client is closing.
+    Removed
+}
+
+/// Whether no connection exists and none is being made.
+pub fn Status.is_closed(s: Status) -> bool { s is .Disconnected | .Sleeping | .Stopped | .Banned | .Removed }
+
+/// What a relay's connection did so far.
+@derive(Copy, Eq, Show)
+pub struct Stats {
+    /// Connection attempts.
+    pub attempts: u64 = 0
+    /// Attempts that succeeded.
+    pub connections: u64 = 0
+    /// Bytes of the messages sent and received.
+    pub bytes_sent: u64 = 0
+    pub bytes_received: u64 = 0
+    pub connected_at: Option<nostr.Timestamp> = .None
+    /// The average time a ping took to be answered, once three were.
+    pub latency: Option<std.time.Duration> = .None
+}
+
+/// One relay of a client.
+pub struct RelayInfo {
+    pub url: nostr.RelayUrl
+    pub roles: Roles
+    pub status: Status
+    pub stats: Stats
+}
+
+/// A relay's new status.
+pub struct StatusChange {
+    pub relay: nostr.RelayUrl
+    pub status: Status
+}
+
+/// The status changes of a client's relays, from [[Client.status_changes]] on.
+pub linear struct StatusStream {
+    priv hub: std.sync.Shared<Hub>
+    priv ticket: Ticket
+}
+
+/// The next change. `deadline` is in the nanoseconds of `std.sys.Clock.now`; `.None` means
+/// nothing changed by then or, without one, that the client is closing.
+pub fn StatusStream.next(mut s: StatusStream, deadline: Option<u64> = .None) -> Option<StatusChange>
+    needs { Services } {
+    let ticket = s.ticket
+    s.hub.with { h => next_change(h, ticket, deadline) }
+}
+
+priv fn next_change(c: Hub, ticket: Ticket, deadline: Option<u64>) -> Option<StatusChange> needs { Services } {
+    loop {
+        match move await_reply(c, ticket, deadline) {
+            .Some(.Status(change)) => return .Some(change)
+            .Some(_) => {}
+            .None => return .None
+        }
+    }
+}
+
+pub fn StatusStream.close(move s: StatusStream) needs { std.sys.Net, std.sys.Poll } {
+    let StatusStream { hub, ticket } = move s
+    hub.with { h => unwatch(h, ticket) }
+    release_hub(move hub)
+}

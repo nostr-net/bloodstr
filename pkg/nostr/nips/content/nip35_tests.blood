@@ -1,0 +1,70 @@
+namespace nostr.nip35
+
+/// The draft as an event; parsing reads neither the ID nor the signature.
+priv fn event_of(draft: nostr.Draft) -> nostr.Event {
+    nostr.Event {
+        id: nostr.EventId { bytes: [0; 32] },
+        pubkey: nostr.PublicKey { bytes: [1; 32] },
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: draft.kind,
+        tags: draft.tags.clone(),
+        content: draft.content.clone(),
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "a torrent is written as title, info hash, files, trackers, categories and hashtags" {
+    let torrent = Torrent {
+        title: "t",
+        description: "d",
+        info_hash: nostr.Sha1Hash.from_hex("aa231c4c6a5777dc89b42207b499891a344add5c")?,
+        files: [File { name: "f", size: 1 }],
+        trackers: [nostr.Url.parse("udp://t.example.com:80")?],
+        categories: ["video"],
+        hashtags: ["h"],
+    }
+    let draft = torrent.to_draft()
+    assert draft.kind == .Torrent
+    assert draft.content == "d"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["title", "t"], ["x", "aa231c4c6a5777dc89b42207b499891a344add5c"], ["file", "f", "1"], ["tracker", "udp://t.example.com:80"],
+        ["i", "tcat:video"], ["t", "h"],
+    ])?
+    assert Torrent.parse(event_of(draft))? == torrent
+}
+
+test "file and tracker tags that do not parse and other i tags are skipped" {
+    let tags = nostr.Tags.from_rows([
+        ["title", "t"], ["x", "aa231c4c6a5777dc89b42207b499891a344add5c"], ["file", "f"], ["file", "f", "big"], ["tracker", "no url"],
+        ["i", "imdb:tt15239678"],
+    ])?
+    let torrent = Torrent.parse(event_of(nostr.Draft { kind: .Torrent, tags }))?
+    assert torrent.files.is_empty()
+    assert torrent.trackers.is_empty()
+    assert torrent.categories.is_empty()
+}
+
+test "a torrent needs a title and a valid info hash" {
+    let none = event_of(nostr.Draft { kind: .Torrent })
+    assert (try Torrent.parse(none)) is .Err(.MissingTag { .. })
+    let tags = nostr.Tags.from_rows([["title", "t"], ["x", "abc"]])?
+    assert (try Torrent.parse(event_of(nostr.Draft { kind: .Torrent, tags }))) is .Err(.InvalidTag { .. })
+    assert (try Torrent.parse(event_of(nostr.Draft { kind: .TextNote }))) is .Err(.WrongKind { .. })
+}
+
+test "any torrent survives the round trip" {
+    let words = ["", "a", "b c", "tcat:x", "ünïcode"]
+    let trackers = [nostr.Url.parse("udp://t.example.com:80")?, nostr.Url.parse("http://1337-tracker.net/announce")?]
+    let info_hash = nostr.Sha1Hash.from_hex("aa231c4c6a5777dc89b42207b499891a344add5c")?
+    verify.property(name: "nip35_round_trip", trials: 100) { mut t =>
+        let torrent = Torrent { title: words[t.pick(5)].clone(), description: words[t.pick(5)].clone(), info_hash }
+        for _ in 0..t.uint_span(0, 4) { torrent.files.push(File { name: words[t.pick(5)].clone(), size: t.uint_span(0, 1_000_000) }) }
+        for _ in 0..t.uint_span(0, 3) { torrent.trackers.push(trackers[t.pick(2)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { torrent.categories.push(words[t.pick(5)].clone()) }
+        for _ in 0..t.uint_span(0, 3) { torrent.hashtags.push(words[t.pick(5)].clone()) }
+        match try Torrent.parse(event_of(torrent.to_draft())) {
+            .Ok(back) => back == torrent
+            .Err(_) => false
+        }
+    }
+}

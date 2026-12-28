@@ -1,0 +1,105 @@
+namespace nostr.nip10
+
+priv fn parsed(fields: [view str]) -> Tag fails { nostr.Error } { Tag.parse(nostr.internal.row(fields).at(0))? }
+
+priv fn zero() -> nostr.EventId fails { nostr.Error } { nostr.EventId.from_hex(nostr.internal.ZERO)? }
+
+priv fn bob() -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_hex(nostr.internal.BOB)? }
+
+priv fn relay() -> nostr.RelayUrl fails { nostr.Error } { nostr.RelayUrl.parse(nostr.internal.RELAY)? }
+
+test "a marked e tag reads and writes" {
+    let fields: [view str; 5] = ["e", nostr.internal.ZERO, nostr.internal.RELAY, "root", nostr.internal.BOB]
+    let tag = Tag { id: zero()?, relay: .Some(relay()?), marker: .Some(.Root), author: .Some(bob()?) }
+    assert parsed(fields)? == tag
+    assert nostr.internal.writes(tag, fields)
+}
+
+test "an e tag with an ID alone has no marker" {
+    let tag = Tag { id: zero()? }
+    assert parsed(["e", nostr.internal.ZERO])? == tag
+    assert nostr.internal.writes(tag, ["e", nostr.internal.ZERO])
+}
+
+test "an empty marker is none" {
+    let fields: [view str; 5] = ["e", nostr.internal.ZERO, nostr.internal.RELAY, "", nostr.internal.BOB]
+    let tag = Tag { id: zero()?, relay: .Some(relay()?), author: .Some(bob()?) }
+    assert parsed(fields)? == tag
+    assert nostr.internal.writes(tag, fields)
+}
+
+test "the deprecated mention marker is none" {
+    assert parsed(["e", nostr.internal.ZERO, "", "mention"])? == Tag { id: zero()? }
+}
+
+test "a public key in the marker field is refused" {
+    let tags = nostr.internal.row(["e", nostr.internal.ZERO, nostr.internal.RELAY, nostr.internal.BOB])
+    assert (try Tag.parse(tags.at(0))) is .Err(.InvalidTag { .. })
+}
+
+test "a tag of another name is no e tag" {
+    assert (try Tag.parse(nostr.internal.row(["p"]).at(0))) is .Err(.UnknownTag { .. })
+}
+
+priv fn note(content: str, pubkey: str, tags: nostr.Tags) -> nostr.Event fails { nostr.Error } {
+    let event = nostr.internal.event_of(nostr.Draft { kind: .TextNote, content: content.clone(), tags: tags.clone() })
+    event.pubkey = nostr.PublicKey.from_hex(pubkey)?
+    event.id = nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content)
+    event
+}
+
+test "a reply to the first note of a thread marks it root" {
+    let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
+    let draft = Reply.from_event(first, "reply").to_draft()
+    assert draft.kind == nostr.Kind.TextNote
+    assert draft.content == "reply"
+    assert draft.tags == nostr.Tags.from_rows([["e", first.id.to_hex(), "", "root", nostr.internal.BOB.clone()], ["p", nostr.internal.BOB.clone()]])?
+}
+
+test "a nested reply marks the parent and the root and notifies both authors" {
+    let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
+    let second = note("reply", nostr.internal.ALICE, Reply.from_event(first, "reply").to_draft().tags)?
+    let reply = Reply.from_event(second, "nested reply")
+    let draft = reply.to_draft()
+    assert draft.tags == nostr.Tags.from_rows([
+        ["e", second.id.to_hex(), "", "reply", nostr.internal.ALICE.clone()], ["p", nostr.internal.ALICE.clone()],
+        ["e", first.id.to_hex(), "", "root", nostr.internal.BOB.clone()], ["p", nostr.internal.BOB.clone()],
+    ])?
+    let read = Reply.parse(nostr.internal.event_of(draft))?
+    assert read.parent.id == second.id
+    assert read.root is .Some(found) && found.id == first.id
+}
+
+test "a reply notifies everybody the parent names" {
+    let carol = "0000000000000000000000000000000000000000000000000000000000000003"
+    let parent = note("root", nostr.internal.BOB, nostr.internal.row(["p", carol]))?
+    let reply = Reply.from_event(parent, "reply")
+    assert reply.to_draft().tags.public_keys() == [parent.pubkey, nostr.PublicKey.from_hex(carol)?]
+}
+
+test "a thread joined through a reply marker keeps its root" {
+    let first = note("root", nostr.internal.BOB, nostr.Tags.new())?
+    let second = note("reply", nostr.internal.ALICE, nostr.internal.row(["e", first.id.to_hex(), "", "reply"]))?
+    let reply = Reply.from_event(second, "r")
+    assert reply.root is .Some(found) && found.id == first.id
+}
+
+test "a note that marks nothing is no reply" {
+    let plain = nostr.internal.event_of(nostr.Draft { kind: .TextNote, content: "hello" })
+    assert (try Reply.parse(plain)) is .Err(.MissingTag { .. })
+}
+
+priv fn draw_note(mut t: std.Tape) -> nostr.nip19.Event {
+    let author: Option<nostr.PublicKey> = if t.bool() { .Some(nostr.internal.draw_pubkey(mut t)) } else { .None }
+    nostr.nip19.Event { id: nostr.internal.draw_id(mut t), author, relays: nostr.internal.draw_relays(mut t) }
+}
+
+test "every reply reads back" {
+    verify.property(name: "nip10_round_trip") { mut t =>
+        let parent = draw_note(mut t)
+        let root: Option<nostr.nip19.Event> = if t.bool() { .Some(draw_note(mut t)) } else { .None }
+        let reply = Reply { content: t.utf8(16), parent, root, mentions: t.vec(3, nostr.internal.draw_pubkey) }
+        let back = try Reply.parse(nostr.internal.event_of(reply.to_draft()))
+        back is .Ok(read) && read == reply
+    }
+}

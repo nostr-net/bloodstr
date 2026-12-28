@@ -1,0 +1,135 @@
+/// NIP-13: proof of work, counted in leading zero bits of the event ID and committed to in a
+/// `["nonce", <nonce>, <difficulty>]` tag.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/13.md>
+namespace nostr.nip13
+
+/// Nonces between two looks at whether to stop.
+priv const CHECK_EVERY: u64 = 1024
+
+@derive(Copy, Eq)
+pub enum Error {
+    /// The ID has too few leading zero bits.
+    TooEasy { difficulty: u8, required: u8 }
+    /// No `nonce` tag commits to the required difficulty, so the ID may have it by luck.
+    Uncommitted { required: u8 }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .TooEasy { difficulty, required } => s.push("proof of work of difficulty $difficulty, $required required")
+            .Uncommitted { required } => s.push("the event does not commit to difficulty $required")
+        }
+    }
+}
+
+/// The number of leading zero bits, at most 255.
+pub fn difficulty(id: nostr.EventId) -> u8 { leading_zero_bits(id.bytes) }
+
+priv fn leading_zero_bits(hash: [u8]) -> u8 {
+    let bits: u64 = 0
+    for b in hash {
+        if b != 0 { return std.num.min(bits + b.leading_zeros().to_u64(), 255).to_u8() }
+        bits += 8
+    }
+    std.num.min(bits, 255).to_u8()
+}
+
+/// The difficulty the author aimed for, as the first `nonce` tag says.
+pub fn commitment(tags: nostr.Tags) -> Option<u8> {
+    let target = tags.find("nonce")?.get(2)?
+    let value = (try std.num.parse_u64(target)).ok()?
+    if value > 255 { .None } else { .Some(value.to_u8()) }
+}
+
+/// Requires an ID of at least `required` leading zero bits and a commitment to as many.
+pub fn check(event: nostr.Event, required: u8) fails { Error } {
+    let found = difficulty(event.id)
+    if found < required { fail .TooEasy { difficulty: found, required } }
+    if (commitment(event.tags) ?? 0) < required { fail .Uncommitted { required } }
+}
+
+/// Replaces any `nonce` tag of the draft by one that gives its event, signed by `author`, an ID
+/// of at least `target` leading zero bits. A draft without `created_at` gets the current time;
+/// sign the result as it is. Each further bit doubles the expected time; `nostr.pow.mine` spreads
+/// it over threads.
+pub fn mine(move draft: nostr.Draft, author: nostr.PublicKey, target: u8) -> nostr.Draft needs { std.sys.Clock } fails { std.tasks.Cancelled } {
+    let miner = Miner.new(move draft, author, target)
+    let .Some(nonce) = miner.search(0, 1, std.sync.Atomic.new(false)) else { fail std.tasks.Cancelled {} }
+    miner.finish(nonce)
+}
+
+/// The work of [[mine]], for a miner that splits it between several workers.
+pub struct Miner {
+    priv draft: nostr.Draft
+    /// The hash state over the event up to the digits of the nonce, which is in the last tag.
+    priv head: std.crypto.Sha256
+    priv tail: str
+    priv target: u8
+}
+
+pub fn Miner.new(move draft: nostr.Draft, author: nostr.PublicKey, target: u8) -> Miner needs { std.sys.Clock } {
+    let created_at = draft.created_at ?? nostr.Timestamp.now()
+    draft.created_at = .Some(created_at)
+    if draft.tags.find("nonce").is_some() {
+        let kept = nostr.Tags.new()
+        for i in 0..draft.tags.len() {
+            if draft.tags.at(i).name() != "nonce" { kept.push(draft.tags.at(i)) }
+        }
+        draft.tags = move kept
+    }
+    let tags = std.json.encode(draft.tags)
+    let head = std.crypto.Sha256.new()
+    head.update("[0,\"$author\",${created_at.secs},${draft.kind.to_u16()},")
+    head.update(tags[..tags.len() - 1])
+    head.update(if draft.tags.is_empty() { "[\"nonce\",\"" } else { ",[\"nonce\",\"" })
+    let tail = "\",\"$target\"]],${std.json.encode(draft.content)}]"
+    Miner { draft, head, tail, target }
+}
+
+/// Tries the nonces `first + step`, `first + 2 * step` and so on. `.None` once `found` is set,
+/// which the worker that succeeds does, or the task scope is cancelled.
+pub fn Miner.search(m: Miner, first: u64, step: u64, found: std.sync.Atomic<bool>) -> Option<u64> {
+    // The nonce in decimal, right-aligned, kept up to date instead of formatted each time.
+    let digits: [u8; 20] = ['0'; 20]
+    let start: u64 = 19
+    add_decimal(mut digits, mut start, first)
+    let nonce = first
+    let tries: u64 = 0
+    loop {
+        if tries % CHECK_EVERY == 0 && (found.load(.Relaxed) || std.tasks.scope_cancelled()) { return .None }
+        tries += 1
+        nonce += step
+        add_decimal(mut digits, mut start, step)
+        let hash = m.head
+        hash.update(digits[start..])
+        hash.update(m.tail)
+        if leading_zero_bits(hash.finish()) >= m.target {
+            found.store(true, .Relaxed)
+            return .Some(nonce)
+        }
+    }
+}
+
+/// The draft with the `nonce` tag [[Miner.search]] found.
+pub fn Miner.finish(move m: Miner, nonce: u64) -> nostr.Draft {
+    let Miner { draft, head: _, tail: _, target } = m
+    let digits = "$nonce"
+    let bits = "$target"
+    draft.tags.push_row(["nonce", digits, bits])
+    draft
+}
+
+/// Adds `n` to the decimal number in `digits[start..]`.
+priv fn add_decimal(mut digits: [u8; 20], mut start: u64, n: u64) {
+    let carry = n
+    let at: u64 = 20
+    while carry > 0 {
+        at -= 1
+        let sum = (digits[at] - '0').to_u64() + carry
+        digits[at] = '0' + (sum % 10).to_u8()
+        carry = sum / 10
+    }
+    start = std.num.min(start, at)
+}

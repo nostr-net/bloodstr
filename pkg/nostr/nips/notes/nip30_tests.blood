@@ -1,0 +1,48 @@
+namespace nostr.nip30
+
+priv const URL: str = "https://example.com/emoji.png"
+
+test "an emoji tag reads and writes" {
+    let tags = nostr.internal.row(["emoji", "soapbox", URL])
+    let emoji = Emoji { shortcode: "soapbox", url: nostr.Url.parse(URL)? }
+    assert Emoji.parse(tags.at(0))? == emoji
+    assert nostr.internal.writes(emoji, ["emoji", "soapbox", URL])
+}
+
+test "an emoji tag names the set it comes from" {
+    let key = "79c2cae114ea28a981e7559b4fe7854a473521a8d22a66bbab9fa248eb820ff6"
+    let address = "30030:$key:blobcats"
+    let set = nostr.Address { kind: .EmojiSet, pubkey: nostr.PublicKey.from_hex(key)?, identifier: "blobcats" }
+    let emoji = Emoji { shortcode: "soapbox", url: nostr.Url.parse(URL)?, set: .Some(set) }
+    let tags = nostr.internal.row(["emoji", "soapbox", URL, address])
+    assert Emoji.parse(tags.at(0))? == emoji
+    assert nostr.internal.writes(emoji, ["emoji", "soapbox", URL, address])
+}
+
+test "a shortcode holds ASCII letters, digits, hyphens and underscores" {
+    for code in ["soap box", "", "é"] {
+        assert (try Emoji.parse(nostr.internal.row(["emoji", code, URL]).at(0))) is .Err(.InvalidTag { .. })
+    }
+}
+
+test "the emoji of a tag list skip what is no emoji" {
+    let tags = nostr.Tags.from_rows([["t", "x"], ["emoji", "a b", URL.clone()], ["emoji", "ok", URL.clone()]])?
+    assert emojis(tags) == [Emoji { shortcode: "ok", url: nostr.Url.parse(URL)? }]
+}
+
+priv const ALPHABET: str = "abcXYZ019-_"
+
+test "every emoji reads back" {
+    verify.property(name: "nip30_round_trip") { mut t =>
+        let shortcode = ""
+        for _ in 0..t.uint_span(1, 12) { shortcode.push_byte(ALPHABET.byte(t.pick(ALPHABET.len())) & 127) }
+        let set: Option<nostr.Address> = if t.bool() { .Some(nostr.internal.draw_address(mut t)) } else { .None }
+        let drawn = try nostr.internal.draw_url(mut t)
+        let .Ok(url) = move drawn else { return false }
+        let emoji = Emoji { shortcode, url, set }
+        let tags = nostr.Tags.new()
+        tags.push(emoji)
+        let back = try Emoji.parse(tags.at(0))
+        back is .Ok(read) && read == emoji
+    }
+}

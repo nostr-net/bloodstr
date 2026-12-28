@@ -1,0 +1,23 @@
+/// The code of README.md.
+namespace negentropy.readme
+
+priv fn example() fails { negentropy.Error } {
+    let ours = negentropy.Storage.from_items([negentropy.Item { timestamp: 1, id: negentropy.Id { bytes: [1; 32] } }])
+    let theirs = negentropy.Storage.from_items([negentropy.Item { timestamp: 2, id: negentropy.Id { bytes: [2; 32] } }])
+
+    let client = negentropy.Initiator.new(move ours)?
+    let server = negentropy.Responder.new(move theirs, .Some(60_000))?
+    let difference = negentropy.Difference {}
+    let message = client.initiate()
+    loop {
+        let answer = server.reply(message)?
+        let .Some(next) = client.reconcile(answer, mut difference)? else { break }
+        message = next
+    }
+    assert difference.have.len() == 1
+    assert difference.need.len() == 1
+}
+
+test "the README example" {
+    example()?
+}

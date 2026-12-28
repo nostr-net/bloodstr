@@ -1,0 +1,21 @@
+namespace nostr.blossom
+
+test "an authorization writes lowercase server tags, then hashes, expiry and action" {
+    let hash = nostr.Sha256Hash.digest(b"blob")
+    let draft = Authorization {
+        action: .Media,
+        content: "Optimize media",
+        expiration: nostr.Timestamp.from_secs(1_800_000_000),
+        servers: ["CDN.Example"],
+        hashes: [hash],
+    }.to_draft()
+    assert draft.kind == .BlossomAuth
+    assert draft.content == "Optimize media"
+    let want = nostr.Tags.new()
+    let hex = hash.to_hex()
+    want.push_row(["server", "cdn.example"])
+    want.push_row(["x", hex])
+    want.push_row(["expiration", "1800000000"])
+    want.push_row(["t", "media"])
+    assert draft.tags == want
+}

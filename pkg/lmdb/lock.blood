@@ -1,0 +1,192 @@
+// The lock file, laid out as LMDB 0.9 builds it on x86-64 Linux with glibc: a header holding two
+// robust process-shared pthread mutexes, then one 64-byte reader slot per possible reader.
+//
+// Blood cannot take those mutexes (there is no compare-and-swap on a shared mapping), so Blood
+// processes exclude each other with `flock`: writers on the lock file, reader-slot claims on the
+// data file. C LMDB never calls `flock`. A C process is recognised by the POSIX record lock it
+// keeps on byte 0 of the lock file (Blood's byte locks are open-file-description locks), and
+// while one is there Blood refuses to write. Reading beside a C writer is fully supported.
+namespace lmdb;
+
+priv const LOCK_MAGIC: u64 = 0
+priv const LOCK_FORMAT: u64 = 4
+priv const LOCK_TXNID: u64 = 8
+priv const LOCK_NUMREADERS: u64 = 16
+priv const RMUTEX: u64 = 24
+priv const WMUTEX: u64 = 64
+priv const MUTEX_KIND: u64 = 16
+/// `PTHREAD_MUTEX_ROBUST_NP | PTHREAD_MUTEX_PSHARED_BIT`.
+priv const ROBUST_SHARED: u32 = 144
+priv const READERS: u64 = 128
+priv const READER_SIZE: u64 = 64
+priv const HEADER_SIZE: u64 = 192
+/// `MDB_LOCK_FORMAT` of the x86-64 Linux build: version 2, 40-byte mutexes, 64-byte reader slots.
+priv const FORMAT: u32 = 0x2c2f6002
+/// The reader slot holds no snapshot.
+priv const IDLE: u64 = 0xffffffffffffffff
+priv const NO_SLOT: u64 = 0xffffffffffffffff
+
+priv fn lock_load32(h: std.SharedRwHandle, at: u64) -> u32 {
+    let .Some(pin) = h.try_pin() else { return 0 }
+    let v: u32 = pin.load_u32_le(at)
+    pin.release()
+    v
+}
+
+priv fn lock_load64(h: std.SharedRwHandle, at: u64) -> u64 {
+    let .Some(pin) = h.try_pin() else { return 0 }
+    let v: u64 = pin.load_u64_le(at)
+    pin.release()
+    v
+}
+
+priv fn lock_store32(h: std.SharedRwHandle, at: u64, v: u32) {
+    let .Some(pin) = h.try_pin() else { return }
+    let _ = pin.store_u32_le(at, v)
+    pin.release()
+}
+
+/// Stores `v` and orders the store before every later load, as the reader protocol needs.
+priv fn lock_store64(h: std.SharedRwHandle, at: u64, v: u64) {
+    let .Some(pin) = h.try_pin() else { return }
+    let _ = pin.store_u64_le(at, v)
+    pin.fence_seq_cst()
+    pin.release()
+}
+
+priv fn lock_file_size(max_readers: u64) -> u64 { HEADER_SIZE + (max_readers - 1) * READER_SIZE }
+
+priv fn readers_in_size(size: u64) -> u64 { (size - HEADER_SIZE) / READER_SIZE + 1 }
+
+/// Writes a fresh header: unlocked mutexes, no readers. Only the sole user of the file may.
+priv fn lock_init(h: std.SharedRwHandle, txnid: u64) {
+    let .Some(pin) = h.try_pin() else { return }
+    let _ = pin.zero(0, HEADER_SIZE)
+    let _ = pin.store_u32_le(RMUTEX + MUTEX_KIND, ROBUST_SHARED)
+    let _ = pin.store_u32_le(WMUTEX + MUTEX_KIND, ROBUST_SHARED)
+    let _ = pin.store_u64_le(LOCK_TXNID, txnid)
+    let _ = pin.store_u32_le(LOCK_FORMAT, FORMAT)
+    pin.fence_release()
+    let _ = pin.store_u32_le(LOCK_MAGIC, MAGIC)
+    pin.release()
+}
+
+priv fn lock_check(h: std.SharedRwHandle) fails { Error } {
+    if lock_load32(h, LOCK_MAGIC) != MAGIC { fail .NotLmdb }
+    if lock_load32(h, LOCK_FORMAT) != FORMAT { fail .UnsupportedVersion }
+}
+
+priv fn slot_at(slot: u64) -> u64 { READERS + slot * READER_SIZE }
+
+priv fn slot_pid(h: std.SharedRwHandle, slot: u64) -> u32 { lock_load32(h, slot_at(slot) + 8) }
+
+priv fn slot_txnid(h: std.SharedRwHandle, slot: u64) -> u64 { lock_load64(h, slot_at(slot)) }
+
+priv fn set_slot_txnid(h: std.SharedRwHandle, slot: u64, txnid: u64) { lock_store64(h, slot_at(slot), txnid) }
+
+priv fn free_slot(h: std.SharedRwHandle, slot: u64) {
+    set_slot_txnid(h, slot, IDLE)
+    lock_store32(h, slot_at(slot) + 8, 0)
+}
+
+/// Raises `mti_numreaders` so that writers scan `slot`.
+priv fn publish_slot(h: std.SharedRwHandle, slot: u64) {
+    if lock_load32(h, LOCK_NUMREADERS).to_u64() < slot + 1 {
+        lock_store32(h, LOCK_NUMREADERS, (slot + 1).to_u32())
+    }
+}
+
+/// Takes a free reader slot for `pid`, from the top of the table so that C readers, which fill it
+/// from the bottom under their mutex, do not pick the same one. The caller excludes other Blood
+/// claimers.
+priv fn claim_slot(h: std.SharedRwHandle, max_readers: u64, pid: u32) -> u64 {
+    for k in 0..max_readers {
+        let slot: u64 = max_readers - 1 - k
+        if slot_pid(h, slot) == 0 {
+            set_slot_txnid(h, slot, IDLE)
+            lock_store64(h, slot_at(slot) + 16, pid.to_u64())
+            publish_slot(h, slot)
+            lock_store32(h, slot_at(slot) + 8, pid)
+            return slot
+        }
+    }
+    NO_SLOT
+}
+
+/// Whether a C writer holds the writer mutex: its futex word names the owner.
+priv fn c_writing(h: std.SharedRwHandle) -> bool { lock_load32(h, WMUTEX) != 0 }
+
+/// The oldest snapshot any reader holds, at most `newest`.
+priv fn oldest_reader(h: std.SharedRwHandle, max_readers: u64, newest: u64) -> u64 {
+    let used: u64 = std.num.min(lock_load32(h, LOCK_NUMREADERS).to_u64(), max_readers)
+    let oldest: u64 = newest
+    for slot in 0..used {
+        if slot_pid(h, slot) != 0 {
+            let txnid: u64 = slot_txnid(h, slot)
+            if txnid < oldest { oldest = txnid }
+        }
+    }
+    oldest
+}
+
+/// Takes the byte lock `how` names, answering false when another holder is in the way.
+priv fn try_byte_lock(fd: std.os.Fd, how: std.os.FlockMode) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        std.sys.Fs.lock(fd, how)?
+        true
+    } catch {
+        e => if e.kind is .WouldBlock { false } else { fail Error.Io(e) },
+    }
+}
+
+/// Frees the slots of processes that died: a live one keeps a byte lock at its pid.
+priv fn reap_readers(fd: std.os.Fd, h: std.SharedRwHandle, max_readers: u64, own_pid: u32)
+    needs { std.sys.Fs }
+    fails { Error } {
+    for slot in 0..max_readers {
+        let pid: u32 = slot_pid(h, slot)
+        if pid != 0 && pid != own_pid && try_byte_lock(fd, .RangeTestExclusive { start: pid.to_u64(), len: 1 })? {
+            free_slot(h, slot)
+        }
+    }
+}
+
+/// Whether some process holds a POSIX record lock on byte 0 of the file numbered `inode`, which
+/// only C LMDB (or another `fcntl` user) does: read from `/proc/locks`.
+priv fn posix_locked(inode: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    let text: Vec<u8> = try {
+        std.sys.Fs.read("/proc/locks")?
+    } catch {
+        e => fail Error.Io(e),
+    }
+    let all: [u8] = text.view_of()
+    let at: u64 = 0
+    let wanted: str = ":$inode"
+    while at < all.len() {
+        let end: u64 = std.bytes.find_byte(all, at, all.len(), '\n')
+        if posix_line(all[at..end], wanted) { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Matches `N: [->] POSIX ADVISORY READ pid maj:min:inode 0 0` against `:inode`.
+priv fn posix_line(line: [u8], wanted: str) -> bool {
+    let posix: bool = false
+    let matched: bool = false
+    let at: u64 = 0
+    while at < line.len() {
+        let end: u64 = std.bytes.find_byte(line, at, line.len(), ' ')
+        if end > at {
+            let word: [u8] = line[at..end]
+            if matched { return word.len() == 1 && word[0] == '0' }
+            if std.bytes.cmp(word, "POSIX") == .Equal { posix = true }
+            if posix && word.len() > wanted.len() &&
+                std.bytes.cmp(word[word.len() - wanted.len()..word.len()], wanted) == .Equal {
+                matched = true
+            }
+        }
+        at = end + 1
+    }
+    false
+}

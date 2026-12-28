@@ -1,0 +1,163 @@
+/// Giving up a wait: what was asked of the relays is taken back, and the client goes on working.
+namespace nostr.client
+
+/// A relay that reads every message and answers none; what it read goes to `heard`.
+priv fn silent_relay(listener: std.os.Fd, heard: std.sync.Channel<str>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } {
+    let .Ok(fd) = try std.sys.Net.accept(listener) else { return }
+    let .Ok(conn) = try wsocket.accept(move fd) else { return }
+    loop {
+        let .Ok(message) = move try conn.recv(.Some(std.time.seconds(20))) else { break }
+        match message {
+            .Text(text) => { let _ = heard.try_send(text.clone()) }
+            .Close(_) => break
+            _ => {}
+        }
+    }
+    conn.abort()
+}
+
+/// The verb of the next message the relay read.
+priv fn next_verb(heard: std.sync.Channel<str>) -> str {
+    let .Ok(text) = move heard.recv_timeout(20_000_000_000) else { return "" }
+    for verb in ["EVENT", "REQ", "CLOSE", "NEG-OPEN", "NEG-CLOSE"] {
+        if text.starts_with("[\"$verb\"") { return verb.clone() }
+    }
+    text
+}
+
+test "a cancelled publish, fetch, subscription wait and sync take back what they asked" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let heard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer heard.release()
+        let address = "ws://127.0.0.1:$port"
+        nostr.relay.run { relay =>
+            scope {
+                let peer = fork { silent_relay(listener, heard) }
+                defer peer.join_ok()
+                provide { nostr.Store.Memory } {
+                    run(relays: [address.clone()], publish_timeout: .None, fetch_timeout: .None) { client =>
+                        let _ = client.wait_connected(std.time.seconds(20))?
+                        provide { nostr.client.Live(client) } {
+                            let event = note(keys, "nobody answers")?
+                            let patience = std.time.millis(200)
+                            let given_up: u64 = 0
+
+                            with_timeout(patience) { let _ = try nostr.Relays.publish(event) } catch { std.tasks.Timeout => { given_up += 1 } }
+                            assert next_verb(heard) == "EVENT"
+
+                            with_timeout(patience) { let _ = try nostr.Relays.fetch([kind_filter(.TextNote)]) } catch { std.tasks.Timeout => { given_up += 1 } }
+                            assert next_verb(heard) == "REQ"
+                            assert next_verb(heard) == "CLOSE"
+
+                            with_timeout(patience) {
+                                let sub = try nostr.Relays.subscribe([kind_filter(.TextNote)])
+                                if move sub is .Ok(open) {
+                                    let waiting = open
+                                    defer waiting.close()
+                                    let _ = try waiting.next()
+                                }
+                            } catch { std.tasks.Timeout => { given_up += 1 } }
+                            assert next_verb(heard) == "REQ"
+                            assert next_verb(heard) == "CLOSE"
+
+                            with_timeout(patience) { let _ = try client.sync(kind_filter(.TextNote), support_timeout: std.time.seconds(60)) } catch { std.tasks.Timeout => { given_up += 1 } }
+                            assert next_verb(heard) == "NEG-OPEN"
+                            assert next_verb(heard) == "NEG-CLOSE"
+                            assert given_up == 4
+
+                            // The client goes on working.
+                            let _ = client.add_relay(relay.url())?
+                            assert nostr.Relays.publish(event, .Some([relay.url()]))?.is_accepted()
+                            assert nostr.Relays.fetch([kind_filter(.TextNote)], .Some([relay.url()]))?.len() == 1
+                        }
+                    }?
+                }
+            }
+        }?
+    }
+}
+
+test "giving up a thousand waits uses up nothing" {
+    provide { Sockets } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let heard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer heard.release()
+        scope {
+            let peer = fork { silent_relay(listener, heard) }
+            defer peer.join_ok()
+            run(relays: ["ws://127.0.0.1:$port"], fetch_timeout: .None) { client =>
+                let _ = client.wait_connected(std.time.seconds(20))?
+                provide { nostr.client.Live(client) } {
+                    // More than the client holds at once.
+                    let given_up: u64 = 0
+                    for _ in 0..1100 {
+                        with_timeout(std.time.millis(1)) { let _ = try nostr.Relays.fetch([kind_filter(.TextNote)]) } catch { std.tasks.Timeout => { given_up += 1 } }
+                    }
+                    assert given_up == 1100
+                }
+            }?
+        }
+    }
+}
+
+test "an event whose publication was cancelled before the connection is not sent later" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run(handshake_delay: .Some(std.time.millis(500))) { relay =>
+            run(relays: ["${relay.url()}"], publish_timeout: .None) { client =>
+                provide { nostr.client.Live(client) } {
+                    let event = note(keys, "too late")?
+                    let given_up = false
+                    with_timeout(std.time.millis(100)) { let _ = try nostr.Relays.publish(event) } catch { std.tasks.Timeout => { given_up = true } }
+                    assert given_up
+                    assert client.wait_connected(std.time.seconds(20))? == 1
+                    assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 0
+                }
+            }?
+        }?
+    }
+}
+
+test "a cancelled publication does not read as unsent" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let heard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer heard.release()
+        // What the cancelled task saw of its receipt.
+        let outcome: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer outcome.release()
+        scope {
+            let peer = fork { silent_relay(listener, heard) }
+            defer peer.join_ok()
+            run(relays: ["ws://127.0.0.1:$port"], publish_timeout: .None) { client =>
+                let _ = client.wait_connected(std.time.seconds(20))?
+                provide { nostr.client.Live(client) } {
+                    let event = note(keys, "did it arrive?")?
+                    let given_up = false
+                    with_timeout(std.time.millis(200)) {
+                        if (try nostr.Relays.publish(event)) is .Ok(receipt) {
+                            for failure in receipt.refused { let _ = outcome.try_send("${failure.refusal}") }
+                        }
+                    } catch { std.tasks.Timeout => { given_up = true } }
+                    assert given_up
+                    assert next_verb(heard) == "EVENT"
+                    let seen: str = match move outcome.try_recv() { .Ok(text) => text, .Err(_) => "no refusal" }
+                    assert seen == "the relay did not answer in time"
+                }
+            }?
+        }
+    }
+}

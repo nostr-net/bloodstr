@@ -1,0 +1,135 @@
+namespace nostr.nip13
+
+priv fn author() -> nostr.PublicKey { nostr.PublicKey { bytes: [0; 32] } }
+
+priv fn note(content: str) -> nostr.Draft {
+    nostr.Draft { kind: .TextNote, content: content.clone(), created_at: .Some(nostr.Timestamp.from_secs(1_700_000_000)) }
+}
+
+/// The ID the mined draft has once `author()` signs it.
+priv fn mined_id(draft: nostr.Draft) -> nostr.EventId {
+    nostr.EventId.compute(author(), draft.created_at ?? nostr.Timestamp.from_secs(0), draft.kind, draft.tags, draft.content)
+}
+
+test "difficulty counts the leading zero bits of the ID" {
+    assert difficulty(nostr.EventId { bytes: [0; 32] }) == 255
+    let cases: Vec<(u8, u8)> = [(0x0f, 4), (0x1f, 3), (0x2f, 2), (0x3f, 2), (0x4f, 1), (0x7f, 1), (0x8f, 0), (0xff, 0), (0x20, 2)]
+    for case in cases {
+        let hash: [u8; 32] = [0xff; 32]
+        hash[0] = case.0
+        assert difficulty(nostr.EventId { bytes: hash }) == case.1
+    }
+    let last: Vec<(u8, u8)> = [(0xff, 248), (0x0f, 252), (0x01, 255)]
+    for case in last {
+        let hash: [u8; 32] = [0; 32]
+        hash[31] = case.0
+        assert difficulty(nostr.EventId { bytes: hash }) == case.1
+    }
+    assert difficulty(nostr.EventId.from_hex("000000000e9d97a1ab09fc381030b346cdd7a142ad57e6df0b46dc9bef6c7e2d")?) == 36
+    assert difficulty(nostr.EventId.from_hex("002f000000000000000000000000000000000000000000000000000000000000")?) == 10
+    assert difficulty(nostr.EventId.from_hex("2be17aa3031bdcb006f0fce80c146dea9c1c0268b0af2398bb673365c6444d45")?) < 16
+    assert difficulty(nostr.EventId.from_hex("00000340cb60be5829fbf2712a285f12cf89e5db951c5303b731651f0d71ac1b")?) == 22
+}
+
+test "the commitment is the third field of the nonce tag" {
+    assert commitment(nostr.Tags.from_rows([["nonce", "776797", "20"]])?) == .Some(20)
+    assert commitment(nostr.Tags.from_rows([["nonce", "776797"]])?) == .None
+    assert commitment(nostr.Tags.from_rows([["nonce", "1", "256"]])?) == .None
+    assert commitment(nostr.Tags.from_rows([["nonce", "1", "-1"]])?) == .None
+    assert commitment(nostr.Tags.new()) == .None
+}
+
+priv fn event_of(id: nostr.EventId, move tags: nostr.Tags) -> nostr.Event {
+    nostr.Event {
+        id,
+        pubkey: author(),
+        created_at: nostr.Timestamp.from_secs(1),
+        kind: .TextNote,
+        tags,
+        content: "",
+        sig: nostr.Signature { bytes: [0; 64] },
+    }
+}
+
+test "work counts only when the event has it and committed to it" {
+    let id = nostr.EventId.from_hex("000006d8c378af1779d2feebc7603a125d99eca0ccf1085959b307f64e5dd358")?
+    let event = event_of(id, nostr.Tags.from_rows([["nonce", "776797", "20"]])?)
+    check(event, 20)?
+    assert (try check(event, 22)) is .Err(.TooEasy { difficulty: 21, required: 22 })
+    assert (try check(event, 21)) is .Err(.Uncommitted { required: 21 })
+    assert (try check(event_of(id, nostr.Tags.new()), 1)) is .Err(.Uncommitted { required: 1 })
+}
+
+test "a mined draft has the difficulty it commits to" {
+    provide { std.sys.Clock.Fixed } {
+        let mined = mine(nostr.Draft { kind: .TextNote, content: "Proof of Work: The only workout my CPU gets" }, author(), 8)?
+        assert mined.created_at.is_some()
+        assert commitment(mined.tags) == .Some(8)
+        assert difficulty(mined_id(mined)) >= 8
+    }
+}
+
+test "mining keeps the other tags, replaces old nonces and escapes the content" {
+    provide { std.sys.Clock.Fixed } {
+        let draft = note("quote \" slash \\ newline \n é \u{1}")
+        draft.tags.push_row(["t", "a\"b"])
+        draft.tags.push_row(["nonce", "1", "1"])
+        let mined = mine(move draft, author(), 6)?
+        assert mined.tags.len() == 2
+        assert mined.tags.at(0).value() == .Some("a\"b")
+        assert commitment(mined.tags) == .Some(6)
+        assert difficulty(mined_id(mined)) >= 6
+    }
+}
+
+test "the first nonce that is good enough wins" {
+    provide { std.sys.Clock.Fixed } {
+        let mined = mine(note("count"), author(), 4)?
+        let .Some(tag) = mined.tags.find("nonce") else { assert false }
+        let winner = std.num.parse_u64(tag.get(1) ?? "")?
+        assert winner >= 1
+        for nonce in 1..winner {
+            let earlier = note("count")
+            let digits = "$nonce"
+            earlier.tags.push_row(["nonce", digits, "4"])
+            assert difficulty(mined_id(earlier)) < 4
+        }
+    }
+}
+
+test "workers that split the nonces each find a valid one" {
+    provide { std.sys.Clock.Fixed } {
+        for first in [0u64, 1, 2] {
+            let miner = Miner.new(note("split"), author(), 6)
+            let found = std.sync.Atomic.new(false)
+            let .Some(nonce) = miner.search(first, 3, found) else { assert false }
+            assert nonce % 3 == first && found.load(.Relaxed)
+            assert difficulty(mined_id(miner.finish(nonce))) >= 6
+        }
+    }
+}
+
+test "a search stops once another worker succeeded" {
+    provide { std.sys.Clock.Fixed } {
+        assert Miner.new(note("never"), author(), 255).search(0, 1, std.sync.Atomic.new(true)) == .None
+    }
+}
+
+test "mining stops when its task scope is cancelled" {
+    provide { std.sys.Clock.Fixed, std.tasks.PoolTasks } {
+        let mined: Option<u64> = try { with_timeout(std.time.millis(20)) { mine(note("never"), author(), 255)?.tags.len() } }
+        assert mined == .None
+    }
+}
+
+test "any mined draft meets its target" {
+    provide { std.sys.Clock.Fixed } {
+        for content in ["", "a", "\n\u{7f}", "ünïcode"] {
+            for bits in [0u8, 1, 5] {
+                let mined = mine(note(content), author(), bits)?
+                assert difficulty(mined_id(mined)) >= bits
+                assert commitment(mined.tags) == .Some(bits)
+            }
+        }
+    }
+}

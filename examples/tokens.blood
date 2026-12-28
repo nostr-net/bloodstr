@@ -1,0 +1,19 @@
+/// Splits the text of a note into words, links, hashtags and `nostr:` mentions, as an app does to show it.
+namespace examples.tokens
+
+pub fn main() fails { nostr.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let text = "Try #blood at https://blood-lang.org, says nostr:npub180cvv07tjdrrgpa0j7j7tmnyl2yr6yr7l8j4s3evf6u64th6gkwsyjh6w6"
+        let tokens = nostr.tokenize(text)
+        while tokens.next() is .Some(token) {
+            let line = match token {
+                .Nostr(entity) => "mention  ${nostr.nip19.encode(entity)?}"
+                .Url(url) => "link     $url"
+                .Hashtag(tag) => "hashtag  $tag"
+                .Text(words) => "text     $words"
+                .LineBreak | .Whitespace => continue
+            }
+            std.sys.Stdio.write_out("$line\n")?
+        }
+    }
+}

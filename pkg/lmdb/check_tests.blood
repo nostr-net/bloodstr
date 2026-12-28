@@ -1,0 +1,155 @@
+// A full page walk of a snapshot: every page is used by exactly one tree or listed as free, and
+// every tree keeps the invariants C LMDB relies on.
+namespace lmdb;
+
+priv struct Walk {
+    priv seen: Vec<bool>
+    priv branch: u64
+    priv leaf: u64
+    priv overflow: u64
+    priv entries: u64
+    /// Records of named databases met in the main tree, with their names.
+    priv names: Vec<str>
+}
+
+priv fn mark(mut w: Walk, pg: u64) {
+    assert pg >= 2 && pg < w.seen.len()
+    assert !w.seen[pg]
+    w.seen[pg] = true
+}
+
+priv fn check_sorted(p: [u8], cmp: Compare, from: u64) fails { Error } {
+    for i in from + 1..std.num.max(nkeys(p), from + 1) {
+        if i < nkeys(p) { assert compare(cmp, key_at(p, i - 1)?, key_at(p, i)?) is .Less }
+    }
+}
+
+/// Walks the subtree at `pg`, whose keys lie in `[lo, hi)` (empty bounds are open).
+priv fn walk_page(t: ReadTxn, tree: Tree, pg: u64, level: u64, cmp: Compare, dcmp: Compare, lo: [u8], hi: [u8], mut w: Walk) fails { Error } {
+    mark(mut w, pg)
+    let p: [u8] = page(t, pg)?
+    check_page(p)?
+    let n: u64 = nkeys(p)
+    if (page_flags(p) & P_BRANCH) != 0 {
+        w.branch += 1
+        assert n >= 2
+        assert node(p, 0)?.ksize == 0
+        check_sorted(p, cmp, 1)?
+        for i in 0..n {
+            let from: [u8] = if i == 0 { lo } else { key_at(p, i)? }
+            let to: [u8] = if i + 1 < n { key_at(p, i + 1)? } else { hi }
+            walk_page(t, tree, node_child(node(p, i)?), level + 1, cmp, dcmp, from, to, mut w)?
+        }
+        return
+    }
+    w.leaf += 1
+    assert level + 1 == tree.depth.to_u64()
+    assert n >= 1
+    assert ((page_flags(p) & P_LEAF2) != 0) == is_leaf2(tree)
+    check_sorted(p, cmp, 0)?
+    if lo.len() > 0 { assert !(compare(cmp, key_at(p, 0)?, lo) is .Less) }
+    if hi.len() > 0 { assert compare(cmp, key_at(p, n - 1)?, hi) is .Less }
+    if is_leaf2(tree) {
+        w.entries += n
+        return
+    }
+    for i in 0..n {
+        let nd = node(p, i)?
+        if (nd.flags & F_BIGDATA) != 0 {
+            let first: u64 = get_u64(node_data(p, nd)?, 0)
+            let count: u64 = overflow_count(t, first)?
+            assert count == (PAGE_HDR - 1 + nd.lohi) / t.st.psize + 1 || count > 1
+            assert PAGE_HDR + nd.lohi <= count * t.st.psize
+            for k in 0..count { mark(mut w, first + k) }
+            w.overflow += count
+            w.entries += 1
+        } else if (nd.flags & F_DUPDATA) != 0 && (nd.flags & F_SUBDATA) != 0 {
+            let sub: Tree = tree_read(node_data(p, nd)?, 0)
+            let inner: Walk = Walk { seen: w.seen.clone(), branch: 0, leaf: 0, overflow: 0, entries: 0, names: [] }
+            walk_page(t, sub, sub.root, 0, dcmp, dcmp, "", "", mut inner)?
+            assert inner.branch == sub.branch && inner.leaf == sub.leaf && inner.entries == sub.entries
+            w.entries += inner.entries
+            w.seen = inner.seen.clone()
+        } else if (nd.flags & F_DUPDATA) != 0 {
+            let sp: [u8] = node_data(p, nd)?
+            check_page(sp)?
+            // C copies a sub-page without the dirty flag as if it were a page of the file.
+            assert (page_flags(sp) & (P_SUBP | P_DIRTY)) == (P_SUBP | P_DIRTY)
+            assert nkeys(sp) >= 1
+            check_sorted(sp, dcmp, 0)?
+            w.entries += nkeys(sp)
+        } else if (nd.flags & F_SUBDATA) != 0 {
+            w.names.push(std.text.from_utf8_lossy(node_key(p, nd)))
+            w.entries += 1
+        } else {
+            w.entries += 1
+        }
+    }
+}
+
+priv fn walk_tree(t: ReadTxn, tree: Tree, cmp: Compare, dcmp: Compare, mut w: Walk) fails { Error } {
+    w.branch = 0
+    w.leaf = 0
+    w.overflow = 0
+    w.entries = 0
+    if tree.root == NO_PAGE {
+        assert tree.depth == 0 && tree.entries == 0 && tree.leaf == 0 && tree.branch == 0 && tree.overflow == 0
+        return
+    }
+    walk_page(t, tree, tree.root, 0, cmp, dcmp, "", "", mut w)?
+    assert w.branch == tree.branch
+    assert w.leaf == tree.leaf
+    assert w.overflow == tree.overflow
+    assert w.entries == tree.entries
+}
+
+/// Walks a writer's uncommitted snapshot.
+priv fn check_writer(mut w: WriteTxn) fails { Error } { check_snapshot(mut w.read, [])? }
+
+/// Walks the newest commit.
+priv fn check_committed(env: Env) needs { std.sys.Fs } fails { Error } {
+    let t = env.begin_read()?
+    let out: Result<(), Error> = try check_snapshot(mut t, [])
+    t.close()
+    out?
+}
+
+/// Walks the whole snapshot; `named` gives the databases ordered by other than their flags.
+priv fn check_snapshot(mut t: ReadTxn, named: [OrderedDb]) fails { Error } {
+    // An uncommitted writer has its database records and free lists still to write.
+    if t.st.write { write_records(mut t)? }
+    let w: Walk = Walk { seen: Vec.filled(t.st.next_pgno, false), branch: 0, leaf: 0, overflow: 0, entries: 0, names: [] }
+    for pg in t.st.freed { mark(mut w, pg) }
+    for pg in t.st.loose { mark(mut w, pg) }
+    for pg in t.st.pool { mark(mut w, pg) }
+    walk_tree(t, t.st.main, .Builtin(.Lexical), .Builtin(.Lexical), mut w)?
+    let names: Vec<str> = w.names.clone()
+    for name in names {
+        let .Some(tree) = find_record(t, name)? else { fail .DatabaseNotFound }
+        let .Some((slot, record)) = find_db(t, name)? else { fail .DatabaseNotFound }
+        let order: OrderedDb = if (record.flags & MD_DUPSORT) != 0 { multi(slot, record)?.ordered() } else { single(slot, record)?.ordered() }
+        for d in named {
+            if d.slot == order.slot { order = d }
+        }
+        walk_tree(t, tree, order.cmp, order.dcmp, mut w)?
+    }
+    walk_tree(t, t.st.free, .Builtin(.Integer), .Builtin(.Lexical), mut w)?
+    let path: Path = empty_path()
+    if seek_edge(t, t.st.free, false, mut path)? {
+        loop {
+            let list: [u8] = node_value(t, path.pg[path.n - 1], path.ix[path.n - 1])?
+            let id: u64 = get_u64(key_at(page(t, path.pg[path.n - 1])?, path.ix[path.n - 1])?, 0)
+            // Records the writer merged into its pool are counted there.
+            if !t.st.reclaimed.contains(id) {
+                let count: u64 = get_u64(list, 0)
+                for k in 0..count { mark(mut w, get_u64(list, 8 + k * 8)) }
+            }
+            if !step(t, mut path, true)? { break }
+        }
+    }
+    let lost: u64 = 0
+    for pg in 2..w.seen.len() {
+        if !w.seen[pg] { lost += 1 }
+    }
+    assert lost == 0
+}

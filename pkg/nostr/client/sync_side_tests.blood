@@ -1,0 +1,185 @@
+/// The reconciliation with one relay, without a client: the test plays the relay.
+namespace nostr.client
+
+priv const PATIENCE: u64 = 1_000
+priv const IDLE: u64 = 100
+
+priv fn items_of(events: [nostr.Event]) -> Vec<negentropy.Item> {
+    [negentropy.Item { timestamp: e.created_at.secs, id: negentropy.Id { bytes: e.id.bytes } } for e in events]
+}
+
+priv fn side_with(ours: [nostr.Event], direction: SyncDirection) -> Side {
+    new_side(items_of(ours), kind_filter(.TextNote), direction, IDLE)
+}
+
+/// A side whose reconciliation with a relay holding `theirs` is complete.
+priv fn reconciled_side(ours: [nostr.Event], theirs: [nostr.Event], direction: SyncDirection) -> Side
+    fails { negentropy.Error, nostr.Relays.Refusal } {
+    let side = side_with(ours, direction)
+    let relay = negentropy.Responder.new(negentropy.Storage.from_items(items_of(theirs)))?
+    let message = open_side(mut side, 0, PATIENCE)
+    loop {
+        let payload: Option<Vec<u8>> = try std.enc.hex_decode_vec(message)
+        let .Some(bytes) = payload else { break }
+        let answer = std.enc.hex_str(relay.reply(bytes.view_of())?.view_of())
+        let .Some(round) = take_neg_msg(mut side, answer, 0)? else { break }
+        match move round.reply {
+            .Some(next) => message = next
+            .None => break
+        }
+    }
+    side
+}
+
+priv fn fetched_so_far() -> std.BTreeMap<nostr.EventId, Fetch> { std.BTreeMap.new() }
+
+priv fn batch_size(move batch: Option<Vec<nostr.EventId>>) -> u64 {
+    match batch { .Some(ids) => ids.len(), .None => 0 }
+}
+
+priv fn two_notes() -> Vec<nostr.Event> needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    [note(keys, "one")?, note(keys, "two")?]
+}
+
+priv fn batch_of_uploads(mut side: Side) -> Vec<str> {
+    let ids: Vec<nostr.EventId> = []
+    while take_upload(mut side) is .Some(id) { ids.push(id) }
+    sorted(ids.view_of())
+}
+
+/// What a relay sends that lists `id` in one range and disagrees about the rest, so that the
+/// reconciliation goes on. An empty `id` leaves the list out.
+priv fn unending(id: str) -> str {
+    let listed = if id.is_empty() { "" } else { "65000201$id" }
+    "61${listed}00000100000000000000000000000000000000"
+}
+
+test "a side names each difference once, however often the relay repeats itself" {
+    provide { Virtual } {
+        set_date()
+        let theirs = two_notes()?
+        let side = side_with([], .Down)
+        let _ = open_side(mut side, 0, PATIENCE)
+        let message = unending("${theirs[0].id}")
+        let .Some(first) = take_neg_msg(mut side, message, 0)? else { fail nostr.Error.MissingTag { name: "round" } }
+        let .Some(second) = take_neg_msg(mut side, message, 0)? else { fail nostr.Error.MissingTag { name: "round" } }
+        assert first.remote.len() == 1
+        assert second.remote.is_empty()
+        assert batch_size(take_batch(mut side, mut fetched_so_far(), 0)) == 1
+    }
+}
+
+test "a reconciliation the relay never ends fails" {
+    provide { Virtual } {
+        let side = side_with([], .Down)
+        let _ = open_side(mut side, 0, PATIENCE)
+        let message = unending("")
+        for _ in 0..MAX_ROUNDS { let _ = take_neg_msg(mut side, message, 0)? }
+        let last = try { let _ = take_neg_msg(mut side, message, 0)? }
+        let why = match move last { .Ok(_) => "", .Err(refusal) => "$refusal" }
+        assert why == "the relay refused: the reconciliation does not end"
+    }
+}
+
+test "a message after the reconciliation is over is ignored, and a broken one fails it" {
+    provide { Virtual } {
+        set_date()
+        let theirs = two_notes()?
+        let side = reconciled_side([], theirs.view_of(), .Down)?
+        assert take_neg_msg(mut side, unending(""), 0)? is .None
+        let other = side_with([], .Down)
+        let _ = open_side(mut other, 0, PATIENCE)
+        let not_hex = try { let _ = take_neg_msg(mut other, "zz", 0)? }
+        let why = match move not_hex { .Ok(_) => "", .Err(refusal) => "$refusal" }
+        assert why == "the relay refused: the NEG-MSG is not hex"
+    }
+}
+
+test "only events the download waits for, and that match the filter, are taken" {
+    provide { Virtual } {
+        set_date()
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let wanted = note(keys, "wanted")?
+        let reaction = nostr.Draft { kind: .Reaction, content: "+" }.sign(keys)?
+        let stranger = note(keys, "nobody asked")?
+        // The relay claims the reaction for a filter it does not match.
+        let side = reconciled_side([], [wanted.clone(), reaction.clone()], .Down)?
+        let fetches = fetched_so_far()
+        assert !take_fetched(mut side, wanted, mut fetches, 0)
+        assert batch_size(take_batch(mut side, mut fetches, 0)) == 2
+        assert !take_fetched(mut side, stranger, mut fetches, 0)
+        assert !take_fetched(mut side, reaction, mut fetches, 0)
+        assert take_fetched(mut side, wanted, mut fetches, 0)
+        assert !take_fetched(mut side, wanted, mut fetches, 0)
+        assert end_batch(mut side, mut fetches, 0) == [reaction.id]
+        assert side_done(side)
+    }
+}
+
+test "an event another relay is asked for is left to it, and asked of this one if that fails" {
+    provide { Virtual } {
+        set_date()
+        let theirs = two_notes()?
+        let first = reconciled_side([], theirs.view_of(), .Down)?
+        let second = reconciled_side([], theirs.view_of(), .Down)?
+        let fetches = fetched_so_far()
+        assert batch_size(take_batch(mut first, mut fetches, 0)) == 2
+        assert batch_size(take_batch(mut second, mut fetches, 0)) == 0
+        // Waiting for another relay is neither the end nor this relay's silence.
+        assert !side_done(second)
+        assert side_due(second) is .None
+        assert take_fetched(mut first, theirs[0], mut fetches, 0)
+        abandon_side(mut first, mut fetches)
+        assert batch_size(take_batch(mut second, mut fetches, 0)) == 1
+    }
+}
+
+test "an event another relay delivered is not asked for again" {
+    provide { Virtual } {
+        set_date()
+        let theirs = two_notes()?
+        let first = reconciled_side([], theirs.view_of(), .Down)?
+        let second = reconciled_side([], theirs.view_of(), .Down)?
+        let fetches = fetched_so_far()
+        assert batch_size(take_batch(mut first, mut fetches, 0)) == 2
+        assert batch_size(take_batch(mut second, mut fetches, 0)) == 0
+        for event in theirs { assert take_fetched(mut first, event, mut fetches, 0) }
+        assert batch_size(take_batch(mut second, mut fetches, 0)) == 0
+        assert side_done(second)
+    }
+}
+
+test "each relay is published to for itself, and an OK counts once" {
+    provide { Virtual } {
+        set_date()
+        let ours = two_notes()?
+        let first = reconciled_side(ours.view_of(), [], .Up)?
+        let second = reconciled_side(ours.view_of(), [], .Up)?
+        let .Some(one) = take_upload(mut first) else { fail nostr.Error.MissingTag { name: "upload" } }
+        upload_queued(mut first, one, 0)
+        assert take_ok(mut first, one, 0)
+        assert !take_ok(mut first, one, 0)
+        // The other event is still to go, and the second relay has all of them ahead.
+        assert !side_done(first)
+        assert !take_ok(mut second, one, 0)
+        assert batch_of_uploads(mut second) == ids_of(ours.view_of())
+    }
+}
+
+test "only what gets the sync further puts off the deadline" {
+    provide { Virtual } {
+        set_date()
+        let theirs = two_notes()?
+        let side = reconciled_side([], theirs.view_of(), .Down)?
+        let fetches = fetched_so_far()
+        let _ = take_batch(mut side, mut fetches, 10)
+        assert side_due(side) == .Some(10 + IDLE)
+        assert take_fetched(mut side, theirs[0], mut fetches, 20)
+        assert !take_fetched(mut side, theirs[0], mut fetches, 30)
+        assert !take_ok(mut side, theirs[1].id, 40)
+        assert side_due(side) == .Some(20 + IDLE)
+    }
+}

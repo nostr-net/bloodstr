@@ -1,0 +1,187 @@
+/// What the signers and wallets share when they wait for events.
+namespace nostr.client
+
+/// The next event of the subscription `id`, waiting until `deadline` (`std.sys.Clock.now`
+/// nanoseconds); `.None` when none arrived by then or none can arrive any more.
+priv fn next_event(id: u64, deadline: u64) -> Option<nostr.Event> needs { nostr.Relays, std.sys.Clock } fails { nostr.Relays.Error } {
+    loop {
+        let .Some(update) = nostr.Relays.receive(id, .Some(deadline))? else { return .None }
+        if update is .Event { event, .. } { return .Some(event.clone()) }
+        if std.sys.Clock.now() >= deadline { return .None }
+    }
+}
+
+/// Whether a relay may have acted on a published request: one accepted it, or gave no answer to it
+/// although it may have it. `false` only when every relay refused it or never got it.
+priv fn may_have_arrived(receipt: nostr.Relays.Receipt) -> bool {
+    if receipt.is_accepted() { return true }
+    for failure in receipt.refused {
+        match failure.refusal {
+            .Rejected { .. } | .Unreachable { .. } => {}
+            _ => return true
+        }
+    }
+    false
+}
+
+/// How often a serving loop looks whether it has to stop.
+priv const SERVE_TICK_NS: u64 = 50_000_000
+/// The pause before the first and before any later attempt to subscribe again.
+priv const FIRST_PAUSE_NS: u64 = 100_000_000
+priv const MAX_PAUSE_NS: u64 = 30_000_000_000
+
+/// How old a request may be, in seconds.
+priv const REQUEST_WINDOW_SECS: u64 = 300
+/// How far ahead of the server's clock a request may be dated; it waits until its time has come.
+priv const AHEAD_SECS: u64 = 60
+priv const HELD_MAX: u64 = 64
+priv const HANDLED_MAX: u64 = 4096
+
+/// The requests of one serving loop: its subscription, opened again when relays end it, and what
+/// has been handled. No request is carried out twice, also across restarts and without stored
+/// state: nothing is handled before the time it is dated, and nothing dated at or before the start
+/// of a server is handled by it.
+priv linear struct Inbox {
+    filter: nostr.Filter
+    relays: Vec<nostr.RelayUrl>
+    /// Whose requests count; `.None`: anyone's.
+    author: Option<nostr.PublicKey>
+    /// The subscription being read, and whether it can still deliver.
+    id: u64
+    open: bool
+    /// The subscription this inbox opened itself, at most one.
+    reopened: Vec<nostr.Relays.Subscription>
+    /// When to subscribe again (`std.sys.Clock.now` nanoseconds), and the pause after that.
+    retry_at: Option<u64>
+    pause_ns: u64
+    /// Only requests dated later than this are carried out, in seconds.
+    floor: u64
+    /// The latest time seen, so that a clock set back reopens nothing.
+    latest: u64
+    /// Time and id of the requests taken within the window.
+    handled: std.BTreeSet<(u64, nostr.EventId)>
+    /// Requests whose time has not come.
+    held: Vec<nostr.Event>
+}
+
+/// The inbox over the subscription `id`, which the caller opened with `filter` and closes.
+priv fn open_inbox(
+    id: u64,
+    filter: nostr.Filter,
+    relays: Vec<nostr.RelayUrl>,
+    author: Option<nostr.PublicKey>,
+    since: nostr.Timestamp,
+) -> Inbox {
+    Inbox {
+        filter: filter.clone(), relays: relays.clone(), author, id, open: true, reopened: Vec.new_linear(), retry_at: .None,
+        pause_ns: FIRST_PAUSE_NS, floor: since.secs, latest: since.secs, handled: std.BTreeSet.new(), held: [],
+    }
+}
+
+priv fn close_inbox(move inbox: Inbox) needs { nostr.Relays } {
+    let Inbox {
+        filter: _, relays: _, author: _, id: _, open: _, reopened, retry_at: _, pause_ns: _, floor: _, latest: _, handled: _, held: _,
+    } = move inbox
+    reopened.drain_with { move subscription => subscription.close() }
+}
+
+/// Waits until the second `since` is over: requests made from then on are dated after it.
+priv fn await_later_second(since: nostr.Timestamp) needs { std.sys.Clock } {
+    while nostr.Timestamp.now().secs <= since.secs { std.sys.Clock.sleep(std.time.nanos(SERVE_TICK_NS)) }
+}
+
+/// The next request to carry out: one of the last few minutes, made after serving began and not
+/// taken before. Waits until one arrives and returns `.None` once `stopped` is set.
+priv fn next_request(mut inbox: Inbox, stopped: std.sync.Atomic<bool>) -> Option<nostr.Event>
+    needs { nostr.Relays, std.sys.Clock, std.tasks.Tasks } {
+    while !stopped.load(.SeqCst) && !std.tasks.scope_cancelled() {
+        if take_due(mut inbox) is .Some(event) { return .Some(event.clone()) }
+        if inbox.retry_at is .Some(at) && std.sys.Clock.now() >= at { resubscribe(mut inbox) }
+        if !inbox.open {
+            std.tasks.sleep(std.time.nanos(SERVE_TICK_NS)) catch { std.tasks.Cancelled { .. } => return .None }
+            continue
+        }
+        let deadline = std.sys.Clock.now().saturating_add(SERVE_TICK_NS)
+        match (try nostr.Relays.receive(inbox.id, .Some(deadline))) {
+            .Ok(found) => if found is .Some(update) {
+                match update {
+                    .Event { event, .. } => if admit(mut inbox, event) { return .Some(event.clone()) }
+                    // One relay is gone; the others are still heard meanwhile.
+                    .Closed { .. } => retry_later(mut inbox)
+                    _ => {}
+                }
+            }
+            // Ended: what `.None` before the deadline announced.
+            .Err(_) => {
+                inbox.open = false
+                retry_later(mut inbox)
+            }
+        }
+    }
+    .None
+}
+
+priv fn seen_time(mut inbox: Inbox) -> u64 needs { std.sys.Clock } {
+    inbox.latest = std.num.max(inbox.latest, nostr.Timestamp.now().secs)
+    inbox.latest
+}
+
+/// Whether to carry out the request now. One dated ahead is held instead.
+priv fn admit(mut inbox: Inbox, event: nostr.Event) -> bool needs { std.sys.Clock } {
+    if inbox.author is .Some(author) && event.pubkey != author { return false }
+    if inbox.filter.kinds is .Some(kinds) && !kinds.contains(event.kind) { return false }
+    let now = seen_time(mut inbox)
+    let at = event.created_at.secs
+    if at <= inbox.floor || at.saturating_add(REQUEST_WINDOW_SECS) < now || at > now.saturating_add(AHEAD_SECS) { return false }
+    // What has left the window is refused by its age, so it need not be remembered.
+    while inbox.handled.first_cloned() is .Some(oldest) {
+        let (then, id) = oldest
+        if then.saturating_add(REQUEST_WINDOW_SECS) >= now { break }
+        let _ = inbox.handled.remove((then, id))
+    }
+    if inbox.handled.contains((at, event.id)) || (at > now && inbox.held.len() >= HELD_MAX) { return false }
+    let _ = inbox.handled.insert((at, event.id))
+    // Full: nothing as old as what is forgotten is accepted from now on.
+    if inbox.handled.len() > HANDLED_MAX && inbox.handled.pop_first() is .Some(oldest) {
+        let (then, _) = oldest
+        inbox.floor = std.num.max(inbox.floor, then)
+    }
+    if at <= now { return true }
+    inbox.held.push(event.clone())
+    false
+}
+
+/// A held request whose time has come.
+priv fn take_due(mut inbox: Inbox) -> Option<nostr.Event> needs { std.sys.Clock } {
+    let now = seen_time(mut inbox)
+    for i in 0..inbox.held.len() {
+        if inbox.held[i].created_at.secs <= now { return (try inbox.held.swap_remove(i)).ok() }
+    }
+    .None
+}
+
+priv fn retry_later(mut inbox: Inbox) needs { std.sys.Clock } {
+    if inbox.retry_at.is_some() { return }
+    inbox.retry_at = .Some(std.sys.Clock.now().saturating_add(inbox.pause_ns))
+    inbox.pause_ns = std.num.min(inbox.pause_ns * 2, MAX_PAUSE_NS)
+}
+
+/// Subscribes again, on every relay.
+priv fn resubscribe(mut inbox: Inbox) needs { nostr.Relays, std.sys.Clock } {
+    inbox.retry_at = .None
+    let opened = try nostr.Relays.subscribe([inbox.filter.clone()], .Some(inbox.relays))
+    match move opened {
+        .Ok(subscription) => {
+            while inbox.reopened.len() > 0 {
+                match move try inbox.reopened.swap_remove(0) {
+                    .Ok(old) => old.close()
+                    .Err(_) => break
+                }
+            }
+            inbox.id = subscription.id()
+            inbox.open = true
+            inbox.reopened.push_linear(move subscription)
+        }
+        .Err(_) => retry_later(mut inbox)
+    }
+}

@@ -1,0 +1,172 @@
+/// Group commit: writes that arrive while a commit runs are committed together.
+namespace nostr.lmdb
+
+priv enum Op {
+    Save { event: nostr.Event, now: nostr.Timestamp }
+    Delete(nostr.Filter)
+    Clear
+}
+
+priv enum Done {
+    Saved(nostr.Store.Outcome)
+    Deleted(u64)
+    Cleared
+    Failed(nostr.Store.Error)
+}
+
+/// What a waiting caller is told.
+priv enum Reply {
+    Done(Done)
+    /// The queue is this caller's to commit; its operation is the first in it.
+    Lead
+}
+
+/// Writes waiting for the current commit to end. `ops` and `replies` run in parallel.
+priv struct Queue {
+    /// Whether some caller is committing or about to.
+    busy: bool
+    ops: Vec<Op>
+    replies: Vec<std.sync.Sink<Reply>>
+}
+
+priv fn drop_queue(move q: Queue) {
+    let Queue { busy: _, ops: _, replies } = move q
+    replies.drain_with { move sink => sink.release() }
+}
+
+/// What a caller gets when the task committing for it went away.
+priv fn abandoned() -> Done { .Failed(nostr.Store.Error { kind: .Backend, detail: "the write was abandoned" }) }
+
+priv fn save_event(store: State, event: nostr.Event) -> nostr.Store.Outcome
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    // Rejected without waiting for the writer.
+    if event.kind.is_ephemeral() { return .Rejected(.Ephemeral) }
+    if store.options.apply_deletions && event.kind == .Deletion { check_recordable(event)? }
+    match submit(store, .Save { event: event.clone(), now: nostr.Timestamp.now() }) {
+        .Saved(outcome) => outcome
+        .Failed(e) => fail e.clone()
+        .Deleted(_) | .Cleared => unreachable_reply()?
+    }
+}
+
+/// A deletion request of an identifier too long to be recorded is refused, not half applied.
+priv fn check_recordable(request: nostr.Event) fails { nostr.Store.Error } {
+    for address in request.tags.addresses() {
+        if address.pubkey == request.pubkey && address.identifier.len() > MAX_IDENTIFIER_LEN {
+            fail nostr.Store.Error {
+                kind: .Unsupported
+                detail: "the deletion of an identifier of ${address.identifier.len()} bytes cannot be recorded"
+            }
+        }
+    }
+}
+
+priv fn delete_events(store: State, filter: nostr.Filter) -> u64 needs { std.sys.Fs } fails { nostr.Store.Error } {
+    match submit(store, .Delete(filter.clone())) {
+        .Deleted(count) => count
+        .Failed(e) => fail e.clone()
+        .Saved(_) | .Cleared => unreachable_reply()?
+    }
+}
+
+priv fn clear_events(store: State) needs { std.sys.Fs } fails { nostr.Store.Error } {
+    if submit(store, .Clear) is .Failed(e) { fail e.clone() }
+}
+
+/// Every operation is answered in its own shape; anything else is a fault of the queue.
+priv fn unreachable_reply<T>() -> T fails { nostr.Store.Error } {
+    fail nostr.Store.Error { kind: .Backend, detail: "the write queue answered another operation" }
+}
+
+priv fn apply(mut w: lmdb.WriteTxn, store: State, op: Op, mut key: std.bytes.Bytes) -> Done fails { lmdb.Error } {
+    match op {
+        .Save { event, now } => .Saved(save(mut w, store, event, now, mut key)?)
+        .Delete(filter) => .Deleted(delete_matching(mut w, store.dbs, filter, mut key)?)
+        .Clear => {
+            clear_all(mut w, store.dbs)?
+            .Cleared
+        }
+    }
+}
+
+/// One write transaction over `ops`; on failure nothing of it is written.
+priv fn commit_group(store: State, ops: [Op]) -> Vec<Done> needs { std.sys.Fs } fails { lmdb.Error } {
+    store.env.write { mut w =>
+        let key = std.bytes.Bytes.with_capacity(256)
+        let out: Vec<Done> = Vec.with_capacity(ops.len())
+        for op in ops { out.push(apply(mut w, store, op, mut key)?) }
+        out
+    }?
+}
+
+/// Commits the operations in one transaction. When that fails, each gets its own, so that one
+/// which cannot be written does not take the others with it.
+priv fn commit(store: State, ops: [Op]) -> Vec<Done> needs { std.sys.Fs } {
+    match move try commit_group(store, ops) {
+        .Ok(done) => done
+        .Err(error) => {
+            if ops.len() == 1 { return [.Failed(backend(error))] }
+            let out: Vec<Done> = Vec.with_capacity(ops.len())
+            for i in 0..ops.len() { out.append_move(commit(store, ops[i..i + 1])) }
+            out
+        }
+    }
+}
+
+/// Queues an operation; true when no one is committing, so the caller has to.
+priv fn join_queue(mut q: Queue, mut op: Vec<Op>, mut reply: Vec<std.sync.Sink<Reply>>) -> bool {
+    q.ops.append_move(std.mem.take(mut op))
+    if (try reply.pop_linear()) is .Ok(sink) { q.replies.push_linear(sink) }
+    let lead = !q.busy
+    q.busy = true
+    lead
+}
+
+/// Passes the queue to the first caller waiting in it, if any.
+priv fn hand_over(mut q: Queue) {
+    if q.replies.len() > 0 {
+        let _ = q.replies[0].send(.Lead)
+    } else {
+        q.busy = false
+    }
+}
+
+/// Commits everything queued, the caller's operation first, and answers that one's result.
+priv fn lead(store: State) -> Done needs { std.sys.Fs } {
+    let ops: Vec<Op> = []
+    let replies: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
+    std.sync.Mutex.with(store.queue) { mut q =>
+        std.mem.swap(mut q.ops, mut ops)
+        std.mem.swap(mut q.replies, mut replies)
+    }
+    let done = commit(store, ops.view_of())
+    // Both are popped from the end; what is left at the end is the caller's own.
+    while done.len() > 1 {
+        let result: Done = done.pop() catch { std.NotFound { .. } => abandoned() }
+        if (try replies.pop_linear()) is .Ok(sink) {
+            let _ = sink.send(.Done(result))
+            sink.release()
+        }
+    }
+    replies.drain_with { move sink => sink.release() }
+    std.sync.Mutex.with(store.queue) { mut q => hand_over(mut q) }
+    done.pop() catch { std.NotFound { .. } => abandoned() }
+}
+
+/// Queues `op` and waits until it is committed, by this call or by another one.
+priv fn submit(store: State, move op: Op) -> Done needs { std.sys.Fs } {
+    let channel: std.sync.Channel<Reply> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move channel)
+    let held: Vec<Op> = [move op]
+    let reply: Vec<std.sync.Sink<Reply>> = Vec.new_linear()
+    reply.push_linear(channel.sink())
+    let first = std.sync.Mutex.with(store.queue) { mut q => join_queue(mut q, mut held, mut reply) }
+    reply.drain_with { move sink => sink.release() }
+    if first { return lead(store) }
+    let told: Reply = channel.recv() catch { std.sync.ChannelClosed { .. } => .Done(abandoned()) }
+    match move told {
+        .Done(done) => done
+        .Lead => lead(store)
+    }
+}

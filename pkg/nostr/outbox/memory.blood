@@ -1,0 +1,252 @@
+/// The outbox kept in memory. Nothing is persisted.
+namespace nostr
+
+/// What a [[Outbox.MemoryWith]] keeps.
+@derive(Copy)
+pub struct Outbox.Config {
+    /// How many public keys to remember; the least recently used go first. `.None` is no limit.
+    pub max_public_keys: Option<u64> = .None
+    /// How long after [[Outbox.mark_checked]] a list counts as fresh.
+    pub fresh_for: std.time.Duration = std.time.seconds(86400)
+}
+
+/// An empty outbox without a size limit.
+pub layer Outbox.Memory: Outbox needs { std.sys.Clock } {
+    let index: std.sync.Shared<std.sync.Mutex<Outbox.Index>> = Outbox.Index.shared(Outbox.Config {})
+
+    fn is_enabled() -> bool { true }
+    fn learn(event: Event, relay: Option<RelayUrl>) {
+        let facts = Outbox.Facts.from_event(event, relay)
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.learn(event, facts, now) }
+    }
+    fn freshness(public_key: PublicKey, list: Outbox.List) -> Outbox.Freshness {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.freshness(public_key, list, now) }
+    }
+    fn mark_checked(public_key: PublicKey, list: Outbox.List) {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.mark_checked(public_key, list, now) }
+    }
+    fn stale(list: Outbox.List, limit: u64) -> Vec<PublicKey> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.stale(list, limit, now) }
+    }
+    fn relays(public_key: PublicKey, selection: Outbox.Selection) -> Vec<RelayUrl> {
+        index.with_mutex { mut s => s.relays(public_key, selection) }
+    }
+}
+
+/// [[Outbox.Memory]] with a configuration of its own.
+pub layer Outbox.MemoryWith(move config: Outbox.Config): Outbox needs { std.sys.Clock } {
+    let index: std.sync.Shared<std.sync.Mutex<Outbox.Index>> = Outbox.Index.shared(config)
+
+    fn is_enabled() -> bool { true }
+    fn learn(event: Event, relay: Option<RelayUrl>) {
+        let facts = Outbox.Facts.from_event(event, relay)
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.learn(event, facts, now) }
+    }
+    fn freshness(public_key: PublicKey, list: Outbox.List) -> Outbox.Freshness {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.freshness(public_key, list, now) }
+    }
+    fn mark_checked(public_key: PublicKey, list: Outbox.List) {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.mark_checked(public_key, list, now) }
+    }
+    fn stale(list: Outbox.List, limit: u64) -> Vec<PublicKey> {
+        let now = Timestamp.now()
+        index.with_mutex { mut s => s.stale(list, limit, now) }
+    }
+    fn relays(public_key: PublicKey, selection: Outbox.Selection) -> Vec<RelayUrl> {
+        index.with_mutex { mut s => s.relays(public_key, selection) }
+    }
+}
+
+/// How many relays one list may add to a key.
+priv const Outbox.Key.MAX_LISTED: u64 = 7
+/// From this many relays of a key on, hints and deliveries add no new one.
+priv const Outbox.Key.MAX_SIGHTED: u64 = 8
+
+priv struct Outbox.Entry {
+    url: RelayUrl
+    /// The set of [[Outbox.Source]]s, one bit each.
+    sources: u8
+    /// How many events hinted at or were delivered by the relay.
+    events: u64 = 0
+    /// Unix seconds of the last one.
+    last_event: u64 = 0
+}
+
+priv struct Outbox.Key {
+    /// The key's place in the order of use.
+    used: u64 = 0
+    checked_read_write: Option<Timestamp> = .None
+    checked_private: Option<Timestamp> = .None
+    /// `created_at` of the stored lists.
+    listed_read_write: Option<Timestamp> = .None
+    listed_private: Option<Timestamp> = .None
+    /// In the order they were learned.
+    relays: Vec<Outbox.Entry> = []
+}
+
+/// Ordered maps: the keys come from remote data.
+priv struct Outbox.Index {
+    config: Outbox.Config
+    ticks: u64 = 0
+    keys: std.BTreeMap<PublicKey, Outbox.Key> = std.BTreeMap.new()
+    by_use: std.BTreeMap<u64, PublicKey> = std.BTreeMap.new()
+}
+
+priv fn Outbox.Index.shared(config: Outbox.Config) -> std.sync.Shared<std.sync.Mutex<Outbox.Index>> {
+    std.sync.Shared.new_mutex(Outbox.Index { config })
+}
+
+priv fn Outbox.Source.bit(source: Outbox.Source) -> u8 {
+    match source { .Read => 1, .Write => 2, .PrivateMessages => 4, .Hint => 8, .Delivered => 16 }
+}
+
+/// Removes the data of a key, to be put back after a change.
+priv fn Outbox.Index.take(mut s: Outbox.Index, public_key: PublicKey) -> Outbox.Key {
+    let .Some(key) = s.keys.remove(public_key) else { return Outbox.Key {} }
+    let _ = s.by_use.remove(key.used)
+    key
+}
+
+/// Stores the data of a key taken or new, as the most recently used.
+priv fn Outbox.Index.put(mut s: Outbox.Index, public_key: PublicKey, move key: Outbox.Key) {
+    s.ticks += 1
+    key.used = s.ticks
+    s.by_use.insert(s.ticks, public_key)
+    s.keys.insert(public_key, move key)
+    if s.config.max_public_keys is .Some(max) && s.keys.len() > max {
+        if s.by_use.pop_first() is .Some((_, oldest)) { let _ = s.keys.remove(oldest) }
+    }
+}
+
+priv fn Outbox.Key.find(key: Outbox.Key, url: RelayUrl) -> Option<u64> {
+    for i in 0..key.relays.len() { if key.relays[i].url == url { return .Some(i) } }
+    .None
+}
+
+priv fn Outbox.Index.learn(mut s: Outbox.Index, event: Event, facts: Outbox.Facts, now: Timestamp) {
+    if facts.list is .Some(list) {
+        let key = s.take(event.pubkey)
+        let listed_at = match list { .ReadWrite => key.listed_read_write, .PrivateMessages => key.listed_private }
+        // Lists are replaceable events: an older one must not undo a newer one.
+        let current = match listed_at { .Some(at) => at <= event.created_at, .None => true }
+        if current {
+            key.replace_list(list, facts.listed.view_of())
+            match list {
+                .ReadWrite => key.listed_read_write = .Some(event.created_at)
+                .PrivateMessages => key.listed_private = .Some(event.created_at)
+            }
+        }
+        s.put(event.pubkey, move key)
+    }
+    for (public_key, url, source) in facts.seen {
+        let key = s.take(public_key)
+        key.sight(url, source, now)
+        s.put(public_key, move key)
+    }
+}
+
+priv fn Outbox.Key.replace_list(mut key: Outbox.Key, list: Outbox.List, listed: [(RelayUrl, Outbox.Source)]) {
+    let replaced: u8 = match list {
+        .ReadWrite => Outbox.Source.bit(.Read) | Outbox.Source.bit(.Write)
+        .PrivateMessages => Outbox.Source.bit(.PrivateMessages)
+    }
+    for i in 0..key.relays.len() { key.relays[i].sources &= 255 ^ replaced }
+    let added: u64 = 0
+    for (url, source) in listed {
+        let at = key.find(url)
+        let is_new = match at { .Some(i) => (key.relays[i].sources & replaced) == 0, .None => true }
+        if is_new {
+            if added == Outbox.Key.MAX_LISTED { continue }
+            added += 1
+        }
+        match at {
+            .Some(i) => key.relays[i].sources |= source.bit()
+            .None => key.relays.push(Outbox.Entry { url: url.clone(), sources: source.bit() })
+        }
+    }
+    key.relays.retain { relay => relay.sources != 0 }
+}
+
+/// Counts an event for a relay of the key.
+priv fn Outbox.Key.sight(mut key: Outbox.Key, url: RelayUrl, source: Outbox.Source, now: Timestamp) {
+    match key.find(url) {
+        .Some(i) => {
+            key.relays[i].sources |= source.bit()
+            key.relays[i].events = key.relays[i].events.saturating_add(1)
+            key.relays[i].last_event = now.secs
+        }
+        .None => {
+            if key.relays.len() < Outbox.Key.MAX_SIGHTED {
+                key.relays.push(Outbox.Entry { url: url.clone(), sources: source.bit(), events: 1, last_event: now.secs })
+            }
+        }
+    }
+}
+
+priv fn Outbox.Index.is_stale(s: Outbox.Index, checked: Timestamp, now: Timestamp) -> bool {
+    now.secs.saturating_sub(checked.secs) > std.num.max(s.config.fresh_for.ns, 0).to_u64() / 1_000_000_000
+}
+
+priv fn Outbox.Key.checked(key: Outbox.Key, list: Outbox.List) -> Option<Timestamp> {
+    match list { .ReadWrite => key.checked_read_write, .PrivateMessages => key.checked_private }
+}
+
+priv fn Outbox.Index.freshness(s: Outbox.Index, public_key: PublicKey, list: Outbox.List, now: Timestamp) -> Outbox.Freshness {
+    let .Some(key) = s.keys.get_view(public_key) else { return .Unchecked }
+    let .Some(checked) = key.checked(list) else { return .Unchecked }
+    if s.is_stale(checked, now) { .Stale } else { .Fresh }
+}
+
+priv fn Outbox.Index.mark_checked(mut s: Outbox.Index, public_key: PublicKey, list: Outbox.List, now: Timestamp) {
+    let key = s.take(public_key)
+    match list {
+        .ReadWrite => key.checked_read_write = .Some(now)
+        .PrivateMessages => key.checked_private = .Some(now)
+    }
+    s.put(public_key, move key)
+}
+
+priv fn Outbox.Index.stale(s: Outbox.Index, list: Outbox.List, limit: u64, now: Timestamp) -> Vec<PublicKey> {
+    let found: Vec<(Timestamp, PublicKey)> = []
+    s.keys.for_each { public_key, key =>
+        if key.checked(list) is .Some(checked) && s.is_stale(checked, now) {
+            found.push((checked, public_key))
+        }
+    }
+    found.sort()
+    found.truncate(limit)
+    [entry.1 for entry in found]
+}
+
+priv fn Outbox.Index.relays(s: Outbox.Index, public_key: PublicKey, selection: Outbox.Selection) -> Vec<RelayUrl> {
+    let out: Vec<RelayUrl> = []
+    let .Some(key) = s.keys.get_view(public_key) else { return out }
+    key.pick(.Read, selection.read, selection.allowed, mut out)
+    key.pick(.Write, selection.write, selection.allowed, mut out)
+    key.pick(.PrivateMessages, selection.private_messages, selection.allowed, mut out)
+    key.pick(.Hint, selection.hints, selection.allowed, mut out)
+    key.pick(.Delivered, selection.delivered, selection.allowed, mut out)
+    out
+}
+
+/// Appends the best `limit` allowed relays of a source that are not in `out` yet: the most events
+/// first, then the latest, then the first learned.
+priv fn Outbox.Key.pick(key: Outbox.Key, source: Outbox.Source, limit: u64, allowed: Outbox.Allowed, mut out: Vec<RelayUrl>) {
+    if limit == 0 { return }
+    let bit = source.bit()
+    let picks: Vec<u64> = [
+        i for i in 0..key.relays.len() if (key.relays[i].sources & bit) != 0 && allowed.permits(key.relays[i].url)
+    ]
+    picks.sort_by { a, b =>
+        key.relays[b].events.cmp(key.relays[a].events).then(key.relays[b].last_event.cmp(key.relays[a].last_event)).then(a.cmp(b))
+    }
+    picks.truncate(limit)
+    for i in picks { if !out.contains(key.relays[i].url) { out.push(key.relays[i].url.clone()) } }
+}

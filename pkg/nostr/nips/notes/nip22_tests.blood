@@ -1,0 +1,130 @@
+namespace nostr.nip22
+
+priv fn key() -> nostr.PublicKey fails { nostr.Error } { nostr.PublicKey.from_hex(nostr.internal.ALICE)? }
+
+priv fn one() -> nostr.EventId fails { nostr.Error } { nostr.EventId.from_hex(nostr.internal.ONES)? }
+
+priv fn web(url: str) -> Target fails { nostr.Error } { .External { id: .Url(nostr.Url.parse(url)?) } }
+
+priv fn comment(rows: [Vec<str>]) -> Comment fails { nostr.Error } {
+    let tags = nostr.Tags.from_rows(rows)?
+    Comment.parse(nostr.internal.event_of(nostr.Draft { kind: .Comment, content: "c", tags }))?
+}
+
+test "an event target writes its ID, author and kind" {
+    let target: Target = .Event(nostr.nip19.Event { id: one()?, author: .Some(key()?), kind: .Some(.GitPatch) })
+    let id = nostr.internal.ONES
+    let author = nostr.internal.ALICE
+    assert Comment { content: "c", root: target }.to_draft().tags == nostr.Tags.from_rows([
+        ["E", id.clone(), "", author.clone()], ["P", author.clone()], ["K", "1617"],
+        ["e", id.clone(), "", author.clone()], ["p", author.clone()], ["k", "1617"],
+    ])?
+}
+
+test "an address target writes the address, its author and kind" {
+    let target: Target = .Address(nostr.nip19.Address { address: nostr.Address { kind: .FollowList, pubkey: key()? } })
+    let address = "3:${nostr.internal.ALICE}:"
+    let author = nostr.internal.ALICE
+    assert Comment { content: "c", root: target }.to_draft().tags == nostr.Tags.from_rows([
+        ["A", address.clone()], ["P", author.clone()], ["K", "3"],
+        ["a", address], ["p", author.clone()], ["k", "3"],
+    ])?
+}
+
+test "external content writes its ID and class" {
+    assert Comment { content: "c", root: web("https://nostrdevkit.org")? }.to_draft().tags == nostr.Tags.from_rows([
+        ["I", "https://nostrdevkit.org/"], ["K", "web"], ["i", "https://nostrdevkit.org/"], ["k", "web"],
+    ])?
+}
+
+test "an i tag keeps its URL hint" {
+    let url = "https://nostrdevkit.org/"
+    let hint = "https://example.com/"
+    let read = comment([["I", url.clone(), hint.clone()], ["K", "web"]])?
+    assert read.root == .External { id: .Url(nostr.Url.parse(url)?), hint: .Some(nostr.Url.parse(hint)?) }
+}
+
+test "an empty relay field before the author is no relay" {
+    let read = comment([["E", nostr.internal.ZERO.clone(), "", nostr.internal.ALICE.clone()]])?
+    assert read.root == .Event(nostr.nip19.Event { id: nostr.EventId.from_hex(nostr.internal.ZERO)?, author: .Some(key()?) })
+}
+
+test "an e tag with an invalid public key names nothing" {
+    let refused = try comment([["E", nostr.internal.ZERO.clone(), nostr.internal.RELAY.clone(), "not-a-pubkey"]])
+    assert refused is .Err(.InvalidTag { .. })
+}
+
+test "a comment needs a root" {
+    assert (try comment([["e", nostr.internal.ONES.clone()], ["k", "1"]])) is .Err(.MissingTag { .. })
+}
+
+test "the first valid tag of each place counts, and the kind has to match" {
+    let address = "30023:${nostr.internal.ALICE}:a"
+    let read = comment([["e", "bad"], ["A", address.clone()], ["e", nostr.internal.ONES.clone()], ["K", "30023"], ["k", "1"], ["k", "7"]])?
+    assert read.root == .Address(nostr.nip19.Address { address: nostr.Address.parse(address)? })
+    assert read.parent == .Some(.Event(nostr.nip19.Event { id: one()?, kind: .Some(.TextNote) }))
+
+    assert (try comment([["A", address.clone()], ["K", "1"], ["I", "#x"], ["K", "#"]])) is .Err(.InvalidTag { .. })
+    assert (try comment([["I", "#x"], ["K", "#"], ["i", "#x"], ["k", "web"], ["k", "#"]])) is .Err(.InvalidTag { .. })
+}
+
+test "an address wins over the version an e tag names" {
+    let address = "30023:${nostr.internal.ALICE}:a"
+    let read = comment([["A", address.clone()], ["K", "30023"], ["e", nostr.internal.ONES.clone()], ["a", address.clone()], ["k", "30023"]])?
+    assert read.parent.is_none()
+    assert read.root == .Address(nostr.nip19.Address { address: nostr.Address.parse(address)? })
+}
+
+test "a comment below the root writes the root before the parent" {
+    let note = nostr.internal.event_of(nostr.Draft { kind: .TextNote, content: "n" })
+    let relay = nostr.RelayUrl.parse(nostr.internal.RELAY)?
+    let reply = Comment {
+        content: "c",
+        root: .External { id: .Hashtag("x") },
+        parent: .Some(Target.from_event(note, .Some(relay))),
+    }
+    let draft = reply.to_draft()
+    assert draft.kind == nostr.Kind.Comment
+    assert draft.content == "c"
+    let author = nostr.internal.ALICE
+    assert draft.tags == nostr.Tags.from_rows([
+        ["I", "#x"], ["K", "#"],
+        ["e", note.id.to_hex(), nostr.internal.RELAY.clone(), author.clone()], ["p", author.clone(), nostr.internal.RELAY.clone()], ["k", "1"],
+    ])?
+    assert Comment.parse(nostr.internal.event_of(draft))? == reply
+}
+
+test "a replaceable event is targeted by its address" {
+    let mutes = nostr.internal.event_of(nostr.Draft { kind: .MuteList })
+    assert Target.from_event(mutes) == .Address(nostr.nip19.Address { address: nostr.Address { kind: .MuteList, pubkey: key()? } })
+}
+
+test "a NIP-7D reply to a thread reads as a comment on it" {
+    let thread = nostr.internal.event_of(nostr.nip7d.Thread { content: "content" }.to_draft())
+    let relay = nostr.RelayUrl.parse(nostr.internal.RELAY)?
+    let comment = Comment.parse(nostr.internal.event_of(nostr.nip7d.reply(thread, "reply", .Some(relay.clone()))))?
+    assert comment.parent.is_none()
+    assert comment.root == .Event(nostr.nip19.Event { id: thread.id, author: .Some(thread.pubkey), kind: .Some(.Thread), relays: [relay] })
+}
+
+priv fn draw_target(mut t: std.Tape) -> Target {
+    match t.pick(3) {
+        0 => {
+            let author: Option<nostr.PublicKey> = if t.bool() { .Some(nostr.internal.draw_pubkey(mut t)) } else { .None }
+            let kind: Option<nostr.Kind> = if t.bool() { .Some(nostr.Kind.from_u16(t.pick(65536).to_u16())) } else { .None }
+            .Event(nostr.nip19.Event { id: nostr.internal.draw_id(mut t), author, kind, relays: nostr.internal.draw_relays(mut t) })
+        }
+        1 => .Address(nostr.nip19.Address { address: nostr.internal.draw_address(mut t), relays: nostr.internal.draw_relays(mut t) })
+        _ => .External { id: .Hashtag(nostr.internal.draw_text(mut t)) }
+    }
+}
+
+test "every comment reads back" {
+    verify.property(name: "nip22_round_trip") { mut t =>
+        let root = draw_target(mut t)
+        let parent: Option<Target> = if t.bool() { .Some(draw_target(mut t)) } else { .None }
+        let written = Comment { content: t.utf8(16), root, parent }
+        let back = try Comment.parse(nostr.internal.event_of(written.to_draft()))
+        back is .Ok(read) && read == written
+    }
+}

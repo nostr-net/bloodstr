@@ -1,0 +1,444 @@
+// Cursors. A cursor holds a position, not the transaction, so any number of them work beside each
+// other and beside plain reads. After the writer changes something, a cursor finds its place again
+// from the pair it was on.
+namespace lmdb
+
+/// Where a cursor stands.
+@derive(Copy, Eq)
+priv enum At {
+    Unset
+    Pair
+    /// The pair the cursor was on is gone and the position names the one after it.
+    Successor
+    /// A search went past the last pair.
+    End
+}
+
+/// A key and value borrowed from the transaction they were read in.
+@derive(Copy)
+pub struct Entry {
+    pub key: [u8]
+    pub value: [u8]
+}
+
+/// The keys a cursor walks: `from` inclusive, `to` exclusive, `.None` unbounded.
+pub struct Bounds {
+    pub from: Option<Vec<u8>> = .None
+    pub to: Option<Vec<u8>> = .None
+}
+
+/// A position in a database, used with the transaction that made it.
+pub linear struct Cursor {
+    priv db: OrderedDb
+    priv bounds: Bounds
+    priv path: Path
+    /// Position in the value tree of a key with many values.
+    priv dup: Path
+    /// Position in the sub-page of a key with few values.
+    priv sub: u64
+    priv at: At
+    priv seq: u64
+    /// The pair last landed on, kept by a writer's cursor to find its place again.
+    priv key: std.bytes.Bytes
+    priv value: std.bytes.Bytes
+}
+
+/// A new cursor on `db`, not yet positioned.
+pub fn ReadTxn.cursor<D: DbHandle>(txn: ReadTxn, db: D, move bounds: Bounds = .{}) -> Cursor {
+    Cursor {
+        db: D.ordered(db),
+        bounds,
+        path: empty_path(),
+        dup: empty_path(),
+        sub: 0,
+        at: .Unset,
+        seq: txn.st.seq,
+        key: std.bytes.Bytes.new(),
+        value: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn Cursor.close(move c: Cursor) {
+    let Cursor { db: _, bounds: _, path: _, dup: _, sub: _, at: _, seq: _, key: _, value: _ } = c
+}
+
+priv fn before_from(c: Cursor, key: [u8]) -> bool {
+    match c.bounds.from {
+        .Some(from) => compare(c.db.cmp, key, from.view_of()) is .Less,
+        .None => false,
+    }
+}
+
+priv fn past_to(c: Cursor, key: [u8]) -> bool {
+    match c.bounds.to {
+        .Some(to) => !(compare(c.db.cmp, key, to.view_of()) is .Less),
+        .None => false,
+    }
+}
+
+priv fn outside(c: Cursor, key: [u8]) -> bool { before_from(c, key) || past_to(c, key) }
+
+/// The page and index of the leaf node the cursor is on.
+priv fn here(c: Cursor) -> (u64, u64) { (c.path.pg[c.path.n - 1], c.path.ix[c.path.n - 1]) }
+
+/// Flags of the node the cursor is on.
+priv fn here_flags(t: ReadTxn, c: Cursor) -> u16 fails { Error } {
+    let (pg, i) = here(c)
+    node_flags(t, pg, i)?
+}
+
+/// Positions within the values of the current node, at the first or last one.
+priv fn enter(t: ReadTxn, mut c: Cursor, last: bool) fails { Error } {
+    let flags: u16 = here_flags(t, c)?
+    if (flags & F_DUPDATA) == 0 { return }
+    let (pg, i) = here(c)
+    if (flags & F_SUBDATA) == 0 {
+        c.sub = if last { nkeys(sub_page(t, pg, i)?) - 1 } else { 0 }
+    } else {
+        if !seek_edge(t, sub_tree(t, pg, i)?, last, mut c.dup)? { fail .Corrupted }
+    }
+}
+
+/// The page and index of the value-tree item the cursor is on, if its node has a value tree.
+priv fn dup_here(c: Cursor) -> (u64, u64) {
+    if c.dup.n == 0 { return (0, 0) }
+    (c.dup.pg[c.dup.n - 1], c.dup.ix[c.dup.n - 1])
+}
+
+/// The value at position `sub` (sub-page) or `(dpg, dix)` (value tree) of node `i`.
+priv fn value_at(t: ReadTxn, pg: u64, i: u64, sub: u64, dpg: u64, dix: u64) -> [u8] from { t } fails { Error } {
+    let flags: u16 = node_flags(t, pg, i)?
+    if (flags & F_DUPDATA) == 0 { return node_value(t, pg, i)? }
+    if (flags & F_SUBDATA) == 0 { return key_at(sub_page(t, pg, i)?, sub)? }
+    key_at(page(t, dpg)?, dix)?
+}
+
+priv fn here_value(t: ReadTxn, c: Cursor) -> [u8] from { t } fails { Error } {
+    let (pg, i) = here(c)
+    let (dpg, dix) = dup_here(c)
+    value_at(t, pg, i, c.sub, dpg, dix)?
+}
+
+priv fn here_key(t: ReadTxn, c: Cursor) -> [u8] from { t } fails { Error } {
+    let (pg, i) = here(c)
+    let p: [u8] = page(t, pg)?
+    node_key(p, node(p, i)?)
+}
+
+/// Marks the position as a pair and answers it.
+priv fn land(t: ReadTxn, mut c: Cursor) -> Option<Entry> from { t } fails { Error } {
+    c.at = .Pair
+    c.seq = t.st.seq
+    let (pg, i) = here(c)
+    let (dpg, dix) = dup_here(c)
+    let sub: u64 = c.sub
+    let p: [u8] = page(t, pg)?
+    let n = node(p, i)?
+    let key: [u8] = node_key(p, n)
+    // A small value without duplicates lies beside its key.
+    let value: [u8] = if (n.flags & (F_DUPDATA | F_BIGDATA)) == 0 {
+        node_data(p, n)?
+    } else {
+        value_at(t, pg, i, sub, dpg, dix)?
+    }
+    if t.st.write {
+        c.key.clear()
+        c.key.push_bytes(key)
+        c.value.clear()
+        c.value.push_bytes(value)
+    }
+    .Some(Entry { key, value })
+}
+
+/// Moves within the values of the current key.
+priv fn dup_step(t: ReadTxn, mut c: Cursor, forward: bool) -> bool fails { Error } {
+    let flags: u16 = here_flags(t, c)?
+    if (flags & F_DUPDATA) == 0 { return false }
+    if (flags & F_SUBDATA) != 0 { return step(t, mut c.dup, forward)? }
+    let (pg, i) = here(c)
+    if forward {
+        if c.sub + 1 >= nkeys(sub_page(t, pg, i)?) { return false }
+        c.sub += 1
+    } else {
+        if c.sub == 0 { return false }
+        c.sub -= 1
+    }
+    true
+}
+
+/// Positions on `value` among the current key's values (`exact`), or on the first not below it.
+priv fn dup_seek(t: ReadTxn, mut c: Cursor, value: [u8], exact: bool) -> bool fails { Error } {
+    let (pg, i) = here(c)
+    let flags: u16 = here_flags(t, c)?
+    if (flags & F_DUPDATA) == 0 {
+        let order: std.Ordering = compare(c.db.dcmp, value, node_value(t, pg, i)?)
+        return order is .Equal || (!exact && order is .Less)
+    }
+    if (flags & F_SUBDATA) == 0 {
+        let sp: [u8] = sub_page(t, pg, i)?
+        let (at, found) = leaf_index(sp, c.db.dcmp, value)?
+        c.sub = at
+        return found || (!exact && at < nkeys(sp))
+    }
+    let found: bool = descend(t, sub_tree(t, pg, i)?, c.db.dcmp, value, mut c.dup)?
+    if exact { return found }
+    found || settle(t, mut c.dup)?
+}
+
+priv fn dup_sorted(t: ReadTxn, c: Cursor) -> bool fails { Error } {
+    (tree_of(t, c.db)?.flags & MD_DUPSORT) != 0
+}
+
+/// Puts a writer's cursor back where it was after changes made since it last moved.
+priv fn resync(t: ReadTxn, mut c: Cursor) fails { Error } {
+    if c.seq == t.st.seq || c.at is .Unset { return }
+    c.seq = t.st.seq
+    let tree: Tree = tree_of(t, c.db)?
+    let found: bool = descend(t, tree, c.db.cmp, c.key.view_of(), mut c.path)?
+    if !found {
+        c.at = if settle(t, mut c.path)? {
+            enter(t, mut c, false)?
+            .Successor
+        } else {
+            .End
+        }
+        return
+    }
+    enter(t, mut c, false)?
+    if !dup_sorted(t, c)? { return }
+    let value = c.value.clone()
+    if dup_seek(t, mut c, value.view_of(), false)? {
+        if !(compare(c.db.dcmp, value.view_of(), here_value(t, c)?) is .Equal) { c.at = .Successor }
+    } else if step(t, mut c.path, true)? {
+        enter(t, mut c, false)?
+        c.at = .Successor
+    } else {
+        c.at = .End
+    }
+}
+
+/// The first or last pair of the tree, bounds aside.
+priv fn to_edge(t: ReadTxn, mut c: Cursor, last: bool) -> bool fails { Error } {
+    c.seq = t.st.seq
+    if !seek_edge(t, tree_of(t, c.db)?, last, mut c.path)? {
+        c.at = .Unset
+        return false
+    }
+    enter(t, mut c, last)?
+    true
+}
+
+/// Positions on the first pair with a key not below `key`.
+priv fn to_key(t: ReadTxn, mut c: Cursor, key: [u8]) -> bool fails { Error } {
+    c.seq = t.st.seq
+    let found: bool = descend(t, tree_of(t, c.db)?, c.db.cmp, key, mut c.path)?
+    if !found && !settle(t, mut c.path)? {
+        c.at = .End
+        return false
+    }
+    enter(t, mut c, false)?
+    true
+}
+
+/// Lands on the pair under the cursor if its key is inside the bounds.
+priv fn land_inside(t: ReadTxn, mut c: Cursor, missed: At) -> Option<Entry> from { t } fails { Error } {
+    if outside(c, here_key(t, c)?) {
+        c.at = missed
+        return .None
+    }
+    land(t, mut c)?
+}
+
+/// The first pair inside the bounds.
+pub fn Cursor.first(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    let there: bool = match c.bounds.from {
+        .Some(from) => to_key(txn, mut c, from.view_of())?,
+        .None => to_edge(txn, mut c, false)?,
+    }
+    if !there { return .None }
+    land_inside(txn, mut c, .Unset)?
+}
+
+/// The last pair inside the bounds.
+pub fn Cursor.last(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    let there: bool = match c.bounds.to {
+        .Some(to) => if to_key(txn, mut c, to.view_of())? {
+            let moved: bool = step(txn, mut c.path, false)?
+            if moved { enter(txn, mut c, true)? } else { c.at = .Unset }
+            moved
+        } else {
+            to_edge(txn, mut c, true)?
+        },
+        .None => to_edge(txn, mut c, true)?,
+    }
+    if !there { return .None }
+    land_inside(txn, mut c, .Unset)?
+}
+
+/// Moves to the neighbouring key, at its first value going forward and its last going back. Answers
+/// `.None` at the end of the bounds, leaving the cursor where it was.
+priv fn step_key(t: ReadTxn, mut c: Cursor, forward: bool) -> Option<Entry> from { t } fails { Error } {
+    if !step(t, mut c.path, forward)? { return .None }
+    enter(t, mut c, !forward)?
+    if outside(c, here_key(t, c)?) {
+        let _ = step(t, mut c.path, !forward)?
+        enter(t, mut c, forward)?
+        return .None
+    }
+    land(t, mut c)?
+}
+
+/// The pair after the current one, or the first when the cursor is not positioned. `.None` at the
+/// end, leaving the cursor on the last pair.
+pub fn Cursor.next(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset { return c.first(txn)? }
+    if c.at is .End { return .None }
+    if c.at is .Successor { return land_inside(txn, mut c, .Successor)? }
+    if dup_step(txn, mut c, true)? { return land(txn, mut c)? }
+    step_key(txn, mut c, true)?
+}
+
+/// The pair before the current one, or the last when the cursor is not positioned.
+pub fn Cursor.prev(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return c.last(txn)? }
+    if dup_step(txn, mut c, false)? { return land_inside(txn, mut c, .Successor)? }
+    step_key(txn, mut c, false)?
+}
+
+/// The next value of the current key.
+pub fn Cursor.next_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Successor {
+        // The successor of a deleted value counts only while it has the same key.
+        if compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal { return land(txn, mut c)? }
+        return .None
+    }
+    if !dup_step(txn, mut c, true)? { return .None }
+    land(txn, mut c)?
+}
+
+/// The previous value of the current key.
+pub fn Cursor.prev_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return .None }
+    if c.at is .Successor && !(compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal) { return .None }
+    if !dup_step(txn, mut c, false)? { return .None }
+    land(txn, mut c)?
+}
+
+/// The first value of the next key.
+pub fn Cursor.next_key(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset { return c.first(txn)? }
+    if c.at is .End { return .None }
+    if c.at is .Successor && !(compare(c.db.cmp, c.key.view_of(), here_key(txn, c)?) is .Equal) {
+        return land_inside(txn, mut c, .Successor)?
+    }
+    step_key(txn, mut c, true)?
+}
+
+/// The last value of the previous key.
+pub fn Cursor.prev_key(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return c.last(txn)? }
+    step_key(txn, mut c, false)?
+}
+
+/// The first value of the first key not below `key`.
+pub fn Cursor.seek(mut c: Cursor, txn: ReadTxn, key: [u8]) -> Option<Entry> from { txn } fails { Error } {
+    if before_from(c, key) { return c.first(txn)? }
+    if !to_key(txn, mut c, key)? { return .None }
+    land_inside(txn, mut c, .End)?
+}
+
+/// Positions on exactly `key`, at its first value.
+pub fn Cursor.find(mut c: Cursor, txn: ReadTxn, key: [u8]) -> Option<Entry> from { txn } fails { Error } {
+    c.seq = txn.st.seq
+    if outside(c, key) || !descend(txn, tree_of(txn, c.db)?, c.db.cmp, key, mut c.path)? {
+        c.at = .End
+        return .None
+    }
+    enter(txn, mut c, false)?
+    land(txn, mut c)?
+}
+
+priv fn to_value(t: ReadTxn, mut c: Cursor, key: [u8], value: [u8], exact: bool) -> Option<Entry> from { t } fails { Error } {
+    if c.find(t, key)?.is_none() { return .None }
+    if !dup_seek(t, mut c, value, exact)? {
+        c.at = .Unset
+        return .None
+    }
+    land(t, mut c)?
+}
+
+/// Positions on exactly this pair.
+pub fn Cursor.find_value(mut c: Cursor, txn: ReadTxn, key: [u8], value: [u8]) -> Option<Entry> from { txn } fails { Error } {
+    to_value(txn, mut c, key, value, true)?
+}
+
+/// Positions at `key` on its first value not below `value`.
+pub fn Cursor.seek_value(mut c: Cursor, txn: ReadTxn, key: [u8], value: [u8]) -> Option<Entry> from { txn } fails { Error } {
+    to_value(txn, mut c, key, value, false)?
+}
+
+/// The pair the cursor is on; after a delete, the one that followed it.
+pub fn Cursor.current(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return .None }
+    let key: [u8] = here_key(txn, c)?
+    if outside(c, key) { return .None }
+    .Some(Entry { key, value: here_value(txn, c)? })
+}
+
+/// The first value of the current key.
+pub fn Cursor.first_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return .None }
+    enter(txn, mut c, false)?
+    let missed: At = c.at
+    land_inside(txn, mut c, missed)?
+}
+
+/// The last value of the current key.
+pub fn Cursor.last_value(mut c: Cursor, txn: ReadTxn) -> Option<Entry> from { txn } fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { return .None }
+    enter(txn, mut c, true)?
+    let missed: At = c.at
+    land_inside(txn, mut c, missed)?
+}
+
+/// How many values the current key has.
+pub fn Cursor.value_count(mut c: Cursor, txn: ReadTxn) -> u64 fails { Error } {
+    resync(txn, mut c)?
+    if c.at is .Unset || c.at is .End { fail .Unpositioned }
+    let (pg, i) = here(c)
+    let flags: u16 = here_flags(txn, c)?
+    if (flags & F_DUPDATA) == 0 { return 1 }
+    if (flags & F_SUBDATA) != 0 { return sub_tree(txn, pg, i)?.entries }
+    nkeys(sub_page(txn, pg, i)?)
+}
+
+/// Removes the current pair. The cursor then stands before the following one: `next` and
+/// `current` answer it.
+pub fn Cursor.delete(mut c: Cursor, mut txn: WriteTxn) fails { Error } {
+    check_live(txn.read)?
+    resync(txn.read, mut c)?
+    if !(c.at is .Pair) { fail .Unpositioned }
+    if dup_sorted(txn.read, c)? {
+        let _ = delete_value(mut txn.read, c.db, c.key.view_of(), c.value.view_of())?
+    } else {
+        let _ = delete(mut txn.read, c.db, c.key.view_of())?
+    }
+}
+
+/// Removes the current key with all its values.
+pub fn Cursor.delete_key(mut c: Cursor, mut txn: WriteTxn) fails { Error } {
+    check_live(txn.read)?
+    resync(txn.read, mut c)?
+    if !(c.at is .Pair) { fail .Unpositioned }
+    let _ = delete(mut txn.read, c.db, c.key.view_of())?
+}

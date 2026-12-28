@@ -1,0 +1,82 @@
+/// The cipher suites, groups and signature schemes a ClientHello offers.
+namespace tls12
+
+/// The cipher suites offered: ECDHE with an AEAD.
+@derive(Eq, Show, Copy)
+pub enum Suite {
+    EcdsaAes256GcmSha384
+    EcdsaAes128GcmSha256
+    EcdsaChaCha20Poly1305Sha256
+    RsaAes256GcmSha384
+    RsaAes128GcmSha256
+    RsaChaCha20Poly1305Sha256
+}
+
+/// The suites in the order ClientHello offers them.
+priv const SUITES: [Suite; 6] = [
+    Suite.EcdsaAes256GcmSha384, Suite.EcdsaAes128GcmSha256, Suite.EcdsaChaCha20Poly1305Sha256,
+    Suite.RsaAes256GcmSha384, Suite.RsaAes128GcmSha256, Suite.RsaChaCha20Poly1305Sha256,
+]
+
+pub fn Suite.code(s: Suite) -> u16 {
+    match s {
+        Suite.EcdsaAes256GcmSha384 => 0xc02c
+        Suite.EcdsaAes128GcmSha256 => 0xc02b
+        Suite.EcdsaChaCha20Poly1305Sha256 => 0xcca9
+        Suite.RsaAes256GcmSha384 => 0xc030
+        Suite.RsaAes128GcmSha256 => 0xc02f
+        Suite.RsaChaCha20Poly1305Sha256 => 0xcca8
+    }
+}
+
+/// The hash of the suite's PRF and transcript.
+pub fn Suite.hash(s: Suite) -> tls.HashAlg {
+    match s {
+        Suite.EcdsaAes256GcmSha384 | Suite.RsaAes256GcmSha384 => tls.HashAlg.Sha384
+        _ => tls.HashAlg.Sha256
+    }
+}
+
+pub fn Suite.aead(s: Suite) -> tls.AeadAlg {
+    match s {
+        Suite.EcdsaAes256GcmSha384 | Suite.RsaAes256GcmSha384 => tls.AeadAlg.Aes256Gcm
+        Suite.EcdsaAes128GcmSha256 | Suite.RsaAes128GcmSha256 => tls.AeadAlg.Aes128Gcm
+        Suite.EcdsaChaCha20Poly1305Sha256 | Suite.RsaChaCha20Poly1305Sha256 => tls.AeadAlg.ChaCha20Poly1305
+    }
+}
+
+/// Whether the server authenticates with an RSA key (otherwise ECDSA or Ed25519).
+priv fn suite_is_rsa(s: Suite) -> bool {
+    s is Suite.RsaAes256GcmSha384 || s is Suite.RsaAes128GcmSha256 || s is Suite.RsaChaCha20Poly1305Sha256
+}
+
+/// The key-exchange groups offered, in `supported_groups` order.
+priv const GROUPS: [tls.Group; 3] = [tls.Group.X25519, tls.Group.Secp256r1, tls.Group.Secp384r1]
+
+/// The signature schemes offered, most preferred first.
+priv const SIG_SCHEMES: [u16; 9] = [0x0503, 0x0403, 0x0807, 0x0806, 0x0805, 0x0804, 0x0601, 0x0501, 0x0401]
+
+/// The algorithm `code` stands for under a key of this kind, or `None` when the pair is not
+/// allowed for the suite. TLS 1.2 ECDSA schemes do not name a curve.
+priv fn scheme_alg(code: u16, suite: Suite, key: tls.PublicKey) -> Option<tls.SigAlg> {
+    if suite_is_rsa(suite) {
+        if !(key is tls.PublicKey.Rsa { form: tls.RsaForm.Rsae, .. }) { return .None }
+        match code {
+            0x0804 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha256 })
+            0x0805 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha384 })
+            0x0806 => .Some(tls.SigAlg.RsaPss { hash: tls.HashAlg.Sha512 })
+            0x0401 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha256 })
+            0x0501 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha384 })
+            0x0601 => .Some(tls.SigAlg.RsaPkcs1 { hash: tls.HashAlg.Sha512 })
+            _ => .None
+        }
+    } else {
+        let ecdsa_key: bool = key is tls.PublicKey.P256 { .. } || key is tls.PublicKey.P384 { .. }
+        match code {
+            0x0403 if ecdsa_key => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha256 })
+            0x0503 if ecdsa_key => .Some(tls.SigAlg.Ecdsa { hash: tls.HashAlg.Sha384 })
+            0x0807 if key is tls.PublicKey.Ed25519 { .. } => .Some(tls.SigAlg.Ed25519)
+            _ => .None
+        }
+    }
+}

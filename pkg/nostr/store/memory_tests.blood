@@ -1,0 +1,88 @@
+/// What is particular to the in-memory store. `nostr.testing` holds what every store does.
+namespace nostr
+
+priv fn signed_note(keys: Keys, content: str, at: u64) -> Event
+    needs { std.sys.Clock, std.sys.Random } fails { Error }
+{
+    let draft = Draft { kind: .TextNote, content: content.clone(), created_at: .Some(Timestamp.from_secs(at)) }
+    draft.sign(keys)?
+}
+
+test "a full store drops its oldest event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Store.MemoryWith(Store.Config { max_events: .Some(2) }) } {
+            let keys = Keys.generate()?
+            defer keys.wipe()
+            let oldest = signed_note(keys, "oldest", 1000)?
+            let middle = signed_note(keys, "middle", 2000)?
+            let newest = signed_note(keys, "newest", 3000)?
+            let ancient = signed_note(keys, "ancient", 1)?
+            assert Store.save(oldest)? is .Stored
+            assert Store.save(middle)? is .Stored
+            assert Store.save(newest)? is .Stored
+            assert Store.event(oldest.id)? is .None
+            assert Store.count(Filter {})? == 2
+            assert Store.save(ancient)? == .Rejected(.Full)
+            assert Store.event(middle.id)? is .Some(_)
+        }
+    }
+}
+
+test "a full store still takes a newer version of what it holds" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Store.MemoryWith(Store.Config { max_events: .Some(1) }) } {
+            let keys = Keys.generate()?
+            defer keys.wipe()
+            let first = Draft { kind: .Metadata, content: "{}", created_at: .Some(Timestamp.from_secs(1000)) }.sign(keys)?
+            let second = Draft { kind: .Metadata, content: "{ }", created_at: .Some(Timestamp.from_secs(2000)) }.sign(keys)?
+            assert Store.save(first)? is .Stored
+            assert Store.save(second)? is .Stored
+            assert Store.event(second.id)? is .Some(_)
+        }
+    }
+}
+
+test "an expired event is not taken" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        std.time.sleep(std.time.seconds(100))
+        let expired = Draft { kind: .TextNote, tags: Tags.from_rows([["expiration", "50"]])? }.sign(keys)?
+        assert Store.save(expired)? == .Rejected(.Expired)
+    }
+}
+
+test "deleting a deletion request has no effect" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let note = signed_note(keys, "note", 1000)?
+        assert Store.save(note)? is .Stored
+        let first_tags = Tags.new()
+        first_tags.push(note.id)
+        let deletion = Draft { kind: .Deletion, tags: move first_tags }.sign(keys)?
+        assert Store.save(deletion)? is .Stored
+        let second_tags = Tags.new()
+        second_tags.push(deletion.id)
+        assert Store.save(Draft { kind: .Deletion, tags: move second_tags }.sign(keys)?)? is .Stored
+        assert Store.event(deletion.id)? is .Some(_)
+        assert Store.save(note)? == .Rejected(.Deleted)
+    }
+}
+
+test "the deletion and vanish rules can be turned off" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Store.MemoryWith(Store.Config { apply_deletions: false, apply_vanish_requests: false }) } {
+            let keys = Keys.generate()?
+            defer keys.wipe()
+            let note = signed_note(keys, "note", 1000)?
+            assert Store.save(note)? is .Stored
+            let tags = Tags.new()
+            tags.push(note.id)
+            assert Store.save(Draft { kind: .Deletion, tags: move tags }.sign(keys)?)? is .Stored
+            let vanish = Draft { kind: .RequestToVanish, tags: Tags.from_rows([["relay", "ALL_RELAYS"]])? }.sign(keys)?
+            assert Store.save(vanish)? is .Stored
+            assert Store.event(note.id)? is .Some(_)
+        }
+    }
+}

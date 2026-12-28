@@ -1,0 +1,35 @@
+namespace nostr.nip38
+
+test "a music status has its end and link" {
+    let status = Status {
+        content: "song",
+        activity: .Music,
+        expiration: .Some(nostr.Timestamp.from_secs(1700000060)),
+        link: .Some("spotify:x"),
+    }
+    let draft = status.to_draft()
+    assert draft.kind == nostr.Kind.UserStatus
+    assert draft.content == "song"
+    assert draft.tags == nostr.Tags.from_rows([["d", "music"], ["expiration", "1700000060"], ["r", "spotify:x"]])?
+    assert Status.parse(nostr.internal.event_of(draft))? == status
+}
+
+test "a status is general unless it says otherwise" {
+    assert Status { content: "" }.to_draft().tags == nostr.Tags.from_rows([["d", "general"]])?
+}
+
+test "an activity has the name of its d tag" {
+    assert Activity.parse("general") == .General
+    assert Activity.parse("Reading") == .Custom("Reading")
+    assert Activity.Custom("Reading").as_str() == "Reading"
+}
+
+test "every status reads back" {
+    verify.property(name: "nip38_round_trip") { mut t =>
+        let activity: Activity = match t.pick(3) { 0 => .General, 1 => .Music, _ => .Custom(nostr.internal.draw_text(mut t)) }
+        let expiration: Option<nostr.Timestamp> = if t.bool() { .Some(nostr.internal.draw_time(mut t)) } else { .None }
+        let status = Status { content: t.utf8(16), activity, expiration, link: nostr.internal.draw_optional_text(mut t) }
+        let back = try Status.parse(nostr.internal.event_of(status.to_draft()))
+        back is .Ok(read) && read == status
+    }
+}

@@ -1,0 +1,110 @@
+/// The event store: the service every storage backend implements.
+namespace nostr
+
+/// Keeps verified events and answers filters over them by the rules of NIP-01. Every operation may
+/// be called from several tasks at once.
+pub shareable service Store {
+    /// Applies the storage rules to an event whose id and signature were already verified.
+    fn save(event: Event) -> Store.Outcome fails { Store.Error }
+    fn status(id: EventId) -> Store.Status fails { Store.Error }
+    fn event(id: EventId) -> Option<Event> fails { Store.Error }
+    /// The matching events without duplicates, newest first, then by ID.
+    fn query(filter: Filter) -> Vec<Event> fails { Store.Error }
+    /// How many events `query` returns.
+    fn count(filter: Filter) -> u64 fails { Store.Error }
+    /// What NIP-77 reconciles: the matching events that are not expired, in `query` order.
+    fn ids(filter: Filter) -> Vec<(EventId, Timestamp)> fails { Store.Error }
+    /// Deletes the matching events and returns how many. What deletion and vanish requests forbade
+    /// stays forbidden.
+    fn delete(filter: Filter) -> u64 fails { Store.Error }
+    /// Deletes every event and forgets every deletion and vanish request.
+    fn clear() fails { Store.Error }
+}
+
+/// What saving an event did.
+@derive(Copy, Eq, Show)
+pub enum Store.Outcome {
+    Stored
+    Rejected(Store.Rejection)
+}
+
+pub fn Store.Outcome.is_stored(o: Store.Outcome) -> bool { o is .Stored }
+
+/// Why an event was not stored.
+@derive(Copy, Eq)
+pub enum Store.Rejection {
+    Duplicate
+    Ephemeral
+    /// NIP-40.
+    Expired
+    /// A NIP-09 request covers the event.
+    Deleted
+    /// Its author requested to vanish (NIP-62).
+    Vanished
+    /// A newer version of the replaceable or addressable event is stored, or one of the same time
+    /// with a lower ID.
+    Superseded
+    /// A NIP-09 request that names another author's event. Nothing it names is deleted.
+    ForeignDeletion
+    /// A bounded store is full and the event is older than everything it keeps.
+    Full
+}
+
+impl Show for Store.Rejection {
+    fn show(x: Store.Rejection, mut s: str) {
+        s.push(match x {
+            .Duplicate => "the event is already stored"
+            .Ephemeral => "ephemeral events are not stored"
+            .Expired => "the event has expired"
+            .Deleted => "the event was deleted"
+            .Vanished => "the author requested to vanish"
+            .Superseded => "a newer version is stored"
+            .ForeignDeletion => "the deletion request names another author's event"
+            .Full => "the store is full and the event is older than everything kept"
+        })
+    }
+}
+
+/// What a store knows about an event ID.
+@derive(Copy, Eq, Show)
+pub enum Store.Status {
+    Stored
+    /// A NIP-09 request named it.
+    Deleted
+    Unknown
+}
+
+/// The failure of a store backend.
+@derive(Eq)
+pub struct Store.Error {
+    pub kind: Store.Error.Kind
+    /// The message of the engine or file system underneath, if there is one.
+    pub detail: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Store.Error.Kind {
+    /// The engine or the file system refused.
+    Backend
+    /// Stored data cannot be read back.
+    Corrupt
+    /// The data was written by a newer version.
+    NewerSchema
+    /// This store cannot do that.
+    Unsupported
+}
+
+impl Show for Store.Error {
+    fn show(x: Store.Error, mut s: str) {
+        s.push(match x.kind {
+            .Backend => "the store failed"
+            .Corrupt => "stored data is corrupt"
+            .NewerSchema => "the store was written by a newer version"
+            .Unsupported => "the store does not support this"
+        })
+        if !x.detail.is_empty() {
+            s.push(": ")
+            s.push(x.detail)
+        }
+    }
+}

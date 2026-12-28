@@ -1,0 +1,12 @@
+/// `nostr.lmdb`: an event store kept in LMDB files, with parallel reads and grouped commits.
+Package {
+    name: "nostr.lmdb"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Process, .Random]
+    test_caps: [.Env, .Scheduler]
+    deps: [
+        Dep { name: "lmdb", caps: [.Clock, .Fs, .Process] }
+        Dep { name: "nostr", caps: [.Clock, .Random] }
+    ]
+    test_deps: [Dep { name: "nostr.testing", caps: [.Clock, .Random, .Scheduler] }]
+}

@@ -1,0 +1,9 @@
+/// `negentropy`: range-based set reconciliation, protocol version 1, the algorithm behind NIP-77.
+/// No capabilities.
+Package {
+    name: "negentropy"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

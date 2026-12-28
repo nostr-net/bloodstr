@@ -1,0 +1,252 @@
+// Arithmetic mod p = 2^256 - 2^32 - 977 on four little-endian limbs, always fully reduced.
+// Every operation runs in constant time.
+namespace bip340
+
+// 2^256 - p.
+priv const FE_C: u64 = 0x1000003D1
+
+@derive(Copy)
+priv struct Fe {
+    n0: u64
+    n1: u64
+    n2: u64
+    n3: u64
+}
+
+priv const FE_ZERO: Fe = Fe { n0: 0, n1: 0, n2: 0, n3: 0 }
+priv const FE_ONE: Fe = Fe { n0: 1, n1: 0, n2: 0, n3: 0 }
+priv const FE_SEVEN: Fe = Fe { n0: 7, n1: 0, n2: 0, n3: 0 }
+
+// `acc + a * b + carry` as `(low, high)`; the sum always fits in 128 bits.
+@inline(always)
+@overflow(wrap)
+priv fn mac(acc: u64, a: u64, b: u64, carry: u64) -> (u64, u64) {
+    let p: std.u64.Wide = std.u64.mul_wide(a, b)
+    let (l0, c0): (u64, u64) = std.u64.add_carry(p.lo, acc, 0)
+    let (l1, c1): (u64, u64) = std.u64.add_carry(l0, carry, 0)
+    (l1, p.hi + c0 + c1)
+}
+
+// All ones when `bit` is 1, zero when it is 0. The barrier keeps the optimizer from branching.
+@inline(always)
+@overflow(wrap)
+priv fn ct_mask(bit: u64) -> u64 {
+    std.u64.black_box(0 - bit)
+}
+
+// 1 when `x` is zero, else 0.
+@inline(always)
+@overflow(wrap)
+priv fn ct_is_zero_u64(x: u64) -> u64 {
+    ((x | (0 - x)) >> 63) ^ 1
+}
+
+@inline(always)
+priv fn fe_select(mask: u64, a: Fe, b: Fe) -> Fe {
+    Fe {
+        n0: b.n0 ^ (mask & (a.n0 ^ b.n0)),
+        n1: b.n1 ^ (mask & (a.n1 ^ b.n1)),
+        n2: b.n2 ^ (mask & (a.n2 ^ b.n2)),
+        n3: b.n3 ^ (mask & (a.n3 ^ b.n3)),
+    }
+}
+
+// Reduces `carry * 2^256 + r`, a value below `2p`, into `0..p`.
+@inline(always)
+priv fn fe_final(r0: u64, r1: u64, r2: u64, r3: u64, carry: u64) -> Fe {
+    let (s0, c0): (u64, u64) = std.u64.add_carry(r0, FE_C, 0)
+    let (s1, c1): (u64, u64) = std.u64.add_carry(r1, 0, c0)
+    let (s2, c2): (u64, u64) = std.u64.add_carry(r2, 0, c1)
+    let (s3, c3): (u64, u64) = std.u64.add_carry(r3, 0, c2)
+    fe_select(ct_mask(carry | c3), Fe { n0: s0, n1: s1, n2: s2, n3: s3 }, Fe { n0: r0, n1: r1, n2: r2, n3: r3 })
+}
+
+priv fn fe_add(a: Fe, b: Fe) -> Fe {
+    let (r0, c0): (u64, u64) = std.u64.add_carry(a.n0, b.n0, 0)
+    let (r1, c1): (u64, u64) = std.u64.add_carry(a.n1, b.n1, c0)
+    let (r2, c2): (u64, u64) = std.u64.add_carry(a.n2, b.n2, c1)
+    let (r3, c3): (u64, u64) = std.u64.add_carry(a.n3, b.n3, c2)
+    fe_final(r0, r1, r2, r3, c3)
+}
+
+priv fn fe_sub(a: Fe, b: Fe) -> Fe {
+    let (r0, b0): (u64, u64) = std.u64.sub_borrow(a.n0, b.n0, 0)
+    let (r1, b1): (u64, u64) = std.u64.sub_borrow(a.n1, b.n1, b0)
+    let (r2, b2): (u64, u64) = std.u64.sub_borrow(a.n2, b.n2, b1)
+    let (r3, b3): (u64, u64) = std.u64.sub_borrow(a.n3, b.n3, b2)
+    // Adding p after a borrow is subtracting 2^256 - p.
+    let (s0, d0): (u64, u64) = std.u64.sub_borrow(r0, ct_mask(b3) & FE_C, 0)
+    let (s1, d1): (u64, u64) = std.u64.sub_borrow(r1, 0, d0)
+    let (s2, d2): (u64, u64) = std.u64.sub_borrow(r2, 0, d1)
+    let (s3, _): (u64, u64) = std.u64.sub_borrow(r3, 0, d2)
+    Fe { n0: s0, n1: s1, n2: s2, n3: s3 }
+}
+
+priv fn fe_neg(a: Fe) -> Fe {
+    fe_sub(FE_ZERO, a)
+}
+
+// Reduces the 512-bit value `t0..t7` (least significant first).
+@inline(always)
+@overflow(wrap)
+priv fn fe_reduce(t0: u64, t1: u64, t2: u64, t3: u64, t4: u64, t5: u64, t6: u64, t7: u64) -> Fe {
+    let (r0, c0): (u64, u64) = mac(t0, t4, FE_C, 0)
+    let (r1, c1): (u64, u64) = mac(t1, t5, FE_C, c0)
+    let (r2, c2): (u64, u64) = mac(t2, t6, FE_C, c1)
+    let (r3, c3): (u64, u64) = mac(t3, t7, FE_C, c2)
+    // c3 < 2^34, so its fold is below 2^67.
+    let m: std.u64.Wide = std.u64.mul_wide(c3, FE_C)
+    let (s0, d0): (u64, u64) = std.u64.add_carry(r0, m.lo, 0)
+    let (s1, d1): (u64, u64) = std.u64.add_carry(r1, m.hi, d0)
+    let (s2, d2): (u64, u64) = std.u64.add_carry(r2, 0, d1)
+    let (s3, d3): (u64, u64) = std.u64.add_carry(r3, 0, d2)
+    fe_final(s0, s1, s2, s3, d3)
+}
+
+priv fn fe_mul(a: Fe, b: Fe) -> Fe {
+    let (t0, c0): (u64, u64) = mac(0, a.n0, b.n0, 0)
+    let (t1, c1): (u64, u64) = mac(0, a.n0, b.n1, c0)
+    let (t2, c2): (u64, u64) = mac(0, a.n0, b.n2, c1)
+    let (t3, t4): (u64, u64) = mac(0, a.n0, b.n3, c2)
+    let (u1, d0): (u64, u64) = mac(t1, a.n1, b.n0, 0)
+    let (u2, d1): (u64, u64) = mac(t2, a.n1, b.n1, d0)
+    let (u3, d2): (u64, u64) = mac(t3, a.n1, b.n2, d1)
+    let (u4, u5): (u64, u64) = mac(t4, a.n1, b.n3, d2)
+    let (v2, e0): (u64, u64) = mac(u2, a.n2, b.n0, 0)
+    let (v3, e1): (u64, u64) = mac(u3, a.n2, b.n1, e0)
+    let (v4, e2): (u64, u64) = mac(u4, a.n2, b.n2, e1)
+    let (v5, v6): (u64, u64) = mac(u5, a.n2, b.n3, e2)
+    let (w3, f0): (u64, u64) = mac(v3, a.n3, b.n0, 0)
+    let (w4, f1): (u64, u64) = mac(v4, a.n3, b.n1, f0)
+    let (w5, f2): (u64, u64) = mac(v5, a.n3, b.n2, f1)
+    let (w6, w7): (u64, u64) = mac(v6, a.n3, b.n3, f2)
+    fe_reduce(t0, u1, v2, w3, w4, w5, w6, w7)
+}
+
+@overflow(wrap)
+priv fn fe_sqr(a: Fe) -> Fe {
+    // Cross products once, then doubled, then the four squares on the diagonal.
+    let (t1, c0): (u64, u64) = mac(0, a.n0, a.n1, 0)
+    let (t2, c1): (u64, u64) = mac(0, a.n0, a.n2, c0)
+    let (t3, t4): (u64, u64) = mac(0, a.n0, a.n3, c1)
+    let (u3, d0): (u64, u64) = mac(t3, a.n1, a.n2, 0)
+    let (u4, u5): (u64, u64) = mac(t4, a.n1, a.n3, d0)
+    let (v5, v6): (u64, u64) = mac(u5, a.n2, a.n3, 0)
+    let x7 = v6 >> 63
+    let x6 = (v6 << 1) | (v5 >> 63)
+    let x5 = (v5 << 1) | (u4 >> 63)
+    let x4 = (u4 << 1) | (u3 >> 63)
+    let x3 = (u3 << 1) | (t2 >> 63)
+    let x2 = (t2 << 1) | (t1 >> 63)
+    let x1 = t1 << 1
+    let q0: std.u64.Wide = std.u64.mul_wide(a.n0, a.n0)
+    let (s1, k1): (u64, u64) = std.u64.add_carry(x1, q0.hi, 0)
+    let q1: std.u64.Wide = std.u64.mul_wide(a.n1, a.n1)
+    let (s2, k2): (u64, u64) = std.u64.add_carry(x2, q1.lo, k1)
+    let (s3, k3): (u64, u64) = std.u64.add_carry(x3, q1.hi, k2)
+    let q2: std.u64.Wide = std.u64.mul_wide(a.n2, a.n2)
+    let (s4, k4): (u64, u64) = std.u64.add_carry(x4, q2.lo, k3)
+    let (s5, k5): (u64, u64) = std.u64.add_carry(x5, q2.hi, k4)
+    let q3: std.u64.Wide = std.u64.mul_wide(a.n3, a.n3)
+    let (s6, k6): (u64, u64) = std.u64.add_carry(x6, q3.lo, k5)
+    let (s7, _): (u64, u64) = std.u64.add_carry(x7, q3.hi, k6)
+    fe_reduce(q0.lo, s1, s2, s3, s4, s5, s6, s7)
+}
+
+// a * 21, the curve constant 3b of the complete addition formulas.
+@overflow(wrap)
+priv fn fe_mul21(a: Fe) -> Fe {
+    let (r0, c0): (u64, u64) = mac(0, a.n0, 21, 0)
+    let (r1, c1): (u64, u64) = mac(0, a.n1, 21, c0)
+    let (r2, c2): (u64, u64) = mac(0, a.n2, 21, c1)
+    let (r3, c3): (u64, u64) = mac(0, a.n3, 21, c2)
+    let (s0, d0): (u64, u64) = std.u64.add_carry(r0, c3 * FE_C, 0)
+    let (s1, d1): (u64, u64) = std.u64.add_carry(r1, 0, d0)
+    let (s2, d2): (u64, u64) = std.u64.add_carry(r2, 0, d1)
+    let (s3, d3): (u64, u64) = std.u64.add_carry(r3, 0, d2)
+    fe_final(s0, s1, s2, s3, d3)
+}
+
+// 1 when `a` is zero, else 0.
+priv fn fe_is_zero(a: Fe) -> u64 {
+    ct_is_zero_u64(a.n0 | a.n1 | a.n2 | a.n3)
+}
+
+priv fn fe_eq(a: Fe, b: Fe) -> bool {
+    ct_is_zero_u64((a.n0 ^ b.n0) | (a.n1 ^ b.n1) | (a.n2 ^ b.n2) | (a.n3 ^ b.n3)) == 1
+}
+
+priv fn fe_sqr_times(a: Fe, n: u64) -> Fe {
+    let r = a
+    for _ in 0..n {
+        r = fe_sqr(r)
+    }
+    r
+}
+
+// The powers of `a` that the inversion and square root chains share: `a^(2^k - 1)` for
+// k = 2, 22 and 223.
+priv fn fe_chain(a: Fe) -> (Fe, Fe, Fe) {
+    let x2 = fe_mul(fe_sqr(a), a)
+    let x3 = fe_mul(fe_sqr(x2), a)
+    let x6 = fe_mul(fe_sqr_times(x3, 3), x3)
+    let x9 = fe_mul(fe_sqr_times(x6, 3), x3)
+    let x11 = fe_mul(fe_sqr_times(x9, 2), x2)
+    let x22 = fe_mul(fe_sqr_times(x11, 11), x11)
+    let x44 = fe_mul(fe_sqr_times(x22, 22), x22)
+    let x88 = fe_mul(fe_sqr_times(x44, 44), x44)
+    let x176 = fe_mul(fe_sqr_times(x88, 88), x88)
+    let x220 = fe_mul(fe_sqr_times(x176, 44), x44)
+    let x223 = fe_mul(fe_sqr_times(x220, 3), x3);
+    (x2, x22, x223)
+}
+
+// `a^(p - 2)`: the inverse, and zero for zero. Constant time.
+priv fn fe_inv(a: Fe) -> Fe {
+    let (x2, x22, x223) = fe_chain(a)
+    let t = fe_mul(fe_sqr_times(x223, 23), x22)
+    let u = fe_mul(fe_sqr_times(t, 5), a)
+    let v = fe_mul(fe_sqr_times(u, 3), x2)
+    fe_mul(fe_sqr_times(v, 2), a)
+}
+
+// `a^((p + 1) / 4)`: a square root of `a` whenever one exists.
+priv fn fe_sqrt_candidate(a: Fe) -> Fe {
+    let (x2, x22, x223) = fe_chain(a)
+    let t = fe_mul(fe_sqr_times(x223, 23), x22)
+    let u = fe_mul(fe_sqr_times(t, 6), x2)
+    fe_sqr_times(u, 2)
+}
+
+priv fn load_be64(b: [u8], at: u64) -> u64 {
+    let v: u64 = 0
+    for i in 0..8 {
+        v = (v << 8) | b[at + i].to_u64()
+    }
+    v
+}
+
+priv fn store_be64(mut out: [u8], at: u64, v: u64) {
+    for i in 0..8 {
+        out[at + i] = (v >> (56 - 8 * i)).to_u8()
+    }
+}
+
+// Parses 32 big-endian bytes; false when the value is not below p.
+priv fn fe_from_bytes(b: [u8; 32], mut out: Fe) -> bool {
+    out = Fe { n0: load_be64(b, 24), n1: load_be64(b, 16), n2: load_be64(b, 8), n3: load_be64(b, 0) }
+    let (_, c0): (u64, u64) = std.u64.add_carry(out.n0, FE_C, 0)
+    let (_, c1): (u64, u64) = std.u64.add_carry(out.n1, 0, c0)
+    let (_, c2): (u64, u64) = std.u64.add_carry(out.n2, 0, c1)
+    let (_, c3): (u64, u64) = std.u64.add_carry(out.n3, 0, c2)
+    c3 == 0
+}
+
+priv fn fe_to_bytes(a: Fe) -> [u8; 32] {
+    let out: [u8; 32] = [0u8; 32]
+    store_be64(mut out, 0, a.n3)
+    store_be64(mut out, 8, a.n2)
+    store_be64(mut out, 16, a.n1)
+    store_be64(mut out, 24, a.n0)
+    out
+}

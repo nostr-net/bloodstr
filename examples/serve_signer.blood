@@ -1,0 +1,57 @@
+/// A remote signer (NIP-46) that asks on the terminal before each request. Prints the `bunker://`
+/// URI to give to a client and serves until Ctrl+C:
+/// `blood run examples.serve_signer.main -- [relay-url]`
+namespace examples.serve_signer
+
+priv const RELAY: str = "wss://nos.lol"
+
+/// Asks on the terminal; anything but `y` refuses.
+priv layer Confirm: nostr.client.Approval needs { std.sys.Stdio } {
+    fn approves(client: nostr.PublicKey, request: nostr.nip46.Request) -> bool {
+        std.sys.Stdio.eprintln("$client asks for ${request.method()}. Approve? [y/N]")
+        let input = std.bytes.Bytes.new()
+        let read = std.sys.Stdio.read_in(mut input) ?? 0
+        read > 0 && input.view_of()[0] == 'y'
+    }
+}
+
+priv fn serve(interrupt: std.sys.SignalWatcher)
+    needs {
+        nostr.Relays, nostr.Signer, nostr.client.Approval, std.Log, std.sys.Clock, std.sys.Env, std.sys.Random, std.sys.Signals,
+        std.sys.Stdio, std.tasks.Tasks,
+    }
+    fails { nostr.Error, nostr.nip46.Error, nostr.Signer.Error } {
+    let relay = nostr.RelayUrl.parse(std.sys.Env.arg(0) ?? RELAY)?
+    // The signer's own key towards its clients; a real signer keeps it, so that they stay paired.
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let secret = nostr.nip46.Secret.generate()?
+    nostr.client.serve_signer(keys.duplicate(), relays: [relay], secret: .Some(move secret)) { uri =>
+        let text = uri.to_uri()
+        std.sys.Stdio.write_out(text.expose_bytes()) catch { e => std.sys.Stdio.eprintln("$e") }
+        std.sys.Stdio.eprintln("")
+        text.wipe()
+        let _ = std.sys.Signals.wait(interrupt, .None) catch { e => {
+            std.sys.Stdio.eprintln("$e")
+            .None
+        } }
+    }?
+}
+
+pub fn main() fails {
+    nostr.Error, nostr.nip46.Error, nostr.Signer.Error, nostr.client.Error, std.sys.IoError,
+} {
+    provide { std.sys.Host } {
+        // Opened before any task starts, so that every thread has the signal blocked.
+        let interrupt = std.sys.Signals.open([.Int])?
+        defer { std.sys.Signals.close(move interrupt) ?? () }
+        provide { std.tasks.PoolTasks, nostr.client.Defaults, Confirm } {
+            // The key that signs; a real signer loads the user's.
+            provide { nostr.Signer.Local(nostr.Keys.generate()?) } {
+                nostr.client.run { client =>
+                    provide { nostr.client.Live(client) } { serve(interrupt)? }
+                }?
+            }
+        }
+    }
+}

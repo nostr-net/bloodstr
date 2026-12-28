@@ -1,0 +1,215 @@
+// Properties of the field, scalar and group arithmetic, and the precomputed tables.
+namespace bip340
+
+// A field element from random bytes; values at or above p are too rare to matter.
+priv fn random_fe(tag: str, i: u64) -> Fe {
+    let out = FE_ZERO
+    assert fe_from_bytes(derive(tag, i), mut out)
+    out
+}
+
+// Field elements at the edges of the limb arithmetic, then random ones.
+priv fn sample_fe(i: u64) -> Fe {
+    let top = fe_neg(FE_ONE)
+    let edges: [Fe; 6] = [
+        FE_ZERO,
+        FE_ONE,
+        top,
+        fe_neg(FE_SEVEN),
+        Fe { n0: std.u64.MAX, n1: std.u64.MAX, n2: std.u64.MAX, n3: 0 },
+        Fe { n0: 0, n1: 0, n2: 0, n3: std.u64.MAX },
+    ]
+    if i < 6 { edges[i] } else { random_fe("fe", i) }
+}
+
+priv fn same(a: Fe, b: Fe) -> bool {
+    fe_to_bytes(a) == fe_to_bytes(b)
+}
+
+test "field operations obey the ring laws" {
+    for i in 0..40 {
+        for j in 0..12 {
+            let a = sample_fe(i)
+            let b = sample_fe(j)
+            let c = random_fe("c", i + j)
+            assert same(fe_add(a, b), fe_add(b, a))
+            assert same(fe_mul(a, b), fe_mul(b, a))
+            assert same(fe_sub(fe_add(a, b), b), a)
+            assert same(fe_mul(fe_mul(a, b), c), fe_mul(a, fe_mul(b, c)))
+            assert same(fe_mul(a, fe_add(b, c)), fe_add(fe_mul(a, b), fe_mul(a, c)))
+        }
+        let a = sample_fe(i)
+        assert same(fe_sqr(a), fe_mul(a, a))
+        assert same(fe_mul21(a), fe_mul(a, Fe { n0: 21, n1: 0, n2: 0, n3: 0 }))
+        assert same(fe_add(a, fe_neg(a)), FE_ZERO)
+        assert same(fe_mul(a, FE_ONE), a)
+        assert same(fe_mul(a, fe_inv(a)), if fe_is_zero(a) == 1 { FE_ZERO } else { FE_ONE })
+        let square = fe_sqr(a)
+        assert same(fe_sqr(fe_sqrt_candidate(square)), square)
+    }
+}
+
+test "field squares of minus one and minus two" {
+    let minus_one = fe_neg(FE_ONE)
+    assert same(fe_sqr(minus_one), FE_ONE)
+    assert same(fe_mul(minus_one, fe_add(minus_one, minus_one)), fe_add(FE_ONE, FE_ONE))
+}
+
+priv fn sample_scalar(i: u64) -> [u64; 4] {
+    let top = scalar_neg([1, 0, 0, 0])
+    if i == 0 { return SCALAR_ZERO }
+    if i == 1 { return [1, 0, 0, 0] }
+    if i == 2 { return top }
+    if i == 3 { return [std.u64.MAX, std.u64.MAX, 0, 0] }
+    scalar_from_bytes(derive("scalar", i))
+}
+
+test "scalar operations obey the ring laws" {
+    for i in 0..30 {
+        for j in 0..10 {
+            let a = sample_scalar(i)
+            let b = sample_scalar(j)
+            let c = sample_scalar(i + j + 4)
+            assert scalar_in_range(scalar_mul(a, b)) == 1
+            assert scalar_mul(a, b) == scalar_mul(b, a)
+            assert scalar_add(scalar_add(a, b), scalar_neg(b)) == a
+            assert scalar_mul(scalar_mul(a, b), c) == scalar_mul(a, scalar_mul(b, c))
+            assert scalar_mul(a, scalar_add(b, c)) == scalar_add(scalar_mul(a, b), scalar_mul(a, c))
+        }
+    }
+    let minus_one = scalar_neg([1, 0, 0, 0])
+    assert scalar_mul(minus_one, minus_one) == [1u64, 0u64, 0u64, 0u64]
+    assert scalar_from_bytes([0xffu8; 32]) == [ORDER_C[0] - 1, ORDER_C[1], ORDER_C[2], 0u64]
+}
+
+// Whether a half of the split, or its negation, fits in 128 bits.
+priv fn short(k: [u64; 4]) -> bool {
+    let n = scalar_neg(k)
+    (k[2] == 0 && k[3] == 0) || (n[2] == 0 && n[3] == 0)
+}
+
+test "the lambda split is short and recombines" {
+    for i in 0..200 {
+        let k = sample_scalar(i)
+        let (r1, r2) = split_lambda(k)
+        assert short(r1) && short(r2)
+        assert scalar_add(r1, scalar_mul(r2, LAMBDA)) == k
+    }
+}
+
+test "wnaf digits are small odd numbers that sum to the scalar" {
+    for i in 0..50 {
+        let (r1, r2) = split_lambda(sample_scalar(i))
+        for k in [r1, r2] {
+            for w in [WINDOW_P, WINDOW_G] {
+                let digits = wnaf(k, w)
+                let sum: [u64; 4] = SCALAR_ZERO
+                for n in 0..digits.len {
+                    let d = digits.digits[digits.len - 1 - n]
+                    sum = scalar_add(sum, sum)
+                    let magnitude: [u64; 4] = [(if d < 0 { -d } else { d }).to_u64(), 0, 0, 0]
+                    sum = scalar_add(sum, if d < 0 { scalar_neg(magnitude) } else { magnitude })
+                    assert d == 0 || (magnitude[0] & 1 == 1 && magnitude[0] < 1u64 << (w - 1))
+                }
+                assert sum == k
+            }
+        }
+    }
+}
+
+priv fn same_point(a: Gej, b: Gej) -> bool {
+    if a.infinity || b.infinity { return a.infinity && b.infinity }
+    let az = fe_sqr(a.z)
+    let bz = fe_sqr(b.z)
+    same(fe_mul(a.x, bz), fe_mul(b.x, az)) && same(fe_mul(a.y, fe_mul(bz, b.z)), fe_mul(b.y, fe_mul(az, a.z)))
+}
+
+// The Jacobian form of a projective point.
+priv fn gej_of(p: Proj) -> Gej {
+    if fe_is_zero(p.z) == 1 { return GEJ_INFINITY }
+    Gej { x: fe_mul(p.x, p.z), y: fe_mul(p.y, fe_sqr(p.z)), z: p.z, infinity: false }
+}
+
+priv fn generator() -> Ge {
+    ge_from_row(G_ODD[0])
+}
+
+priv fn negated(p: Ge) -> Ge {
+    Ge { x: p.x, y: fe_neg(p.y) }
+}
+
+priv fn on_curve(p: Ge) -> bool {
+    same(fe_sqr(p.y), fe_add(fe_mul(fe_sqr(p.x), p.x), FE_SEVEN))
+}
+
+test "the generator is on the curve and has order n" {
+    let g = generator()
+    assert on_curve(g)
+    let minus_one = scalar_neg([1, 0, 0, 0])
+    assert same_point(gej_of(ecmult_gen(minus_one)), gej_from_ge(negated(g)))
+    assert gej_add_ge(gej_from_ge(negated(g)), g).infinity
+}
+
+test "complete and Jacobian additions agree, including the exceptional cases" {
+    let g = generator()
+    let two = proj_add_ge(Proj { x: g.x, y: g.y, z: FE_ONE }, g)
+    let three = proj_add_ge(two, g)
+    let points: [Proj; 5] = [PROJ_INFINITY, Proj { x: g.x, y: g.y, z: FE_ONE }, Proj { x: g.x, y: fe_neg(g.y), z: FE_ONE }, two, three]
+    for p in points {
+        for q in points {
+            let sum = gej_of(proj_add(p, q))
+            assert same_point(sum, gej_add(gej_of(p), gej_of(q)))
+            if fe_is_zero(q.z) == 0 {
+                let affine = proj_to_ge(q)
+                assert on_curve(affine)
+                assert same_point(sum, gej_of(proj_add_ge(p, affine)))
+                assert same_point(sum, gej_add_ge(gej_of(p), affine))
+            }
+        }
+        assert same_point(gej_of(proj_double(p)), gej_double(gej_of(p)))
+        assert same_point(gej_of(proj_double(p)), gej_of(proj_add(p, p)))
+    }
+}
+
+test "scalar multiplications agree with each other" {
+    let g = generator()
+    for i in 0..24 {
+        let a = sample_scalar(i)
+        let b = sample_scalar(i + 7)
+        let ag = gej_of(ecmult_gen(a))
+        assert same_point(ag, gej_of(ecmult_secret(a, g)))
+        assert same_point(ag, ecmult_verify(SCALAR_ZERO, g, a))
+        assert same_point(ag, ecmult_verify(a, g, SCALAR_ZERO))
+        // b * (a * G) + a * G = (a * b + a) * G
+        let want = gej_of(ecmult_gen(scalar_add(scalar_mul(a, b), a)))
+        if !ag.infinity {
+            let p = proj_to_ge(ecmult_gen(a))
+            assert same_point(want, ecmult_verify(b, p, a))
+            assert same_point(want, gej_add(gej_of(ecmult_secret(b, p)), ag))
+        }
+    }
+    // a * P + b * G = infinity.
+    let five: [u64; 4] = [5, 0, 0, 0]
+    assert ecmult_verify(scalar_neg([1, 0, 0, 0]), proj_to_ge(ecmult_gen(five)), five).infinity
+}
+
+test "the precomputed tables hold the multiples of G" {
+    let g = generator()
+    let base = gej_from_ge(g)
+    for window in 0..64 {
+        let multiple = base
+        for j in 0..15 {
+            let entry = ge_from_row(G_COMB[window * 15 + j])
+            assert on_curve(entry)
+            assert same_point(gej_from_ge(entry), multiple)
+            multiple = gej_add(multiple, base)
+        }
+        base = multiple
+    }
+    let twice = gej_double(gej_from_ge(g))
+    let odd = gej_from_ge(g)
+    for i in 0..64 {
+        assert same_point(gej_from_ge(ge_from_row(G_ODD[i])), odd)
+        odd = gej_add(odd, twice)
+    }
+}

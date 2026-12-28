@@ -1,0 +1,44 @@
+/// NIP-09: event deletion requests.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/09.md>
+namespace nostr.nip09
+
+/// A request to delete events of its own author (kind 5). An address stands for every version up to
+/// the time of the request.
+@derive(Eq, Show)
+pub struct DeletionRequest {
+    pub ids: Vec<nostr.EventId> = []
+    pub addresses: Vec<nostr.Address> = []
+    /// The kinds of the events to delete, which NIP-09 asks authors to name.
+    pub kinds: Vec<nostr.Kind> = []
+    pub reason: Option<str> = .None
+}
+
+pub fn DeletionRequest.to_draft(r: DeletionRequest) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .Deletion }
+    if r.reason is .Some(reason) { draft.content.push(reason) }
+    for id in r.ids { draft.tags.push(id) }
+    for address in r.addresses { draft.tags.push(address) }
+    for kind in r.kinds {
+        let number = "$kind"
+        draft.tags.push_row(["k", number])
+    }
+    draft
+}
+
+/// Says what the author asks to delete, not that they may: only events with the same author are theirs.
+pub fn DeletionRequest.parse(event: nostr.Event) -> DeletionRequest fails { nostr.Error } {
+    if event.kind != .Deletion { fail nostr.Error.WrongKind { expected: .Deletion, found: event.kind } }
+    let kinds: Vec<nostr.Kind> = []
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        if tag.name() != "k" { continue }
+        if (try nostr.Kind.parse(tag.value() ?? "")) is .Ok(kind) { kinds.push(kind) }
+    }
+    DeletionRequest {
+        ids: event.tags.event_ids(),
+        addresses: event.tags.addresses(),
+        kinds,
+        reason: if event.content.is_empty() { .None } else { .Some(event.content.clone()) },
+    }
+}

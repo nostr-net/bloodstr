@@ -1,0 +1,385 @@
+/// `nostr.Relays` over the relays of a client.
+namespace nostr.client
+
+/// Event IDs a subscription remembers, so that each event is delivered once.
+priv const SEEN_EVENTS: u64 = 65_536
+
+/// The relays of a program, carried by `client`:
+/// `provide { nostr.client.Live(client) } { nostr.Relays.publish(event)? }`.
+pub layer Live(client: Client): nostr.Relays needs { Services } {
+    let hub: std.sync.Shared<Hub> = share_hub(client)
+    defer release_hub(move hub)
+
+    fn publish_to(event: nostr.Event, to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt fails { nostr.Relays.Error } {
+        let done: Result<nostr.Relays.Receipt, nostr.Relays.Error> = hub.with { h => try publish_event(h, event, to) }
+        done?
+    }
+    fn fetch_from(filters: [nostr.Filter], to: Option<[nostr.RelayUrl]>) -> Vec<nostr.Event> fails { nostr.Relays.Error } {
+        let done: Result<Vec<nostr.Event>, nostr.Relays.Error> = hub.with { h => try fetch_events(h, filters, to) }
+        done?
+    }
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Relays.Error } {
+        let done: Result<u64, nostr.Relays.Error> = hub.with { h => try count_events(h, filter) }
+        done?
+    }
+    fn subscribe_to(filters: [nostr.Filter], to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Subscription fails { nostr.Relays.Error } {
+        let done: Result<nostr.Relays.Subscription, nostr.Relays.Error> = hub.with { h => try open_subscription(h, filters, to) }
+        done?
+    }
+    fn receive(id: u64, deadline: Option<u64>) -> Option<nostr.Relays.Update> fails { nostr.Relays.Error } {
+        let done: Result<Option<nostr.Relays.Update>, nostr.Relays.Error> = hub.with { h => try next_update(h, id, deadline) }
+        done?
+    }
+    fn unsubscribe(id: u64) { hub.with { h => close_subscription(h, id) } }
+}
+
+/// A relay a request goes to.
+priv struct Target {
+    key: u64
+    url: nostr.RelayUrl
+}
+
+priv fn target_of(entry: Entry) -> Target { Target { key: entry.key, url: entry.url.clone() } }
+
+priv fn url_of(targets: [Target], key: u64) -> Option<nostr.RelayUrl> {
+    for target in targets {
+        if target.key == key { return .Some(target.url.clone()) }
+    }
+    .None
+}
+
+priv fn open_request_box(c: Hub, limit: u64 = 0) -> Ticket fails { nostr.Relays.Error } {
+    open_box(c, limit) catch {
+        _ => fail nostr.Relays.Error.Closed
+    }
+}
+
+/// The failure of a request that no relay served.
+priv fn all_failed(move failures: Vec<nostr.Relays.Failure>) -> nostr.Relays.Error { .Failed { failures: move failures } }
+
+priv fn unreachable(url: nostr.RelayUrl, detail: str) -> nostr.Relays.Failure {
+    nostr.Relays.Failure { relay: url.clone(), refusal: .Unreachable { detail: detail.clone() } }
+}
+
+// ---------------------------------------------------------------- publish
+
+priv fn publish_event(c: Hub, event: nostr.Event, to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Receipt
+    needs { Services }
+    fails { nostr.Relays.Error } {
+    // The event may be signed elsewhere: check it before it has any effect.
+    event.verify() catch { cause => fail nostr.Relays.Error.InvalidEvent { cause } }
+    let receipt = nostr.Relays.Receipt { id: event.id }
+    let targets = publish_targets(c, event, to, mut receipt.refused)
+    if targets.len() == 0 {
+        if receipt.refused.len() == 0 { fail nostr.Relays.Error.NoRelays }
+        return receipt
+    }
+    let ticket = open_request_box(c)?
+    defer release_box(c, ticket)
+    let frame = std.json.encode(event)
+    let waiting: Vec<u64> = []
+    for target in targets {
+        let message = "[\"EVENT\",$frame]"
+        if send_to(c, target.key, .Publish { ticket, event_id: event.id, frame: move message }) {
+            waiting.push(target.key)
+        } else {
+            receipt.refused.push(unreachable(target.url, "too many queued requests"))
+        }
+    }
+    while waiting.len() > 0 {
+        let .Some(answer) = move await_reply(c, ticket, .None) else { break }
+        let .Ok { from, refusal, .. } = move answer else { continue }
+        let before = waiting.len()
+        waiting.retain { key => key != from }
+        if waiting.len() == before { continue }
+        let .Some(url) = url_of(targets.view_of(), from) else { continue }
+        match move refusal {
+            .None => receipt.accepted.push(url.clone())
+            .Some(why) => receipt.refused.push(nostr.Relays.Failure { relay: url.clone(), refusal: move why })
+        }
+    }
+    // Relays left when the caller's task is cancelled. What is still queued is withdrawn; what was
+    // written already cannot be, so none of them may read as never sent.
+    for target in targets {
+        if !waiting.contains(target.key) { continue }
+        let _ = send_to(c, target.key, .Withdraw { ticket })
+        receipt.refused.push(nostr.Relays.Failure { relay: target.url.clone(), refusal: .TimedOut })
+    }
+    receipt
+}
+
+// ---------------------------------------------------------------- fetch and count
+
+/// What a finite request over several relays brought.
+priv struct Collected {
+    events: Vec<nostr.Event> = []
+    count: u64 = 0
+    /// Relays that served the request.
+    answered: u64 = 0
+    failures: Vec<nostr.Relays.Failure> = []
+}
+
+/// Sends every target its filters and takes what comes until each is done. More than `limit`
+/// distinct events end it.
+priv fn collect(c: Hub, targets: [Target], filters: [Vec<nostr.Filter>], mode: Mode, limit: u64, mut out: Collected) -> bool
+    needs { Services }
+    fails { Error } {
+    let ticket = open_box(c)?
+    defer release_box(c, ticket)
+    let id: str = request_id()
+    let waiting: Vec<u64> = []
+    for i in 0..targets.len() {
+        let own: Vec<nostr.Filter> = [filter.clone() for filter in filters[i]]
+        let wanted: Mode = match mode { .Count => .Count, _ => .Stored { limit: max_fetched(c) } }
+        if send_to(c, targets[i].key, .Open { ticket, id: id.clone(), filters: move own, mode: move wanted }) {
+            waiting.push(targets[i].key)
+        } else {
+            out.failures.push(unreachable(targets[i].url, "too many queued requests"))
+        }
+    }
+    let seen: std.BTreeMap<nostr.EventId, ()> = std.BTreeMap.new()
+    let complete = true
+    while waiting.len() > 0 {
+        // The connections give up after the fetch timeout.
+        let .Some(answer) = move await_reply(c, ticket, .None) else { break }
+        match move answer {
+            .Event { event, .. } => {
+                if seen.contains(event.id) { continue }
+                if out.events.len() >= limit {
+                    complete = false
+                    break
+                }
+                seen.insert(event.id, ())
+                out.events.push(move event)
+            }
+            .Count { from, count } => {
+                if waiting.contains(from) { out.answered += 1 }
+                waiting.retain { key => key != from }
+                out.count = std.num.max(out.count, count)
+            }
+            .Ended { from, refusal, .. } => {
+                if !waiting.contains(from) { continue }
+                waiting.retain { key => key != from }
+                match move refusal {
+                    .None => out.answered += 1
+                    .Some(why) => if url_of(targets, from) is .Some(url) {
+                        out.failures.push(nostr.Relays.Failure { relay: url.clone(), refusal: move why })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // Requests still running are given up.
+    for target in targets {
+        if waiting.contains(target.key) { let _ = send_to(c, target.key, .Close { id: id.clone() }) }
+    }
+    complete
+}
+
+priv fn request_id() -> str needs { std.sys.Random, std.sys.Clock } {
+    // Sixteen hex digits tell the requests of one connection apart.
+    let bytes: [u8; 8] = [0; 8]
+    std.bytes.store_u64_be_slice(mut bytes, 0, entropy())
+    std.enc.hex_str(bytes)
+}
+
+priv fn check_answered(collected: Collected) fails { nostr.Relays.Error } {
+    if collected.answered == 0 && collected.failures.len() > 0 { fail all_failed(collected.failures.clone()) }
+}
+
+priv fn fetch_events(c: Hub, filters: [nostr.Filter], to: Option<[nostr.RelayUrl]>) -> Vec<nostr.Event>
+    needs { Services }
+    fails { nostr.Relays.Error } {
+    let failures: Vec<nostr.Relays.Failure> = []
+    let (targets, own) = read_targets(c, filters, to, mut failures)
+    if targets.len() == 0 {
+        if failures.len() == 0 { fail nostr.Relays.Error.NoRelays }
+        fail all_failed(move failures)
+    }
+    let out = Collected { failures: move failures }
+    let max = max_fetched(c)
+    let complete = collect(c, targets.view_of(), own.view_of(), .Stored { limit: max }, max, mut out) catch {
+        _ => fail nostr.Relays.Error.Closed
+    }
+    if !complete { fail nostr.Relays.Error.TooManyEvents { max } }
+    check_answered(out)?
+    let Collected { events, count: _, answered: _, failures: _ } = move out
+    let sorted = events
+    sorted.sort()
+    sorted
+}
+
+priv fn max_fetched(c: Hub) -> u64 { c.settings.max_fetched_events }
+
+priv fn count_events(c: Hub, filter: nostr.Filter) -> u64 needs { Services } fails { nostr.Relays.Error } {
+    let failures: Vec<nostr.Relays.Failure> = []
+    let filters: [nostr.Filter; 1] = [filter.clone()]
+    let (targets, own) = read_targets(c, filters, .None, mut failures)
+    if targets.len() == 0 {
+        if failures.len() == 0 { fail nostr.Relays.Error.NoRelays }
+        fail all_failed(move failures)
+    }
+    let out = Collected { failures: move failures }
+    let _ = collect(c, targets.view_of(), own.view_of(), .Count, 0, mut out) catch {
+        _ => fail nostr.Relays.Error.Closed
+    }
+    check_answered(out)?
+    out.count
+}
+
+// ---------------------------------------------------------------- subscriptions
+
+/// The handle's side of one open subscription.
+priv struct Consumer {
+    id: u64
+    /// The subscription ID on the wire.
+    wire: str
+    ticket: Ticket
+    targets: Vec<Target>
+    /// Keys of the relays that have not sent their stored events.
+    behind: Vec<u64>
+    /// Keys of the relays that have not ended the subscription.
+    open: Vec<u64>
+    caught_up: bool = false
+    /// `.None` was answered for the end of the subscription.
+    ended: bool = false
+    seen: cache.Lru<nostr.EventId, ()>
+    queue: std.VecDeque<nostr.Relays.Update> = std.VecDeque.new()
+}
+
+priv fn open_subscription(c: Hub, filters: [nostr.Filter], to: Option<[nostr.RelayUrl]>) -> nostr.Relays.Subscription
+    needs { Services }
+    fails { nostr.Relays.Error } {
+    let failures: Vec<nostr.Relays.Failure> = []
+    let (targets, own) = read_targets(c, filters, to, mut failures)
+    if targets.len() == 0 {
+        if failures.len() == 0 { fail nostr.Relays.Error.NoRelays }
+        fail all_failed(move failures)
+    }
+    let ticket = open_request_box(c, c.subscription_buffer)?
+    let wire: str = request_id()
+    let behind: Vec<u64> = []
+    for i in 0..targets.len() {
+        let filters_of_relay: Vec<nostr.Filter> = [filter.clone() for filter in own[i]]
+        if send_to(c, targets[i].key, .Open { ticket, id: wire.clone(), filters: move filters_of_relay, mode: .Live }) {
+            behind.push(targets[i].key)
+        } else {
+            failures.push(unreachable(targets[i].url, "too many queued requests"))
+        }
+    }
+    if behind.len() == 0 {
+        release_box(c, ticket)
+        fail all_failed(move failures)
+    }
+    let id = next_id(c)
+    let queue: std.VecDeque<nostr.Relays.Update> = std.VecDeque.new()
+    for failure in failures { queue.push_back(.Closed { relay: failure.relay.clone(), refusal: failure.refusal.clone() }) }
+    let seen = cache.Lru.new<nostr.EventId, ()>(SEEN_EVENTS) catch {
+        cache.Error.InvalidConfig => assert false
+    }
+    let consumer = Consumer {
+        id, wire: move wire, ticket, targets: move targets, behind: behind.clone(), open: move behind, seen: move seen, queue: move queue,
+    }
+    put_consumer(c, move consumer)
+    nostr.Relays.Subscription.new(id)
+}
+
+/// Takes a subscription out of the list, so that waiting on it blocks no other.
+priv fn take_consumer(c: Hub, id: u64) -> Option<Consumer> {
+    c.subscriptions.with { mut open =>
+        for i in 0..open.len() {
+            if open[i].id == id { return (try open.swap_remove(i)).ok() }
+        }
+        .None
+    }
+}
+
+priv fn put_consumer(c: Hub, move consumer: Consumer) {
+    let held: Option<Consumer> = .Some(move consumer)
+    c.subscriptions.with { mut open =>
+        if move std.mem.replace(mut held, .None) is .Some(one) { open.push(move one) }
+    }
+}
+
+priv fn next_update(c: Hub, id: u64, deadline: Option<u64>) -> Option<nostr.Relays.Update>
+    needs { Services }
+    fails { nostr.Relays.Error } {
+    let .Some(consumer) = move take_consumer(c, id) else { fail nostr.Relays.Error.Closed }
+    let out = consumer
+    let update: Result<Option<nostr.Relays.Update>, nostr.Relays.Error> = try advance(c, mut out, deadline)
+    put_consumer(c, move out)
+    update?
+}
+
+priv fn advance(c: Hub, mut s: Consumer, deadline: Option<u64>) -> Option<nostr.Relays.Update>
+    needs { Services }
+    fails { nostr.Relays.Error } {
+    loop {
+        if move s.queue.pop_front() is .Some(update) { return .Some(update) }
+        let missed = take_missed(c, s.ticket)
+        if missed > 0 { return .Some(.Lagged { missed }) }
+        if !s.caught_up && s.behind.len() == 0 {
+            s.caught_up = true
+            return .Some(.CaughtUp)
+        }
+        let answer: Option<Reply> = if s.open.len() == 0 { take_reply(c, s.ticket) } else { await_reply(c, s.ticket, deadline) }
+        let .Some(found) = move answer else {
+            if s.open.len() == 0 {
+                // Said once; see [[nostr.Relays.Subscription.next]].
+                if s.ended { fail nostr.Relays.Error.Closed }
+                s.ended = true
+            }
+            return .None
+        }
+        match move found {
+            .Event { from, event } => {
+                if s.seen.contains(event.id) { continue }
+                let _ = s.seen.put(event.id, ())
+                let .Some(relay) = url_of(s.targets.view_of(), from) else { continue }
+                return .Some(.Event { event: move event, relay })
+            }
+            .Eose { from } | .Unavailable { from } => s.behind.retain { key => key != from }
+            .Ended { from, refusal, .. } => {
+                if !s.open.contains(from) { continue }
+                s.open.retain { key => key != from }
+                s.behind.retain { key => key != from }
+                if url_of(s.targets.view_of(), from) is .Some(relay) {
+                    let why: nostr.Relays.Refusal = match move refusal {
+                        .Some(why) => why
+                        .None => nostr.Relays.Refusal.rejected("")
+                    }
+                    s.queue.push_back(.Closed { relay, refusal: move why })
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn close_subscription(c: Hub, id: u64) {
+    let .Some(consumer) = move take_consumer(c, id) else { return }
+    for target in consumer.targets { let _ = send_to(c, target.key, .Close { id: consumer.wire.clone() }) }
+    release_box(c, consumer.ticket)
+}
+
+/// Sends `CLOSE` and `REQ` of a subscription again, so that its relays send their stored events
+/// once more. Events already delivered are not delivered again.
+pub fn Client.reissue(c: Client, subscription: nostr.Relays.Subscription) fails { Error } {
+    let id = subscription.id()
+    let done: Result<(), Error> = c.hub.with { h => try reissue(h, id) }
+    done?
+}
+
+priv fn reissue(c: Hub, id: u64) fails { Error } {
+    let found: Option<(str, Vec<Target>)> = c.subscriptions.with { mut open => plan_of(open.view_of(), id) }
+    let .Some(plan) = move found else { fail Error.UnknownSubscription }
+    for target in plan.1 { let _ = send_to(c, target.key, .Reissue { id: plan.0.clone() }) }
+}
+
+priv fn plan_of(open: [Consumer], id: u64) -> Option<(str, Vec<Target>)> {
+    for s in open {
+        if s.id == id { return .Some((s.wire.clone(), s.targets.clone())) }
+    }
+    .None
+}

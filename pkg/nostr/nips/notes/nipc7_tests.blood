@@ -1,0 +1,45 @@
+namespace nostr.nipc7
+
+priv fn target() -> nostr.Event {
+    nostr.internal.event_of(nostr.Draft { kind: .ChatMessage, content: "target" })
+}
+
+test "a chat reply quotes the message and starts with its URI" {
+    let parent = target()
+    let uri = nostr.nip21.format(.Event(nostr.nip19.Event { id: parent.id }))?
+    let draft = Message { content: "reply", reply_to: .Some(nostr.nip19.Event.from_event(parent)) }.to_draft()?
+    assert draft.kind == nostr.Kind.ChatMessage
+    assert draft.content == "$uri\nreply"
+    assert draft.tags == nostr.Tags.from_rows([["q", parent.id.to_hex(), "", nostr.internal.ALICE.clone()]])?
+}
+
+test "a content that names the message is left as it is" {
+    let parent = target()
+    let pointer = nostr.nip19.Event.from_event(parent)
+    let first = Message { content: "reply", reply_to: .Some(pointer.clone()) }.to_draft()?
+    let again = Message { content: first.content.clone(), reply_to: .Some(pointer) }.to_draft()?
+    assert again.content == first.content
+}
+
+test "a plain chat message has no tags" {
+    let draft = Message { content: "GM" }.to_draft()?
+    assert draft.tags.is_empty()
+    assert draft.content == "GM"
+}
+
+test "every chat message reads back as what writes the same event" {
+    verify.property(name: "nipc7_round_trip") { mut t =>
+        let reply_to: Option<nostr.nip19.Event> = if t.bool() {
+            .Some(nostr.nip19.Event { id: nostr.internal.draw_id(mut t), author: .Some(nostr.internal.draw_pubkey(mut t)), relays: nostr.internal.draw_relays(mut t) })
+        } else {
+            .None
+        }
+        let message = Message { content: t.utf8(16), reply_to }
+        let written = try message.to_draft()
+        let .Ok(draft) = move written else { return false }
+        let back = try Message.parse(nostr.internal.event_of(draft))
+        let .Ok(read) = move back else { return false }
+        let rewritten = try read.to_draft()
+        read.reply_to == message.reply_to && rewritten is .Ok(again) && again == draft
+    }
+}

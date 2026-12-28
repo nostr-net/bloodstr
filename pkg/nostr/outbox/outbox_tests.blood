@@ -1,0 +1,68 @@
+/// What is particular to the in-memory outbox and the pure parts. `nostr.testing` holds what every
+/// outbox does.
+namespace nostr
+
+test "allowed relays" {
+    let clearnet = RelayUrl.parse("wss://relay.damus.io")?
+    let without_tls = RelayUrl.parse("ws://relay.example.com")?
+    let local = RelayUrl.parse("ws://192.168.1.11:7777")?
+    let onion = RelayUrl.parse("ws://oxtrdevav64z64yb7x6rjg4ntzqjhedm5b5zjqulugknhzr46ny2qbad.onion")?
+
+    let all_but_local = Outbox.Allowed { plaintext: true }
+    assert all_but_local.permits(clearnet)
+    assert all_but_local.permits(without_tls)
+    assert !all_but_local.permits(local)
+    assert all_but_local.permits(onion)
+
+    let only_tls = Outbox.Allowed { onion: false }
+    assert only_tls.permits(clearnet)
+    assert !only_tls.permits(without_tls)
+    assert !only_tls.permits(local)
+    assert !only_tls.permits(onion)
+}
+
+test "no outbox keeps nothing" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.None } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let list = Draft { kind: .RelayList, tags: Tags.from_rows([["r", "wss://relay.example.com"]])? }.sign(keys)?
+        Outbox.learn(list, .Some(RelayUrl.parse("wss://relay.example.com")?))?
+        assert !Outbox.is_enabled()
+        assert Outbox.freshness(keys.public_key(), .ReadWrite)? == .Fresh
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { read: 5, delivered: 5 })?.is_empty()
+    }
+}
+
+test "a full outbox forgets the key used longest ago" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } {
+        provide { Outbox.MemoryWith(Outbox.Config { max_public_keys: .Some(2) }) } {
+            let relay = RelayUrl.parse("wss://relay.example.com")?
+            let selection = Outbox.Selection { delivered: 1 }
+            let authors: Vec<PublicKey> = []
+            for i in 0..3 {
+                let keys = Keys.generate()?
+                defer keys.wipe()
+                authors.push(keys.public_key())
+                Outbox.learn(Draft { kind: .TextNote, content: "note $i" }.sign(keys)?, .Some(relay.clone()))?
+            }
+            assert Outbox.relays(authors[0], selection)?.is_empty()
+            assert Outbox.relays(authors[1], selection)?.len() == 1
+            assert Outbox.relays(authors[2], selection)?.len() == 1
+        }
+    }
+}
+
+test "a list adds at most seven relays to a key" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Outbox.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let tags = Tags.new()
+        for i in 0..20 {
+            let url = "wss://relay$i.example.com"
+            tags.push_row(["r", url])
+        }
+        Outbox.learn(Draft { kind: .RelayList, tags: move tags }.sign(keys)?, .None)?
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { read: 100 })?.len() == 7
+        assert Outbox.relays(keys.public_key(), Outbox.Selection { write: 100 })?.len() == 7
+    }
+}

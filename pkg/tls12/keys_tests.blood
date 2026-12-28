@@ -1,0 +1,99 @@
+namespace tls12
+
+priv fn nibble(c: u8) -> u8 { if c >= 'a' { c - 'a' + 10 } else { c - '0' } }
+
+priv fn unhex(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 2)
+    for i in 0..s.len() / 2 { out.push(nibble(s.byte(2 * i)) * 16 + nibble(s.byte(2 * i + 1))) }
+    out
+}
+
+// The published TLS 1.2 PRF vectors (IETF TLS list, "Test vectors for TLS 1.2 PRF").
+
+test "PRF with SHA-256 matches the published vector" {
+    let out: [u8; 100] = [0; 100]
+    let secret = unhex("9bbe436ba940f017b17652849a71db35")
+    let seed = unhex("a0ba9f936cda311827a6f796ffd5198c")
+    prf(tls.HashAlg.Sha256, secret.view_of(), "test label", seed.view_of(), mut out)
+    assert std.slice.eq(out, unhex("e3f229ba727be17b8d122620557cd453c2aab21d07c3d495329b52d4e61edb5a6b301791e90d35c9c9a46b4e14baf9af0fa022f7077def17abfd3797c0564bab4fbc91666e9def9b97fce34f796789baa48082d122ee42c5a72e5a5110fff70187347b66").view_of())
+}
+
+test "PRF with SHA-384 matches the published vector" {
+    let out: [u8; 148] = [0; 148]
+    let secret = unhex("b80b733d6ceefcdc71566ea48e5567df")
+    let seed = unhex("cd665cf6a8447dd6ff8b27555edb7465")
+    prf(tls.HashAlg.Sha384, secret.view_of(), "test label", seed.view_of(), mut out)
+    assert std.slice.eq(out, unhex("7b0c18e9ced410ed1804f2cfa34a336a1c14dffb4900bb5fd7942107e81c83cde9ca0faa60be9fe34f82b1233c9146a0e534cb400fed2700884f9dc236f80edd8bfa961144c9e8d792eca722a7b32fc3d416d473ebc2c5fd4abfdad05d9184259b5bf8cd4d90fa0d31e2dec479e4f1a26066f2eea9a69236a3e52655c9e9aee691c8f3a26854308d5eaa3be85e0990703d73e56f").view_of())
+}
+
+test "AES-GCM nonce is the salt then the explicit sequence number" {
+    let iv: [u8; 12] = [0xa0, 0xa1, 0xa2, 0xa3, 0, 0, 0, 0, 0, 0, 0, 0]
+    let want: [u8; 12] = [0xa0, 0xa1, 0xa2, 0xa3, 1, 2, 3, 4, 5, 6, 7, 8]
+    assert std.slice.eq(nonce_for(tls.AeadAlg.Aes128Gcm, iv, 0x0102030405060708), want)
+}
+
+test "ChaCha20-Poly1305 nonce is the IV XOR the padded sequence number" {
+    let iv: [u8; 12] = [0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b]
+    let want: [u8; 12] = [0x10, 0x11, 0x12, 0x13, 0x15, 0x17, 0x15, 0x13, 0x1d, 0x1f, 0x1d, 0x13]
+    assert std.slice.eq(nonce_for(tls.AeadAlg.ChaCha20Poly1305, iv, 0x0102030405060708), want)
+}
+
+test "additional data is sequence, type, version and plaintext length" {
+    let want: [u8; 13] = [0, 0, 0, 0, 0, 0, 0, 5, 23, 3, 3, 0x12, 0x34]
+    assert std.slice.eq(additional_data(5, 23, 0x0303, 0x1234), want)
+}
+
+priv fn test_half(alg: tls.AeadAlg) -> Half {
+    let key: [u8; 32] = [9; 32]
+    let iv: [u8; 12] = [3; 12]
+    half_new(alg, key[0..alg.key_len()], iv[0..iv_len(alg)])
+}
+
+/// Seals one record, opens it, and checks that any flipped bit is refused.
+priv fn check_record(alg: tls.AeadAlg, body_len: u64) fails { Error, Spent } {
+    let h = test_half(alg)
+    defer half_wipe(move h)
+    let seq: u64 = 7
+    let out = std.bytes.Bytes.new()
+    half_seal(h, mut seq, KIND_APPDATA, "hello", mut out)?
+    assert seq == 8
+    assert out.len() == RECORD_HEADER + body_len
+    assert record_len(out.view_of(), true)? == out.len()
+    let plain = std.bytes.Bytes.new()
+    let read: u64 = 7
+    half_open(h, mut read, KIND_APPDATA, 0x0303, out.view_of()[5..out.len()], mut plain)?
+    assert read == 8
+    assert std.slice.eq(plain.view_of(), "hello")
+    for i in 5..out.len() {
+        let bad = std.slice.to_vec(out.view_of())
+        bad[i] ^= 1
+        let at: u64 = 7
+        let none = std.bytes.Bytes.new()
+        let refused: bool = try {
+            half_open(h, mut at, KIND_APPDATA, 0x0303, bad.view_of()[5..bad.len()], mut none)?
+            false
+        } catch { e => e == Error.Protocol(.BadRecordMac) }
+        assert refused && none.is_empty() && at == 7
+    }
+}
+
+test "AES-GCM records carry an explicit nonce and authenticate every byte" {
+    check_record(tls.AeadAlg.Aes128Gcm, 8 + 5 + 16)?
+    check_record(tls.AeadAlg.Aes256Gcm, 8 + 5 + 16)?
+}
+
+test "ChaCha20-Poly1305 records have no explicit nonce and authenticate every byte" {
+    check_record(tls.AeadAlg.ChaCha20Poly1305, 5 + 16)?
+}
+
+test "a GCM key stops sealing at its record limit" {
+    let h = test_half(tls.AeadAlg.Aes128Gcm)
+    defer half_wipe(move h)
+    let seq: u64 = GCM_SEAL_LIMIT
+    let out = std.bytes.Bytes.new()
+    let spent: bool = try {
+        half_seal(h, mut seq, KIND_APPDATA, "x", mut out)?
+        false
+    } catch { Spent { .. } => true }
+    assert spent && out.is_empty()
+}

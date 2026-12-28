@@ -1,0 +1,62 @@
+namespace nostr.nip89
+
+priv const HANDLER: str = "30023:a695f6b60119d9521934a691347d9f78e8770b56da16bb255ee286ddf9fda919:ipsum"
+
+priv fn row(fields: [view str]) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    tags.push_row(fields)
+    tags
+}
+
+priv fn written(client: Client) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    tags.push(client.clone())
+    tags
+}
+
+test "a client tag with a name only" {
+    let tags = row(["client", "voyage"])
+    let client = Client.parse(tags.at(0))?
+    assert client == Client { name: "voyage" }
+    assert written(client) == tags
+}
+
+test "a client tag with a handler address" {
+    let tags = row(["client", "voyage", HANDLER])
+    let client = Client.parse(tags.at(0))?
+    assert client == Client { name: "voyage", handler: .Some(Client.Handler { address: nostr.Address.parse(HANDLER)? }) }
+    assert written(client) == tags
+}
+
+test "a client tag with a handler and a relay hint" {
+    let tags = row(["client", "voyage", HANDLER, "wss://relay.damus.io"])
+    let client = Client.parse(tags.at(0))?
+    let relay = nostr.RelayUrl.parse("wss://relay.damus.io")?
+    assert client == Client { name: "voyage", handler: .Some(Client.Handler { address: nostr.Address.parse(HANDLER)?, relay: .Some(relay) }) }
+    assert written(client) == tags
+}
+
+test "an empty relay hint or a bad address is left out" {
+    let empty = row(["client", "voyage", HANDLER, ""])
+    assert written(Client.parse(empty.at(0))?) == row(["client", "voyage", HANDLER])
+    let bad = row(["client", "voyage", "nonsense", "wss://relay.damus.io"])
+    assert Client.parse(bad.at(0))? == Client { name: "voyage" }
+}
+
+test "any client tag survives the round trip" {
+    let words = ["", "a", "My Client"]
+    let address = nostr.Address.parse(HANDLER)?
+    let relay = nostr.RelayUrl.parse("wss://a.com")?
+    verify.property(name: "nip89_round_trip", trials: 100) { mut t =>
+        let client = Client { name: words[t.pick(3)].clone() }
+        if t.pick(2) == 1 {
+            let hint: Option<nostr.RelayUrl> = if t.pick(2) == 1 { .Some(relay.clone()) } else { .None }
+            client.handler = .Some(Client.Handler { address: address.clone(), relay: hint })
+        }
+        let tags = written(client)
+        match try Client.parse(tags.at(0)) {
+            .Ok(back) => back == client
+            .Err(_) => false
+        }
+    }
+}

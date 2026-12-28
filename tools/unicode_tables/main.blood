@@ -1,0 +1,271 @@
+/// Generates `tables.blood` (normalization) and `case_tables.blood` (the properties behind
+/// `Final_Sigma`) of `pkg/unicode` from `UnicodeData.txt`, `CompositionExclusions.txt` and
+/// `DerivedCoreProperties.txt` of https://www.unicode.org/Public/18.0.0/ucd/.
+namespace unicode_tables
+
+pub enum Error {
+    /// A line of a database file does not have the fields it should.
+    BadLine { file: str, line: str }
+    /// The data no longer fits the field widths of the table layout.
+    TooLarge { what: str }
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut out: str) {
+        match x {
+            .BadLine { file, line } => out.push("unexpected line in $file: $line")
+            .TooLarge { what } => out.push("$what does not fit the table layout")
+        }
+    }
+}
+
+priv const VERSION: str = "18.0.0"
+priv const SHIFT: u64 = 6
+priv const BLOCK: u64 = 1 << SHIFT
+
+/// What `UnicodeData.txt` says about decomposition.
+priv struct Characters {
+    classes: std.Map<u32, u32>
+    canonical: std.Map<u32, Vec<u32>>
+    compatibility: std.Map<u32, Vec<u32>>
+}
+
+priv fn hex(field: str) -> u32 fails { std.Malformed, std.Overflow } {
+    std.num.parse_u64_radix(field.trim(), 16)?.to_u32()
+}
+
+priv fn read_characters(text: str) -> Characters fails { Error, std.Malformed, std.Overflow } {
+    let found = Characters { classes: std.Map.new(), canonical: std.Map.new(), compatibility: std.Map.new() }
+    for line in text.lines() {
+        let fields = line.split(";")
+        if fields.len() < 6 { fail .BadLine { file: "UnicodeData.txt", line: line.clone() } }
+        let c = hex(fields[0])?
+        if fields[3] != "0" { let _ = found.classes.insert(c, std.text.parse_u64(fields[3])?.to_u32()) }
+        let words = fields[5].split_whitespace()
+        if words.is_empty() { continue }
+        let tagged = words[0].starts_with("<")
+        let mapping: Vec<u32> = []
+        let first: u64 = if tagged { 1 } else { 0 }
+        for i in first..words.len() { mapping.push(hex(words[i])?) }
+        let _ = if tagged { found.compatibility.insert(c, move mapping) } else { found.canonical.insert(c, move mapping) }
+    }
+    found
+}
+
+priv fn read_exclusions(text: str) -> std.Set<u32> fails { std.Malformed, std.Overflow } {
+    let excluded: std.Set<u32> = std.Set.new()
+    for line in text.lines() {
+        let entry = line.split("#")[0].trim()
+        if !entry.is_empty() { let _ = excluded.insert(hex(entry)?) }
+    }
+    excluded
+}
+
+/// Appends the full decomposition of `c`.
+priv fn expand(data: Characters, c: u32, compatibility: bool, mut out: Vec<u32>) {
+    if compatibility && data.compatibility.get_view(c) is .Some(mapping) {
+        for d in mapping { expand(data, d, compatibility, mut out) }
+    } else if data.canonical.get_view(c) is .Some(mapping) {
+        for d in mapping { expand(data, d, compatibility, mut out) }
+    } else {
+        out.push(c)
+    }
+}
+
+/// Decompositions stored back to back, each distinct one once.
+priv struct Pool {
+    scalars: Vec<u64>
+    offsets: std.Map<Vec<u32>, u64>
+}
+
+/// Where `mapping` starts in the pool.
+priv fn Pool.intern(mut pool: Pool, move mapping: Vec<u32>) -> u64 {
+    if (try pool.offsets.get(mapping)) is .Ok(at) { return at }
+    let at = pool.scalars.len()
+    for c in mapping { pool.scalars.push(c.to_u64()) }
+    let _ = pool.offsets.insert(move mapping, at)
+    at
+}
+
+priv fn push_array(mut out: str, name: str, kind: str, items: [u64], per_line: u64) {
+    out.push("\nconst $name: [$kind; ${items.len()}] = [\n")
+    for i in 0..items.len() {
+        out.push(if i % per_line == 0 { "    0x" } else { " 0x" })
+        std.text.push_hex_u64(mut out, items[i], 1)
+        out.push(",")
+        if i % per_line == per_line - 1 || i == items.len() - 1 { out.push("\n") }
+    }
+    out.push("]\n")
+}
+
+priv fn sorted_keys(data: Characters) -> Vec<u32> {
+    let keys: Vec<u32> = []
+    for c in data.classes.keys() { keys.push(c) }
+    for c in data.canonical.keys() { keys.push(c) }
+    for c in data.compatibility.keys() { keys.push(c) }
+    keys.sort()
+    keys.dedup()
+    keys
+}
+
+/// The two-stage trie of decomposition records and the table of primary composites.
+priv fn normalization_tables(data: Characters, excluded: std.Set<u32>) -> str fails { Error } {
+    let pool = Pool { scalars: [], offsets: std.Map.new() }
+    // A record is the class, then offset and length of the canonical and of the compatibility decomposition.
+    let records: Vec<u64> = [0]
+    let record_ids: std.Map<u64, u64> = std.Map.new()
+    let _ = record_ids.insert(0, 0)
+    let values: std.Map<u32, u64> = std.Map.new()
+    let characters = sorted_keys(data)
+    for c in characters {
+        let record = (data.classes.get(c) ?? 0).to_u64()
+        if data.canonical.get_view(c) is .Some(_) {
+            let sequence: Vec<u32> = []
+            expand(data, c, false, mut sequence)
+            let count = sequence.len()
+            if count >= 8 { fail .TooLarge { what: "a canonical decomposition" } }
+            record |= pool.intern(move sequence) << 8 | count << 24
+        }
+        if data.canonical.get_view(c) is .Some(_) || data.compatibility.get_view(c) is .Some(_) {
+            let sequence: Vec<u32> = []
+            expand(data, c, true, mut sequence)
+            let count = sequence.len()
+            if count >= 32 { fail .TooLarge { what: "a compatibility decomposition" } }
+            record |= pool.intern(move sequence) << 32 | count << 48
+        }
+        let id = match try record_ids.get(record) {
+            .Ok(known) => known
+            .Err(_) => {
+                let next = records.len()
+                let _ = record_ids.insert(record, next)
+                records.push(record)
+                next
+            }
+        }
+        let _ = values.insert(c, id)
+    }
+    if pool.scalars.len() >= 1 << 16 || records.len() >= 1 << 16 { fail .TooLarge { what: "the pool or the records" } }
+
+    let limit = (characters[characters.len() - 1].to_u64() / BLOCK + 1) * BLOCK
+    let stage1: Vec<u64> = []
+    let stage2: Vec<u64> = []
+    let blocks: std.Map<Vec<u64>, u64> = std.Map.new()
+    let start: u64 = 0
+    while start < limit {
+        let block = Vec.with_capacity<u64>(BLOCK)
+        for i in 0..BLOCK {
+            let c = (start + i).to_u32()
+            block.push(values.get(c) ?? 0)
+        }
+        let id = match try blocks.get(block) {
+            .Ok(known) => known
+            .Err(_) => {
+                let next = blocks.len()
+                for value in block { stage2.push(value) }
+                let _ = blocks.insert(move block, next)
+                next
+            }
+        }
+        stage1.push(id)
+        start += BLOCK
+    }
+
+    let pairs: Vec<(u64, u64)> = []
+    for c in characters {
+        let .Some(mapping) = data.canonical.get_view(c) else { continue }
+        if mapping.len() != 2 || excluded.contains(c) { continue }
+        if data.classes.get_view(c) is .Some(_) || data.classes.get_view(mapping[0]) is .Some(_) { continue }
+        pairs.push((mapping[0].to_u64() << 21 | mapping[1].to_u64(), c.to_u64()))
+    }
+    pairs.sort()
+    let min_second = std.u64.MAX
+    for pair in pairs { min_second = std.num.min(min_second, pair.0 & 0x1fffff) }
+
+    let out = "// Unicode $VERSION normalization data (Unicode License V3).\n"
+    out.push("// Generated by tools/unicode_tables; do not edit.\n\nnamespace unicode\n\n")
+    out.push("const TRIE_LIMIT: u32 = 0x")
+    std.text.push_hex_u64(mut out, limit, 1)
+    out.push("\nconst TRIE_SHIFT: u32 = $SHIFT\nconst MIN_COMPOSING_SECOND: u32 = 0x")
+    std.text.push_hex_u64(mut out, min_second, 1)
+    out.push("\n")
+    push_array(mut out, "STAGE1", "u16", stage1, 16)
+    push_array(mut out, "STAGE2", "u16", stage2, 16)
+    push_array(mut out, "RECORDS", "u64", records, 6)
+    push_array(mut out, "POOL", "u32", pool.scalars, 12)
+    push_array(mut out, "PAIR_KEYS", "u64", [pair.0 for pair in pairs], 6)
+    push_array(mut out, "PAIR_VALUES", "u32", [pair.1 for pair in pairs], 12)
+    out
+}
+
+/// The code points `DerivedCoreProperties.txt` gives `property`, one `true` per code point.
+priv fn read_property(text: str, property: str) -> Vec<bool> fails { Error, std.Malformed, std.Overflow } {
+    let has = Vec.filled<bool>(0x110000, false)
+    for line in text.lines() {
+        let fields = line.split("#")[0].split(";")
+        if fields.len() < 2 || fields[1].trim() != property { continue }
+        let bounds = fields[0].trim().split("..")
+        let first = hex(bounds[0])?
+        let last = hex(bounds[bounds.len() - 1])?
+        if first > last || last >= 0x110000 { fail .BadLine { file: "DerivedCoreProperties.txt", line: line.clone() } }
+        for c in first..last + 1 { has[c.to_u64()] = true }
+    }
+    has
+}
+
+/// Runs of `true`, each `first << 11 | (length - 1)`.
+priv fn ranges(has: [bool]) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let c: u64 = 0
+    while c < has.len() {
+        if !has[c] {
+            c += 1
+            continue
+        }
+        let first = c
+        while c < has.len() && has[c] && c - first < 2048 { c += 1 }
+        found.push(first << 11 | (c - first - 1))
+    }
+    found
+}
+
+priv fn case_tables(properties: str) -> str fails { Error, std.Malformed, std.Overflow } {
+    let ignorable = read_property(properties, "Case_Ignorable")?
+    let cased = read_property(properties, "Cased")?
+    // Case-ignorable characters are skipped before anything asks whether they are cased.
+    for c in 0..cased.len() { cased[c] = cased[c] && !ignorable[c] }
+    let out = "// Unicode $VERSION case properties (Unicode License V3).\n"
+    out.push("// Generated by tools/unicode_tables; do not edit.\n// Every entry is a range of code points: `first << 11 | (length - 1)`.\n\nnamespace unicode\n\n")
+    out.push("/// `Case_Ignorable`.")
+    push_array(mut out, "CASE_IGNORABLE", "u32", ranges(ignorable), 12)
+    out.push("\n/// `Cased`, without the case-ignorable characters.")
+    push_array(mut out, "CASED", "u32", ranges(cased), 12)
+    out
+}
+
+priv fn generate(from: str, to: str) needs { std.sys.Fs } fails { Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let data = read_characters(std.sys.Fs.read_text(std.path.join(from, "UnicodeData.txt"))?)?
+    let excluded = read_exclusions(std.sys.Fs.read_text(std.path.join(from, "CompositionExclusions.txt"))?)?
+    std.sys.write_text(std.path.join(to, "tables.blood"), normalization_tables(data, excluded)?)?
+    let properties = std.sys.Fs.read_text(std.path.join(from, "DerivedCoreProperties.txt"))?
+    std.sys.write_text(std.path.join(to, "case_tables.blood"), case_tables(properties)?)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 {
+            std.sys.Stdio.eprintln("usage: unicode_tables UCD_DIR PACKAGE_DIR")
+            return 2
+        }
+        try {
+            generate(args[0], args[1])?
+            0
+        } catch {
+            Error.BadLine { file, line } => { std.sys.Stdio.eprintln("unexpected line in $file: $line"); 1 }
+            Error.TooLarge { what } => { std.sys.Stdio.eprintln("$what does not fit the table layout"); 1 }
+            std.sys.IoError { path, kind } => { std.sys.Stdio.eprintln("$path: $kind"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a database file is not valid text"); 1 }
+            std.Overflow => { std.sys.Stdio.eprintln("a number in a database file is too large"); 1 }
+        }
+    }
+}

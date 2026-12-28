@@ -1,0 +1,65 @@
+/// NIP-38: user statuses.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/38.md>
+namespace nostr.nip38
+
+/// What a status is about: the `d` tag. A user has one status for each.
+@derive(Eq, Ord, Hash, Show)
+pub enum Activity {
+    /// "Working", "Hiking", ..
+    General
+    /// What the user is listening to.
+    Music
+    Custom(str)
+}
+
+pub fn Activity.parse(name: view str) -> Activity from {} {
+    match name {
+        "general" => .General
+        "music" => .Music
+        _ => .Custom(name.to_owned())
+    }
+}
+
+pub fn Activity.as_str(a: Activity) -> view str {
+    match a {
+        .General => "general"
+        .Music => "music"
+        .Custom(name) => name
+    }
+}
+
+/// A user status (kind 30315).
+@derive(Eq, Show)
+pub struct Status {
+    /// An empty one clears the status.
+    pub content: str
+    pub activity: Activity = .General
+    /// When the status ends; for music, when the track does.
+    pub expiration: Option<nostr.Timestamp> = .None
+    /// The URI the status is about (`r` tag): a web page, a `spotify:` search.
+    pub link: Option<str> = .None
+}
+
+pub fn Status.to_draft(s: Status) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .UserStatus, content: s.content.clone() }
+    draft.tags.push_row(["d", s.activity.as_str()])
+    if s.expiration is .Some(at) {
+        let seconds = "$at"
+        draft.tags.push_row(["expiration", seconds])
+    }
+    if s.link is .Some(link) { draft.tags.push_row(["r", link]) }
+    draft
+}
+
+pub fn Status.parse(event: nostr.Event) -> Status fails { nostr.Error } {
+    if event.kind != .UserStatus { fail nostr.Error.WrongKind { expected: .UserStatus, found: event.kind } }
+    let .Some(activity) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    let link: view str = event.tags.value("r") ?? ""
+    Status {
+        content: event.content.clone(),
+        activity: Activity.parse(activity),
+        expiration: event.tags.expiration(),
+        link: if link.is_empty() { .None } else { .Some(link.to_owned()) },
+    }
+}

@@ -1,0 +1,53 @@
+/// Messages, connection settings and the deadlines the two are bounded by.
+namespace wsocket;
+
+/// Settings of a connection, passed as labels: `connect(url, proxy: .Some(addr))`.
+pub struct Config {
+    /// Extra upgrade request headers, for [[connect]] only. A name the handshake itself sends
+    /// replaces the generated value.
+    pub headers: Vec<(str, str)> = [],
+    /// A SOCKS5 proxy without authentication, for [[connect]] only. The proxy resolves the host
+    /// name, so `.onion` works.
+    pub proxy: Option<std.sys.SocketAddr> = .None,
+    /// Bounds dialing, TLS and the upgrade together; `.None` waits for ever.
+    pub handshake_timeout: Option<std.time.Duration> = .Some(std.time.seconds(60)),
+    /// The longest message accepted, fragments included.
+    pub max_message_bytes: u64 = 67_108_864,
+    /// The longest frame accepted.
+    pub max_frame_bytes: u64 = 16_777_216,
+}
+
+/// The status code and reason carried by a Close frame.
+@derive(std.Eq, std.Show)
+pub struct CloseFrame {
+    pub code: u16,
+    pub reason: str,
+}
+
+/// One WebSocket message. Text is valid UTF-8 and fragments are already reassembled.
+@derive(std.Eq, std.Show)
+pub enum Message {
+    Text(str),
+    Binary(Vec<u8>),
+    Ping(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<CloseFrame>),
+}
+
+/// Which end of a connection this is. Clients mask what they send, servers require it.
+@derive(std.Eq, std.Show, Copy)
+pub enum Role {
+    Client,
+    Server,
+}
+
+/// The instant `timeout` from now on `std.sync.wait_clock_ns`, the clock waits are measured on.
+priv fn deadline_after(timeout: Option<std.time.Duration>) -> Option<u64> {
+    let .Some(limit) = timeout else { return .None }
+    let ns: u64 = if limit.ns > 0 { limit.ns.to_u64() } else { 0 }
+    .Some(std.sync.wait_clock_ns().saturating_add(ns))
+}
+
+priv fn past(deadline: Option<u64>) -> bool {
+    if deadline is .Some(at) { std.sync.wait_clock_ns() >= at } else { false }
+}

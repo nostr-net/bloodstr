@@ -1,0 +1,92 @@
+/// A Lightning wallet reached by Nostr Wallet Connect (NIP-47).
+namespace nostr.client
+
+/// What a program does with a wallet. [[Wallet.Live]] asks the wallet of a connection URI; tests
+/// and wallet bridges write their own layer, of the operations they use.
+///
+/// An operation a layer leaves out is refused as not implemented. Amounts are millisatoshis.
+pub shareable service Wallet {
+    fn info() -> nostr.nip47.Info fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    fn balance() -> u64 fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    fn pay_invoice(payment: nostr.nip47.PayInvoice) -> nostr.nip47.Payment fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn pay_keysend(payment: nostr.nip47.PayKeysend) -> nostr.nip47.Payment fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn make_invoice(invoice: nostr.nip47.MakeInvoice) -> nostr.nip47.Invoice fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn lookup_invoice(lookup: nostr.nip47.LookupInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn list_transactions(query: nostr.nip47.ListTransactions) -> Vec<nostr.nip47.Transaction> fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn make_hold_invoice(invoice: nostr.nip47.MakeHoldInvoice) -> nostr.nip47.Transaction fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    fn cancel_hold_invoice(hold: nostr.nip47.CancelHoldInvoice) fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    fn settle_hold_invoice(hold: nostr.nip47.SettleHoldInvoice) fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    fn pay(payment: nostr.nip47.Pay) -> nostr.nip47.Bip321Payment fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    fn receive(request: nostr.nip47.Receive) -> nostr.nip47.Bip321Uri fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    /// Behind [[Wallet.notifications]].
+    fn open_notifications() -> u64 fails { Wallet.Error } { fail .Refused(not_implemented()) }
+    /// Behind [[Wallet.Notifications.next]].
+    fn next_notification(id: u64, deadline: Option<u64>) -> Option<nostr.nip47.Notification> fails { Wallet.Error } {
+        fail .Refused(not_implemented())
+    }
+    /// Behind [[Wallet.Notifications.close]].
+    fn close_notifications(id: u64) {}
+}
+
+/// Why the wallet did not do what was asked.
+@derive(Eq)
+pub enum Wallet.Error {
+    /// The wallet answered with an error.
+    Refused(nostr.nip47.Refusal)
+    /// No answer in time: whether the wallet acted is unknown.
+    TimedOut
+    /// The wallet's relays could not be reached.
+    Unavailable { reason: str }
+    /// The answer could not be read.
+    BadResponse
+    /// The wallet knows no encryption that this client does.
+    UnsupportedEncryption
+}
+
+priv fn not_implemented() -> nostr.nip47.Refusal { nostr.nip47.Refusal { code: .NotImplemented, message: "not implemented" } }
+
+impl Show for Wallet.Error {
+    fn show(x: Wallet.Error, mut s: str) {
+        match x {
+            .Refused(refusal) => s.push("the wallet refused: $refusal")
+            .TimedOut => s.push("the wallet did not answer in time")
+            .Unavailable { reason } => s.push("the wallet is unavailable: $reason")
+            .BadResponse => s.push("the wallet sent an invalid answer")
+            .UnsupportedEncryption => s.push("no encryption in common with the wallet")
+        }
+    }
+}
+
+/// The notifications of a wallet from the time it was opened. Close it when done.
+pub linear struct Wallet.Notifications {
+    priv id: u64
+}
+
+pub fn Wallet.notifications() -> Wallet.Notifications needs { Wallet } fails { Wallet.Error } {
+    Wallet.Notifications { id: Wallet.open_notifications()? }
+}
+
+/// The next notification. `deadline` is in the nanoseconds of `std.sys.Clock.now`; without one the
+/// call waits. `.None` once the deadline has passed, or before it when the relays ended the
+/// subscription, as with [[nostr.Relays.Subscription.next]].
+pub fn Wallet.Notifications.next(mut n: Wallet.Notifications, deadline: Option<u64> = .None) -> Option<nostr.nip47.Notification>
+    needs { Wallet } fails { Wallet.Error } {
+    Wallet.next_notification(n.id, deadline)?
+}
+
+pub fn Wallet.Notifications.close(move n: Wallet.Notifications) needs { Wallet } {
+    let Wallet.Notifications { id } = move n
+    Wallet.close_notifications(id)
+}

@@ -1,0 +1,76 @@
+/// Exercises `nostr.sqlite` without a file system: the store in memory and the outbox on an
+/// in-memory one. The lines must be equal on every target.
+namespace wasm_check.sqlite
+
+priv const SECRET: str = "nsec1j4c6269y9w0q2er2xjw8sv2ehyrtfxq3jwgdlxj6qfn8z4gjsq5qfvfk99"
+
+priv fn line(mut out: str, name: str, value: str) {
+    out.push(name)
+    out.push(": ")
+    out.push(value)
+    out.push("\n")
+}
+
+priv fn signed(keys: nostr.Keys, kind: nostr.Kind, content: str, rows: [Vec<str>]) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    let tags = nostr.Tags.from_rows(rows)?
+    let draft = nostr.Draft { kind, content: content.clone(), tags, created_at: .Some(nostr.Timestamp.from_secs(1700000000)) }
+    draft.sign(keys)?
+}
+
+priv fn store(mut out: str, keys: nostr.Keys)
+    needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error }
+{
+    let note = signed(keys, .TextNote, "stored in wasm", [])?
+    let _ = nostr.Store.save(note)?
+    let _ = nostr.Store.save(note)?
+    line(mut out, "count", "${nostr.Store.count(nostr.Filter {})?}")
+    let found = nostr.Store.query(nostr.Filter { authors: .Some([keys.public_key()]) })?
+    line(mut out, "found", if found.len() == 1 && found[0] == note { "the note" } else { "something else" })
+    let _ = nostr.Store.delete(nostr.Filter {})?
+    line(mut out, "after delete", "${nostr.Store.count(nostr.Filter {})?}")
+}
+
+priv fn outbox(mut out: str, keys: nostr.Keys)
+    needs { nostr.Outbox, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Outbox.Error }
+{
+    nostr.Outbox.learn(signed(keys, .RelayList, "", [["r", "wss://relay.example.com"]])?, .None)?
+    for relay in nostr.Outbox.relays(keys.public_key(), nostr.Outbox.Selection { write: 3 })? {
+        line(mut out, "relay", "$relay")
+    }
+}
+
+/// The whole report; a failure ends it with an `error:` line.
+priv fn report() -> str needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let out = ""
+    try {
+        let keys = nostr.Keys.parse(SECRET)?
+        defer keys.wipe()
+        provide { nostr.sqlite.Memory } { store(mut out, keys)? }
+        provide { nostr.sqlite.Outbox("/outbox.db") } { outbox(mut out, keys)? }
+    } catch {
+        nostr.Store.Error { kind, detail } => line(mut out, "error", "${nostr.Store.Error { kind, detail: detail.clone() }}")
+        nostr.Outbox.Error { kind, detail } => line(mut out, "error", "${nostr.Outbox.Error { kind, detail: detail.clone() }}")
+        e => line(mut out, "error", "$e")
+    }
+    out
+}
+
+/// Writes the report into `out` and returns the used length. Files are kept in memory.
+@export("wasm_report")
+pub fn export_report(mut out: [u8]) -> u32 {
+    let text = provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs } { report() }
+    let bytes: [u8] = text
+    let n = std.num.min(bytes.len(), out.len())
+    let _ = std.slice.copy_bytes(mut out[0..n], bytes[0..n])
+    n.to_u32()
+}
+
+/// Natively and under WASI the report goes to standard output.
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let buffer: Vec<u8> = Vec.filled(16384, 0)
+    let n = export_report(mut buffer).to_u64()
+    let written = try std.sys.Stdio.write_out(buffer[0..n])
+    if written is .Ok(_) { 0 } else { 1 }
+}

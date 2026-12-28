@@ -1,0 +1,59 @@
+namespace nostr.nip04
+
+priv fn sender() -> nostr.Keys fails { nostr.Error } {
+    nostr.Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+}
+priv fn receiver() -> nostr.Keys fails { nostr.Error } {
+    nostr.Keys.parse("7b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+}
+
+/// The failure of decrypting `payload`.
+priv fn failure(keys: nostr.Keys, peer: nostr.PublicKey, payload: str) -> Option<Error> {
+    match try decrypt(keys, peer, payload) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "encryption and decryption" {
+    provide { std.sys.Host } {
+        let alice = sender()?
+        defer nostr.Keys.wipe(move alice)
+        let bob = receiver()?
+        defer nostr.Keys.wipe(move bob)
+        let content = "Saturn, bringer of old age"
+        let from_outside = "dJc+WbBgaFCD2/kfg1XCWJParplBDxnZIdJGZ6FCTOg=?iv=M6VxRPkMZu7aIdD+10xPuw=="
+
+        let encrypted = encrypt(alice, bob.public_key(), content)?
+        assert decrypt(bob, alice.public_key(), encrypted)? == content
+        assert decrypt(bob, alice.public_key(), from_outside)? == content
+
+        assert failure(alice, bob.public_key(), "invalidcontentformat") == .Some(.MissingIv)
+        assert failure(alice, bob.public_key(), "badbase64?iv=encode") == .Some(.InvalidIv)
+        // Content encrypted with AES-256 in GCM mode.
+        assert failure(alice, bob.public_key(), "nseh0cQPEFID5C0CxYdcPwp091NhRQ==?iv=8PHy8/T19vf4+fr7/P3+/w==") == .Some(.DecryptionFailed)
+    }
+}
+
+test "decryption with an invalid IV length" {
+    let alice = sender()?
+    defer nostr.Keys.wipe(move alice)
+    let zeros: [u8; 32] = [0; 32]
+    for len in [0u64, 1, 15, 17, 32] {
+        let payload = "${std.enc.base64_str(zeros[..16], .Standard)}?iv=${std.enc.base64_str(zeros[..len], .Standard)}"
+        assert failure(alice, alice.public_key(), payload) == .Some(.InvalidIv)
+    }
+}
+
+test "decryption rejects multiple IV separators" {
+    let keys = sender()?
+    defer nostr.Keys.wipe(move keys)
+    let zeros: [u8; 16] = [0; 16]
+    let block = std.enc.base64_str(zeros, .Standard)
+    assert failure(keys, keys.public_key(), "$block?iv=$block?iv=$block") == .Some(.InvalidIv)
+}
+
+test "an empty ciphertext does not decrypt" {
+    let keys = sender()?
+    defer nostr.Keys.wipe(move keys)
+    let zeros: [u8; 16] = [0; 16]
+    assert failure(keys, keys.public_key(), "?iv=${std.enc.base64_str(zeros, .Standard)}") == .Some(.DecryptionFailed)
+    assert failure(keys, keys.public_key(), "!?iv=${std.enc.base64_str(zeros, .Standard)}") == .Some(.InvalidBase64)
+}

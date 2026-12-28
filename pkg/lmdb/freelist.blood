@@ -1,0 +1,168 @@
+// Page allocation and the free database: record `txnid` lists, in descending order, the pages
+// that transaction stopped using. A writer may reuse the pages of records older than every reader.
+namespace lmdb;
+
+priv const MAX_SAVE_ROUNDS: u64 = 1000
+
+priv fn id_key(id: u64) -> std.bytes.Bytes {
+    let key = std.bytes.Bytes.with_capacity(8)
+    key.push_u64_le(id)
+    key
+}
+
+priv fn descending(a: u64, b: u64) -> std.Ordering { b.cmp(a) }
+
+/// Takes `count` consecutive pages from the reclaimed ones.
+priv fn from_pool(mut t: ReadTxn, count: u64) -> Option<u64> {
+    let n: u64 = t.st.pool.len()
+    if n < count { return .None }
+    if count == 1 {
+        let pg: u64 = t.st.pool[n - 1]
+        t.st.pool.truncate(n - 1)
+        return .Some(pg)
+    }
+    // Descending order: a run of `count` pages ends `count - 1` places before its lowest.
+    let i: u64 = n - 1
+    loop {
+        if i + 1 < count { break .None }
+        let low: u64 = t.st.pool[i]
+        if t.st.pool[i + 1 - count] == low + count - 1 {
+            for k in i + 1..n { t.st.pool[k - count] = t.st.pool[k] }
+            t.st.pool.truncate(n - count)
+            break .Some(low)
+        }
+        if i == 0 { break .None }
+        i -= 1
+    }
+}
+
+/// Merges the next reclaimable free-list record into the pool. False when there is none.
+priv fn reclaim(mut t: ReadTxn) -> bool fails { Error } {
+    if t.st.saving || t.st.free.root == NO_PAGE { return false }
+    if t.st.oldest == 0 {
+        let previous: u64 = t.st.txnid - 1
+        t.st.oldest = if t.st.max_readers == 0 {
+            previous
+        } else {
+            oldest_reader(t.st.handle, t.st.max_readers, previous)
+        }
+    }
+    let after: u64 = if t.st.reclaimed.len() == 0 { 0 } else { t.st.reclaimed[t.st.reclaimed.len() - 1] }
+    let key = id_key(after + 1)
+    let path: Path = empty_path()
+    let _ = descend(t, t.st.free, .Builtin(.Integer), key.view_of(), mut path)?
+    if !settle(t, mut path)? { return false }
+    let pg: u64 = path.pg[path.n - 1]
+    let i: u64 = path.ix[path.n - 1]
+    let found: [u8] = key_at(page(t, pg)?, i)?
+    if found.len() != 8 { fail .Corrupted }
+    let id: u64 = get_u64(found, 0)
+    if id <= after { fail .Corrupted }
+    if id >= t.st.oldest { return false }
+    let list: [u8] = node_value(t, pg, i)?
+    if list.len() < 8 || get_u64(list, 0) > (list.len() - 8) / 8 { fail .Corrupted }
+    let count: u64 = get_u64(list, 0)
+    let ids: Vec<u64> = Vec.with_capacity(count)
+    for k in 0..count {
+        let free: u64 = get_u64(list, 8 + k * 8)
+        if free < 2 || free >= t.st.next_pgno { fail .Corrupted }
+        ids.push(free)
+    }
+    for free in ids { t.st.pool.push(free) }
+    t.st.pool.sort_by(descending)
+    for k in 1..std.num.max(t.st.pool.len(), 1) {
+        if k < t.st.pool.len() && t.st.pool[k] == t.st.pool[k - 1] { fail .Corrupted }
+    }
+    t.st.reclaimed.push(id)
+    true
+}
+
+/// Allocates `count` consecutive pages: dropped or reclaimed ones first, else new ones.
+priv fn alloc(mut t: ReadTxn, count: u64) -> u64 fails { Error } {
+    if count == 1 && t.st.loose.len() > 0 {
+        let pg: u64 = t.st.loose[t.st.loose.len() - 1]
+        t.st.loose.truncate(t.st.loose.len() - 1)
+        return pg
+    }
+    loop {
+        if from_pool(mut t, count) is .Some(pg) { return pg }
+        if !reclaim(mut t)? { break }
+    }
+    let pg: u64 = t.st.next_pgno
+    if count > t.st.max_pages || pg > t.st.max_pages - count { fail .MapFull }
+    t.st.next_pgno += count
+    pg
+}
+
+/// Every page this writer stopped using, in descending order.
+priv fn freed_pages(t: ReadTxn) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(t.st.freed.len() + t.st.loose.len())
+    for pg in t.st.freed { out.push(pg) }
+    for pg in t.st.loose { out.push(pg) }
+    out.sort_by(descending)
+    out
+}
+
+/// Stores `ids` under `id`. The record never shrinks while being rewritten (its count says how
+/// much is meaningful), so that rewriting it does not itself move pages.
+priv fn put_record(mut t: ReadTxn, mut capacity: u64, id: u64, ids: [u64]) fails { Error } {
+    capacity = std.num.max(capacity, ids.len())
+    let value = std.bytes.Bytes.with_capacity((capacity + 1) * 8)
+    value.push_u64_le(ids.len())
+    for pg in ids { value.push_u64_le(pg) }
+    for _ in ids.len()..capacity { value.push_u64_le(0) }
+    let key = id_key(id)
+    let free: Tree = t.st.free
+    tree_put(mut t, mut free, .Builtin(.Integer), key.view_of(), value.view_of(), 0)?
+    t.st.free = free
+}
+
+priv fn delete_record(mut t: ReadTxn, id: u64) fails { Error } {
+    let key = id_key(id)
+    let free: Tree = t.st.free
+    let path: Path = empty_path()
+    if descend(t, free, .Builtin(.Integer), key.view_of(), mut path)? {
+        remove_key(mut t, mut free, mut path)?
+        t.st.free = free
+    }
+}
+
+priv fn same_ids(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Rewrites the free database: drops the records merged into the pool, keeps what is left of the
+/// pool under the newest of their ids, and records this writer's freed pages under its own.
+/// Writing it takes and frees pages too, so it repeats until the lists stop changing.
+priv fn save_free_list(mut t: ReadTxn) fails { Error } {
+    // Have a few pages at hand so that the free database need not grow the file for itself.
+    let spare: u64 = t.st.free.depth.to_u64() * 2 + 2
+    while t.st.pool.len() + t.st.loose.len() < spare {
+        if !reclaim(mut t)? { break }
+    }
+    t.st.saving = true
+    let deleted: u64 = 0
+    let pool_capacity: u64 = 0
+    let freed_capacity: u64 = 0
+    for _ in 0..MAX_SAVE_ROUNDS {
+        while deleted + 1 < t.st.reclaimed.len() {
+            delete_record(mut t, t.st.reclaimed[deleted])?
+            deleted += 1
+        }
+        let pool: Vec<u64> = t.st.pool.clone()
+        if t.st.reclaimed.len() > 0 {
+            let id: u64 = t.st.reclaimed[t.st.reclaimed.len() - 1]
+            put_record(mut t, mut pool_capacity, id, pool.view_of())?
+        }
+        let freed: Vec<u64> = freed_pages(t)
+        if freed.len() > 0 || freed_capacity > 0 { put_record(mut t, mut freed_capacity, t.st.txnid, freed.view_of())? }
+        if same_ids(pool.view_of(), t.st.pool.view_of()) && same_ids(freed.view_of(), freed_pages(t).view_of()) {
+            return
+        }
+    }
+    fail .Corrupted
+}

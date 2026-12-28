@@ -1,0 +1,261 @@
+namespace nostr.nip44
+
+priv const ALICE: str = "5c0c523f52a5b6fad39ed2403092df8cebc36318b39383bca6c00808626fab3a"
+priv const BOB: str = "4b22aa260e4acb7021e32f38a6cdf4b673c6a277755bfce287e370c924dc936d"
+
+/// The failure of decrypting `payload`.
+priv fn expect_error(keys: nostr.Keys, peer: nostr.PublicKey, payload: str) -> Option<Error> {
+    match try decrypt(keys, peer, payload) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// The failure of opening a binary payload.
+priv fn expect_open_error(key: ConversationKey, payload: [u8]) -> Option<Error> {
+    match try key.open(payload) { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn bytes32(hex: str) -> [u8; 32] fails { std.Malformed } {
+    let out: [u8; 32] = [0; 32]
+    let _ = std.enc.hex_decode(hex, mut out)?
+    out
+}
+
+priv fn conversation_key_of(hex: str) -> ConversationKey fails { std.Malformed, Error } {
+    let bytes = bytes32(hex)?
+    ConversationKey.from_bytes(mut bytes)?
+}
+
+priv fn decode(payload: str) -> Vec<u8> fails { std.Malformed } { std.enc.base64_decode_vec(payload, .Standard)? }
+
+/// `version | nonce | encrypted | valid MAC`, as a legitimate participant could build it.
+priv fn authenticated_payload(conversation_key: ConversationKey, padded: [u8]) -> Vec<u8> {
+    let nonce: [u8; 32] = [0x42; 32]
+    let keys: [u8; 76] = [0; 76]
+    std.crypto.hkdf_sha256_expand_into(conversation_key.expose_bytes(), nonce, mut keys) catch { _ => { assert false } }
+    let key: [u8; 32] = [0; 32]
+    let iv: [u8; 12] = [0; 12]
+    for i in 0..32 { key[i] = keys[i] }
+    for i in 0..12 { iv[i] = keys[32 + i] }
+    let encrypted = Vec.filled<u8>(padded.len(), 0)
+    std.crypto.chacha20_xor_into(key, 0, iv, padded, mut encrypted.items.slice_mut(0, padded.len())) catch { _ => { assert false } }
+    let authed = std.bytes.Bytes.new()
+    authed.push_bytes(nonce)
+    authed.push_bytes(encrypted)
+    let mac = std.crypto.hmac_sha256(keys[44..], authed.view_of())
+    let payload = std.bytes.Bytes.new()
+    payload.push_byte(2)
+    payload.push_bytes(authed.view_of())
+    payload.push_bytes(mac)
+    payload.into_vec()
+}
+
+test "nip44 encryption and decryption" {
+    provide { std.sys.Host } {
+        let alice = nostr.Keys.parse(ALICE)?
+        defer nostr.Keys.wipe(move alice)
+        let bob = nostr.Keys.parse(BOB)?
+        defer nostr.Keys.wipe(move bob)
+        let encrypted = encrypt(alice, bob.public_key(), "hello")?
+        assert decrypt(bob, alice.public_key(), encrypted)? == "hello"
+    }
+}
+
+test "an oversized base64 payload is rejected before decoding" {
+    let result = try check_encoded_size(MAX_ENCODED_PAYLOAD_SIZE + 1)
+    assert result is .Err(error) && error == .TooLong { len: MAX_ENCODED_PAYLOAD_SIZE + 1, max: MAX_ENCODED_PAYLOAD_SIZE }
+}
+
+test "maximum payload arithmetic" {
+    assert padded_len(4_294_967_295) + 6 + 1 + 32 + 32 == MAX_PAYLOAD_SIZE
+    assert (MAX_PAYLOAD_SIZE + 2) / 3 * 4 == MAX_ENCODED_PAYLOAD_SIZE
+}
+
+test "valid conversation keys" {
+    for c in conversation_cases() {
+        let peer = nostr.PublicKey.from_hex(c.pub2)?
+        let keys = nostr.Keys.parse(c.sec1)?
+        defer nostr.Keys.wipe(move keys)
+        let key = ConversationKey.derive(keys, peer)?
+        defer key.wipe()
+        assert key.expose_bytes() == bytes32(c.conversation_key)?
+    }
+}
+
+test "valid padded lengths" {
+    for pair in padded_lengths() { assert padded_len(pair.0) == pair.1 }
+}
+
+priv fn peer_of(secret: str) -> nostr.PublicKey fails { nostr.Error } {
+    let keys = nostr.Keys.parse(secret)?
+    let public = keys.public_key()
+    keys.wipe()
+    public
+}
+
+test "valid encryption and decryption vectors" {
+    for c in message_cases() {
+        let sec1 = nostr.Keys.parse(c.sec1)?
+        defer nostr.Keys.wipe(move sec1)
+        let pub2 = peer_of(c.sec2)?
+        let conversation_key = conversation_key_of(c.conversation_key)?
+        defer conversation_key.wipe()
+        let derived = ConversationKey.derive(sec1, pub2)?
+        assert derived.expose_bytes() == conversation_key.expose_bytes()
+        derived.wipe()
+        let payload = conversation_key.seal(c.plaintext, bytes32(c.nonce)?)?
+        assert std.enc.base64_str(payload, .Standard) == c.payload
+        assert decrypt(sec1, pub2, c.payload)? == c.plaintext
+    }
+}
+
+// The vector has no usable checksum and its keys do not derive its conversation key, so this is a round trip.
+test "long message vectors round trip" {
+    for c in long_cases() {
+        let conversation_key = conversation_key_of(c.conversation_key)?
+        defer conversation_key.wipe()
+        let plaintext = std.bytes.Bytes.new()
+        for _ in 0..c.repeat { plaintext.push_str(c.letter) }
+        let payload = conversation_key.seal(plaintext.view_of(), bytes32(c.nonce)?)?
+        assert conversation_key.open(payload)?.view_of() == plaintext.view_of()
+    }
+}
+
+test "invalid conversation keys" {
+    for c in bad_keys() {
+        let public = nostr.PublicKey.from_hex(c.pub2)?
+        match move (try nostr.Keys.parse(c.sec1)) {
+            .Ok(keys) => {
+                keys.wipe()
+                assert !public.is_valid()
+            }
+            .Err(_) => {}
+        }
+    }
+}
+
+test "invalid payloads" {
+    let cases = bad_payloads()
+    for i in 0..cases.len() {
+        let key = conversation_key_of(cases[i].conversation_key)?
+        defer key.wipe()
+        let error = expect_open_error(key, decode(cases[i].payload)?)
+        if i < 2 { assert error == .Some(.BadMac) } else { assert error.is_some() && error != .Some(.BadMac) }
+    }
+}
+
+test "short authenticated payloads return an error" {
+    let alice = nostr.Keys.parse(ALICE)?
+    defer nostr.Keys.wipe(move alice)
+    let bob = nostr.Keys.parse(BOB)?
+    defer nostr.Keys.wipe(move bob)
+    let conversation_key = ConversationKey.derive(bob, alice.public_key())?
+    defer conversation_key.wipe()
+    let one: [u8; 1] = [0; 1]
+    for len in [0u64, 1] {
+        let payload = authenticated_payload(conversation_key, one[..len])
+        assert payload.len() == 65 + len
+        assert expect_error(bob, alice.public_key(), std.enc.base64_str(payload, .Standard)) == .Some(.TooShort { len: 65 + len })
+    }
+}
+
+test "unknown versions are rejected" {
+    let sender = nostr.Keys.parse("0000000000000000000000000000000000000000000000000000000000000001")?
+    defer nostr.Keys.wipe(move sender)
+    let receiver = peer_of("0000000000000000000000000000000000000000000000000000000000000002")?
+    let conversation_key = ConversationKey.derive(sender, receiver)?
+    defer conversation_key.wipe()
+    let nonce: [u8; 32] = [7; 32]
+    let payload = conversation_key.seal("version zero", nonce)?
+    for version in [0u8, 1, 3] {
+        payload[0] = version
+        assert expect_open_error(conversation_key, payload) == .Some(.UnknownVersion { version })
+        assert expect_error(sender, receiver, std.enc.base64_str(payload, .Standard)) == .Some(.UnknownVersion { version })
+    }
+}
+
+test "malformed payload prefixes" {
+    let keys = nostr.Keys.parse(ALICE)?
+    defer nostr.Keys.wipe(move keys)
+    assert expect_error(keys, keys.public_key(), "") == .Some(.TooShort { len: 0 })
+    assert expect_error(keys, keys.public_key(), "A") == .Some(.InvalidBase64)
+    assert expect_error(keys, keys.public_key(), "Ag==") == .Some(.TooShort { len: 1 })
+    assert expect_error(keys, keys.public_key(), "AgAAA") == .Some(.InvalidBase64)
+}
+
+test "an empty message is rejected" {
+    let bytes: [u8; 32] = [0x42; 32]
+    let key = ConversationKey.from_bytes(mut bytes)?
+    defer key.wipe()
+    let nonce: [u8; 32] = [0x11; 32]
+    let result = try key.seal("", nonce)
+    assert result is .Err(error) && error == .EmptyPlaintext
+}
+test "encryption matches the reference construction" {
+    let bytes: [u8; 32] = [0x42; 32]
+    let conversation_key = ConversationKey.from_bytes(mut bytes)?
+    defer conversation_key.wipe()
+    let nonce: [u8; 32] = [0x42; 32]
+    for len in [1u64, 2, 31, 32, 33, 63, 64, 65, 100, 255, 256, 257, 1000, 4096, 4097, 65_535, 65_536, 65_537, 100_000] {
+        let plaintext = std.bytes.Bytes.new()
+        for i in 0..len { plaintext.push_byte((i % 251).to_u8()) }
+        let padded = std.bytes.Bytes.new()
+        if len < 65_536 {
+            padded.push_u16_be(len.to_u16())
+        } else {
+            padded.push_u16_be(0)
+            padded.push_u32_be(len.to_u32())
+        }
+        padded.push_bytes(plaintext.view_of())
+        for _ in 0..padded_len(len) - len { padded.push_byte(0) }
+        let expected = authenticated_payload(conversation_key, padded.view_of())
+        let payload = conversation_key.seal(plaintext.view_of(), nonce)?
+        assert payload == expected
+    }
+}
+
+test "extended length prefix vectors" {
+    let conversation_key = conversation_key_of("c41c775356fd92eadc63ff5a0dc1da211b268cbea22316767095b2871ea1412d")?
+    defer conversation_key.wipe()
+    let nonce = bytes32("0000000000000000000000000000000000000000000000000000000000000001")?
+    let vectors = [
+        (65_535u64, "6e1bebca6a8229364a162a72ef064826c4cd7457bf54f190ef782bd9deff3e42", "6d8c2810d1e870fbaa1f0a0937126cca837a15f9260e27060c331d70a3c0bc84"),
+        (65_536u64, "bf718b6f653bebc184e1479f1935b8da974d701b893afcf49e701f3e2f9f9c5a", "b7b4edb36ba92e267d322d56d9aebc22e7fa96ff52e3c12adc07f07a43cbc616"),
+        (65_537u64, "008ffc88d3c96a9f307524eb361e47c5222a887fc45fa0c1fb8d429c5c23b430", "eeb7c7c5373894ea2c1547cfd3ccb15d5a0b2d619da852e5c79df792dcc9e435"),
+    ]
+    for vector in vectors {
+        let plaintext = Vec.filled<u8>(vector.0, 'a')
+        assert nostr.Sha256Hash.digest(plaintext).to_hex() == vector.1
+        let payload = conversation_key.seal(plaintext, nonce)?
+        assert nostr.Sha256Hash.digest(std.enc.base64_str(payload, .Standard)).to_hex() == vector.2
+        assert conversation_key.open(payload)? == plaintext
+    }
+}
+
+test "invalid extended length prefixes" {
+    let bytes: [u8; 32] = [0x42; 32]
+    let conversation_key = ConversationKey.from_bytes(mut bytes)?
+    defer conversation_key.wipe()
+    let noncanonical = Vec.filled<u8>(34, 0)
+    noncanonical[5] = 1
+    let mismatched = Vec.filled<u8>(34, 0)
+    mismatched[3] = 1
+    for padded in [noncanonical, mismatched] {
+        assert expect_open_error(conversation_key, authenticated_payload(conversation_key, padded)) == .Some(.BadPadding)
+    }
+}
+
+test "conversation key from bytes" {
+    let bytes = Vec.filled<u8>(64, 0x42)
+    let key = ConversationKey.from_bytes(mut bytes.items.slice_mut(0, 32))?
+    assert key.expose_bytes() == [0x42u8; 32]
+    key.wipe()
+    for len in [0u64, 31, 33, 64] {
+        let source = Vec.filled<u8>(len, 0x42)
+        match move (try ConversationKey.from_bytes(mut source.items.slice_mut(0, len))) {
+            .Ok(wrong) => {
+                wrong.wipe()
+                assert false
+            }
+            .Err(e) => assert e == .InvalidKeyLength { len }
+        }
+    }
+}

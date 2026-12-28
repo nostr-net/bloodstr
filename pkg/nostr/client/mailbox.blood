@@ -1,0 +1,207 @@
+/// Where the answers of the relays go. Every request has a mailbox of its own, made when it starts
+/// and gone when it ends; numbers are never used twice, and posting, taking and releasing happen
+/// under one lock. A reply to a request that is over finds nothing to go to.
+namespace nostr.client
+
+/// The name of one request's mailbox.
+@derive(Copy, Eq)
+priv struct Ticket {
+    id: u64
+}
+
+/// What a relay's connection reports. `from` is the key of the relay.
+priv enum Reply {
+    Event { from: u64, event: nostr.Event }
+    /// The stored events of a live subscription are through.
+    Eose { from: u64 }
+    /// The relay will not send stored events for now; the subscription stays.
+    Unavailable { from: u64 }
+    /// A request is over. `.None`: the relay has nothing more to send, and said so with `EOSE`
+    /// when `complete`.
+    Ended { from: u64, request: str, refusal: Option<nostr.Relays.Refusal>, complete: bool = false }
+    /// The answer to a published event; `.None` when it was accepted.
+    Ok { from: u64, event_id: nostr.EventId, refusal: Option<nostr.Relays.Refusal> }
+    Count { from: u64, count: u64 }
+    Negentropy { from: u64, message: str }
+    Notice { from: u64, message: str }
+    /// The outcome of [[Client.try_connect]]; `.None` when connected.
+    Connection { from: u64, failure: Option<str> }
+    Status(StatusChange)
+}
+
+/// Requests that can be open at once, subscriptions included.
+priv const MAX_REQUESTS: u64 = 65_536
+/// Notices and status changes kept for a reader that does not take them.
+priv const MAX_NOTICES: u64 = 16
+priv const MAX_STATUSES: u64 = 1024
+
+/// The replies of one request that were not taken yet. What a relay can repeat is bounded here:
+/// events by `limit`, the end of the stored events once per relay, notices and statuses.
+priv struct Mail {
+    id: u64
+    /// Rung when a reply arrives in an empty mailbox. Shared with whoever waits.
+    bell: std.sync.Shared<std.sync.Channel<u64>>
+    replies: std.VecDeque<Reply> = std.VecDeque.new()
+    /// Events beyond `limit` are dropped; `0` keeps everything.
+    limit: u64
+    events: u64 = 0
+    /// Events dropped and not yet reported.
+    missed: u64 = 0
+    notices: u64 = 0
+    /// The relays that said they send no stored events (now).
+    settled: Vec<u64> = []
+}
+
+/// The open mailboxes, in the order of their numbers.
+priv struct Post {
+    boxes: Vec<Mail>
+    last: u64 = 0
+}
+
+priv fn new_post() -> std.sync.Mutex<Post> { std.sync.Mutex.new(Post { boxes: Vec.new_linear() }) }
+
+priv fn drop_mail(move mail: Mail) {
+    let Mail { id: _, bell, replies: _, limit: _, events: _, missed: _, notices: _, settled: _ } = move mail
+    release_bell(move bell)
+}
+
+priv fn release_bell(move bell: std.sync.Shared<std.sync.Channel<u64>>) {
+    bell.release_with { move channel => channel.release() }
+}
+
+priv fn drop_post(move post: std.sync.Mutex<Post>) {
+    let Post { boxes, last: _ } = post.into_inner()
+    boxes.drain_with { move mail => drop_mail(move mail) }
+}
+
+/// Where the mailbox `id` is.
+priv fn find_mail(post: Post, id: u64) -> Option<u64> {
+    let low: u64 = 0
+    let high = post.boxes.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let found = post.boxes[middle].id
+        if found == id { return .Some(middle) }
+        if found < id { low = middle + 1 } else { high = middle }
+    }
+    .None
+}
+
+priv fn open_box(client: Hub, limit: u64 = 0) -> Ticket fails { Error } {
+    client.post.with { mut post =>
+        if post.boxes.len() >= MAX_REQUESTS { fail Error.Busy }
+        post.last += 1
+        let id = post.last
+        post.boxes.push_linear(Mail { id, bell: std.sync.Shared.new(std.sync.Channel.new(1)), limit })
+        Ticket { id }
+    }
+}
+
+priv fn release_box(client: Hub, ticket: Ticket) {
+    client.post.with { mut post =>
+        if find_mail(post, ticket.id) is .Some(i) {
+            if (try post.boxes.remove(i)) is .Ok(mail) { drop_mail(move mail) }
+        }
+    }
+}
+
+/// Puts a reply in a mailbox, unless it says nothing new or the reader is too far behind.
+priv fn deposit(mut mail: Mail, move reply: Reply) {
+    match reply {
+        .Event { .. } => {
+            if mail.limit > 0 && mail.events >= mail.limit {
+                mail.missed += 1
+                return
+            }
+            mail.events += 1
+        }
+        .Eose { from } | .Unavailable { from } => {
+            if mail.settled.contains(from) { return }
+            mail.settled.push(from)
+        }
+        .Notice { .. } => {
+            if mail.notices >= MAX_NOTICES { return }
+            mail.notices += 1
+        }
+        // A status stream holds nothing but statuses: the oldest goes.
+        .Status(_) => if mail.replies.len() >= MAX_STATUSES { let _ = mail.replies.pop_front() }
+        _ => {}
+    }
+    let waiting = mail.replies.len() == 0
+    mail.replies.push_back(move reply)
+    // A full bell has been rung already.
+    if waiting { mail.bell.with { bell => let _ = bell.try_send(1) } }
+}
+
+/// Hands a reply to the request, if it still runs. Never blocks.
+priv fn post(client: Hub, ticket: Ticket, move reply: Reply) {
+    let held: Option<Reply> = .Some(move reply)
+    client.post.with { mut post =>
+        let .Some(i) = find_mail(post, ticket.id) else { return }
+        if move std.mem.replace(mut held, .None) is .Some(one) { deposit(mut post.boxes[i], move one) }
+    }
+}
+
+priv fn take_from(mut mail: Mail) -> Option<Reply> {
+    let next: Option<Reply> = mail.replies.pop_front()
+    let .Some(reply) = move next else { return .None }
+    match reply {
+        .Event { .. } => mail.events -= 1
+        .Notice { .. } => mail.notices -= 1
+        _ => {}
+    }
+    .Some(move reply)
+}
+
+/// The next reply that is already there.
+priv fn take_reply(client: Hub, ticket: Ticket) -> Option<Reply> {
+    client.post.with { mut post =>
+        let .Some(i) = find_mail(post, ticket.id) else { return .None }
+        take_from(mut post.boxes[i])
+    }
+}
+
+/// How many events the request lost since the last call.
+priv fn take_missed(client: Hub, ticket: Ticket) -> u64 {
+    client.post.with { mut post =>
+        let .Some(i) = find_mail(post, ticket.id) else { return 0 }
+        std.mem.replace(mut post.boxes[i].missed, 0)
+    }
+}
+
+/// The next reply, waiting until `deadline` (nanoseconds of `std.sys.Clock`). `.None` once it
+/// passed, or when the calling task is cancelled.
+priv fn await_reply(client: Hub, ticket: Ticket, deadline: Option<u64>) -> Option<Reply> needs { Services } {
+    if take_reply(client, ticket) is .Some(reply) { return .Some(reply) }
+    if client.hosted {
+        loop {
+            let more = pump(client, deadline)
+            if take_reply(client, ticket) is .Some(reply) { return .Some(reply) }
+            if !more { return .None }
+        }
+    }
+    let found: Option<std.sync.Shared<std.sync.Channel<u64>>> = client.post.with { mut post =>
+        match find_mail(post, ticket.id) {
+            .Some(i) => Option<std.sync.Shared<std.sync.Channel<u64>>>.Some(post.boxes[i].bell.share())
+            .None => Option<std.sync.Shared<std.sync.Channel<u64>>>.None
+        }
+    }
+    let .Some(bell) = move found else { return .None }
+    defer release_bell(move bell)
+    loop {
+        if take_reply(client, ticket) is .Some(reply) { return .Some(reply) }
+        match deadline {
+            .None => if bell.with({ channel => (try channel.recv()) is .Err(_) }) { return .None }
+            .Some(at) => {
+                let rung = bell.with { channel => channel.recv_timeout(at.saturating_sub(std.sys.Clock.now())) }
+                if rung is .Err(why) {
+                    // The timer may fire a moment before the clock reaches the deadline.
+                    if why is .Timeout && std.sys.Clock.now() < at { continue }
+                    return .None
+                }
+            }
+        }
+    }
+}
+
+priv fn next_id(client: Hub) -> u64 { client.ids.fetch_add(1, .Relaxed) + 1 }

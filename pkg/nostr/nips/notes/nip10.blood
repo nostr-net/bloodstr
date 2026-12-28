@@ -1,0 +1,127 @@
+/// NIP-10: text notes and their threads. The deprecated positional `e` tags are not read.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/10.md>
+namespace nostr.nip10
+
+/// What the event of an `e` tag is to the note.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Marker {
+    /// The first note of the thread.
+    Root
+    /// The note replied to.
+    Reply
+}
+
+pub fn Marker.as_str(m: Marker) -> view str { match m { .Root => "root", .Reply => "reply" } }
+
+/// An `e` tag of a text note: `["e", id, relay?, marker?, author?]`.
+@derive(Eq, Hash, Show)
+pub struct Tag {
+    pub id: nostr.EventId
+    pub relay: Option<nostr.RelayUrl> = .None
+    pub marker: Option<Marker> = .None
+    pub author: Option<nostr.PublicKey> = .None
+}
+
+/// The deprecated `mention` marker reads as none; any other unknown one is `.InvalidTag`.
+pub fn Tag.parse(tag: nostr.Tag) -> Tag fails { nostr.Error } {
+    if tag.name() != "e" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let id = tag.event_id(1)?
+    let marker: Option<Marker> = match tag.optional(3) {
+        .None => .None
+        .Some(word) => {
+            if word == "root" { .Some(.Root) }
+            else if word == "reply" { .Some(.Reply) }
+            else if word == "mention" { .None }
+            else { fail nostr.Error.InvalidTag { name: "e" } }
+        }
+    }
+    Tag { id, relay: nostr.internal.relay_hint(tag, 2), marker, author: tag.optional_public_key(4)? }
+}
+
+impl nostr.ToTag for Tag {
+    fn write_tag(x: Tag, mut w: nostr.Tag.Writer) {
+        w.push("e")
+        w.push_hex(x.id.bytes)
+        if x.relay is .Some(relay) { w.push(relay.as_str()) } else if x.marker.is_some() || x.author.is_some() { w.push("") }
+        if x.marker is .Some(marker) { w.push(marker.as_str()) } else if x.author.is_some() { w.push("") }
+        if x.author is .Some(author) { w.push_hex(author.bytes) }
+    }
+}
+
+/// A text note (kind 1) in reply to another one. A tag holds one relay, so only the first of each
+/// pointer is written; the kind of a pointer plays no part.
+@derive(Eq, Show)
+pub struct Reply {
+    pub content: str
+    /// The note replied to.
+    pub parent: nostr.nip19.Event
+    /// The first note of the thread; absent when `parent` is that note.
+    pub root: Option<nostr.nip19.Event> = .None
+    /// Accounts to notify besides the authors of `parent` and `root`: NIP-10 asks for everybody
+    /// `parent` names.
+    pub mentions: Vec<nostr.PublicKey> = []
+}
+
+/// A reply to `parent` that stays in its thread and notifies everybody it names.
+pub fn Reply.from_event(parent: nostr.Event, content: str) -> Reply {
+    let root: Option<nostr.nip19.Event> = .None
+    // A note that only marks what it replies to replies to the first note.
+    let replied: Option<nostr.nip19.Event> = .None
+    for i in 0..parent.tags.len() {
+        let parsed = try Tag.parse(parent.tags.at(i))
+        let .Ok(tag) = move parsed else { continue }
+        if tag.marker == .Some(.Root) && root.is_none() { root = .Some(pointer(tag)) }
+        else if tag.marker == .Some(.Reply) && replied.is_none() { replied = .Some(pointer(tag)) }
+    }
+    if root.is_none() { root = move replied }
+    Reply { content: content.clone(), parent: nostr.nip19.Event.from_event(parent), root, mentions: parent.tags.public_keys() }
+}
+
+priv fn pointer(tag: Tag) -> nostr.nip19.Event {
+    let relays: Vec<nostr.RelayUrl> = []
+    if tag.relay is .Some(relay) { relays.push(relay.clone()) }
+    nostr.nip19.Event { id: tag.id, author: tag.author, relays }
+}
+
+priv fn push_note(mut tags: nostr.Tags, note: nostr.nip19.Event, marker: Marker) {
+    tags.push(Tag { id: note.id, relay: nostr.internal.first_relay(note.relays), marker: .Some(marker), author: note.author })
+    if note.author is .Some(author) { tags.push(author) }
+}
+
+/// A reply to the first note of a thread marks it `root` alone.
+pub fn Reply.to_draft(r: Reply) -> nostr.Draft {
+    let draft = nostr.Draft { kind: .TextNote, content: r.content.clone() }
+    match r.root {
+        .Some(root) => {
+            if root.id != r.parent.id { push_note(mut draft.tags, r.parent, .Reply) }
+            push_note(mut draft.tags, root, .Root)
+        }
+        .None => push_note(mut draft.tags, r.parent, .Root)
+    }
+    let named: std.BTreeSet<nostr.PublicKey> = std.BTreeSet.new()
+    for author in draft.tags.public_keys() { let _ = named.insert(author) }
+    for pubkey in r.mentions { if named.insert(pubkey) { draft.tags.push(pubkey) } }
+    draft
+}
+
+/// Fails `.MissingTag` for a note that marks no `e` tag, which is no reply.
+pub fn Reply.parse(event: nostr.Event) -> Reply fails { nostr.Error } {
+    if event.kind != .TextNote { fail nostr.Error.WrongKind { expected: .TextNote, found: event.kind } }
+    let parent: Option<nostr.nip19.Event> = .None
+    let root: Option<nostr.nip19.Event> = .None
+    for i in 0..event.tags.len() {
+        let parsed = try Tag.parse(event.tags.at(i))
+        let .Ok(tag) = move parsed else { continue }
+        if tag.marker == .Some(.Root) && root.is_none() { root = .Some(pointer(tag)) }
+        else if tag.marker == .Some(.Reply) && parent.is_none() { parent = .Some(pointer(tag)) }
+    }
+    if parent.is_none() { parent = root.take() }
+    let .Some(parent) = move parent else { fail nostr.Error.MissingTag { name: "e" } }
+    let named: std.BTreeSet<nostr.PublicKey> = std.BTreeSet.new()
+    if parent.author is .Some(author) { let _ = named.insert(author) }
+    if root is .Some(first) && first.author is .Some(author) { let _ = named.insert(author) }
+    let mentions: Vec<nostr.PublicKey> = []
+    for pubkey in event.tags.public_keys() { if named.insert(pubkey) { mentions.push(pubkey) } }
+    Reply { content: event.content.clone(), parent, root, mentions }
+}

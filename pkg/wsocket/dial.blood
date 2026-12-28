@@ -1,0 +1,362 @@
+/// Client connection setup: URL to target, name resolution, dialing every address and the TLS and
+/// WebSocket handshakes.
+namespace wsocket;
+
+/// Pause before the next address is tried alongside a slow one (RFC 8305).
+priv const ATTEMPT_DELAY_NS: u64 = 250_000_000
+
+/// Connects to a `ws://` or `wss://` URL and performs the upgrade. Every resolved address is
+/// tried. Cancelling the task scope fails `Cancelled` (name resolution itself blocks).
+///
+/// A `wss://` URL loads the system trust anchors on every call; a caller that connects more than
+/// once keeps [[Roots.system]] and uses [[connect_with_roots]].
+pub fn connect(url: std.url.Url, config: Config = Config {}) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.TlsRoots, std.sys.Clock, std.sys.Random } fails { Error } {
+    let roots: Roots = if url.scheme == "wss" { Roots.system()? } else { Roots.new(tls.TrustStore.new()) }
+    let opened: Result<Conn, Error> = try connect_with_roots(url, roots, config)
+    roots.release()
+    opened?
+}
+
+/// [[connect]], verifying a `wss://` server against `roots`.
+pub fn connect_with_roots(url: std.url.Url, roots: Roots, config: Config = Config {}) -> Conn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    let target = parse_target(url)?
+    let deadline = deadline_after(config.handshake_timeout)
+    let slot = std.sync.IoSlot.new()
+    let opened: Result<Link, Error> = try open_link(target, config.proxy, roots, mut slot, deadline)
+    match move opened {
+        .Err(e) => {
+            close_slot(move slot)
+            fail e
+        }
+        .Ok(link) => {
+            match move try client_handshake(mut link, mut slot, target, config.headers.view_of(), deadline) {
+                .Ok(rest) => Conn { link, slot, proto: proto_new(.Client, config, rest.view_of()) },
+                .Err(e) => {
+                    link_release(move link, false)
+                    close_slot(move slot)
+                    fail e
+                }
+            }
+        }
+    }
+}
+
+/// What a `ws://` or `wss://` URL asks for.
+priv struct Target {
+    priv secure: bool,
+    /// Host name or IP literal, without IPv6 brackets.
+    priv host: str,
+    priv port: u16,
+    /// The `Host` header value: the host, plus the port when it is not the default.
+    priv authority: str,
+    /// Path and query of the request line.
+    priv resource: str,
+}
+
+priv fn parse_target(url: std.url.Url) -> Target fails { Error } {
+    let secure = url.scheme == "wss"
+    if !secure && url.scheme != "ws" { fail .UnsupportedScheme { scheme: url.scheme.clone() } }
+    if url.host.is_empty() { fail .InvalidUrl }
+    let host: str = if url.host.starts_with("[") && url.host.ends_with("]") {
+        url.host[1..url.host.len() - 1].clone()
+    } else {
+        url.host.clone()
+    }
+    let port: u16 = url.port ?? if secure { 443 } else { 80 }
+    let authority = url.host.clone()
+    if url.port is .Some(p) { authority.push(":$p") }
+    let resource: str = if url.path.is_empty() { "/" } else { url.path.clone() }
+    if url.query is .Some(q) {
+        resource.push("?")
+        resource.push(q)
+    }
+    Target { secure, host, port, authority, resource }
+}
+
+/// Every address of `host`, alternating between IPv6 and IPv4 in the resolver's order.
+priv fn resolve(host: str, port: u16) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    if (try std.sys.SocketAddr.parse_ip(host, port)) is .Ok(addr) { return [addr] }
+    let names = try { std.sys.Dns.resolve(host)? } catch {
+        e => fail .Resolve { host: host.clone(), cause: e },
+    }
+    let all: Vec<std.sys.SocketAddr> = []
+    for name in names {
+        if (try std.sys.SocketAddr.parse_ip(name, port)) is .Ok(addr) { all.push(addr) }
+    }
+    if all.is_empty() { fail .NoAddress { host: host.clone() } }
+    let first_is_v6 = all[0].is_v6()
+    let first: Vec<std.sys.SocketAddr> = []
+    let other: Vec<std.sys.SocketAddr> = []
+    for addr in all {
+        if addr.is_v6() == first_is_v6 { first.push(addr) } else { other.push(addr) }
+    }
+    let out: Vec<std.sys.SocketAddr> = Vec.with_capacity(all.len())
+    for i in 0..all.len() {
+        if i < first.len() { out.push(first[i]) }
+        if i < other.len() { out.push(other[i]) }
+    }
+    out
+}
+
+/// One TCP connection being established.
+priv linear struct Attempt {
+    priv fd: std.os.Fd,
+    priv src: std.sync.WaitSource,
+}
+
+priv fn abandon(move attempt: Attempt, mut slot: std.sync.IoSlot) needs { std.sys.Net, std.sys.Poll } {
+    let Attempt { fd, src } = move attempt
+    match try unwatch(mut slot, src) {
+        // Closing the descriptor next deregisters it either way.
+        .Ok(_) | .Err(_) => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+priv fn abandon_all(move attempts: Vec<Attempt>, mut slot: std.sync.IoSlot) needs { std.sys.Net, std.sys.Poll } {
+    attempts.drain_with { move attempt => abandon(move attempt, mut slot) }
+}
+
+/// Connects to the first address that answers, starting a further attempt whenever the previous
+/// one fails or is slow. The socket is non-blocking. `addrs` is not empty.
+priv fn connect_any(addrs: Vec<std.sys.SocketAddr>, mut slot: std.sync.IoSlot, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let attempts: Vec<Attempt> = Vec.new_linear()
+    let result: Result<std.os.Fd, Error> = try race_addresses(addrs, mut attempts, mut slot, deadline)
+    abandon_all(move attempts, mut slot)
+    result?
+}
+
+priv fn race_addresses(addrs: Vec<std.sys.SocketAddr>, mut attempts: Vec<Attempt>, mut slot: std.sync.IoSlot, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let next: u64 = 0
+    let next_at: u64 = 0
+    let last: Option<Error> = .None
+    loop {
+        let now = std.sync.wait_clock_ns()
+        if past(deadline) { fail .Timeout }
+        if next < addrs.len() && (attempts.len() == 0 || now >= next_at) {
+            let addr = addrs[next]
+            next += 1
+            next_at = now.saturating_add(ATTEMPT_DELAY_NS)
+            match move try std.sys.Net.connect_start(addr) {
+                .Ok(started) => match move started {
+                    .Connected { fd } => return fd,
+                    .InProgress { fd } => {
+                        match move try watch_fd(fd.borrow(), mut slot, std.sys.Interest.of(.Writable)) {
+                            .Ok(src) => attempts.push_linear(Attempt { fd, src }),
+                            .Err(e) => {
+                                std.sys.Net.close_quiet(move fd)
+                                fail e
+                            }
+                        }
+                    }
+                },
+                .Err(e) => {
+                    last = .Some(io_error(e))
+                    next_at = now
+                }
+            }
+            continue
+        }
+        if attempts.len() == 0 { fail last ?? .Closed }
+        let sources: Vec<std.sync.WaitSource> = Vec.with_capacity(attempts.len())
+        for i in 0..attempts.len() {
+            sources.push(attempts[i].src)
+        }
+        let until: Option<u64> = if next < addrs.len() && next_at < (deadline ?? std.u64.MAX) { .Some(next_at) } else { deadline }
+        if wait_sources(mut slot, sources.view_of(), until)? is .Some(i) {
+            let Attempt { fd, src } = try { attempts.swap_remove(i.to_u64())? } catch {
+                std.NotFound {} => fail .Closed,
+            }
+            let removed: Result<(), Error> = try unwatch(mut slot, src)
+            match move try std.sys.Net.connect_finish(fd) {
+                .Ok(_) => {
+                    if removed is .Err(e) {
+                        std.sys.Net.close_quiet(move fd)
+                        fail e
+                    }
+                    return fd
+                }
+                .Err(e) => {
+                    std.sys.Net.close_quiet(move fd)
+                    last = .Some(io_error(e))
+                    next_at = 0
+                }
+            }
+        }
+    }
+}
+
+/// A TCP stream to the target, directly or through the proxy.
+priv fn open_stream(target: Target, proxy: Option<std.sys.SocketAddr>, mut slot: std.sync.IoSlot, deadline: Option<u64>) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Dns } fails { Error } {
+    let .Some(addr) = proxy else {
+        return connect_any(resolve(target.host, target.port)?, mut slot, deadline)?
+    }
+    let fd = connect_any([addr], mut slot, deadline)?
+    match move try socks_connect(fd, mut slot, target.host, target.port, deadline) {
+        .Ok(_) => fd,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail e
+        }
+    }
+}
+
+priv fn random_seed() -> [u8; 32] needs { std.sys.Random } fails { Error } {
+    let bytes = random_bytes(32)?
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        seed[i] = bytes[i]
+    }
+    std.crypto.Wipe.wipe_in_place(mut bytes)
+    seed
+}
+
+/// Steps a TLS 1.3 handshake to completion, consuming the socket either way. A TLS failure is
+/// answered as a value so a client can look at it.
+priv fn finish_tls(move start: tls.io.Handshake, mut slot: std.sync.IoSlot, deadline: Option<u64>) -> Result<tls.io.Stream, tls.Error> needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    loop (hs: tls.io.Handshake = start) {
+        let step: Result<tls.io.Drive, tls.Error> = try hs.advance()
+        let drive = match move step {
+            .Ok(d) => d,
+            .Err(e) => break .Err(e),
+        }
+        match move drive {
+            .Open { stream } => break .Ok(stream),
+            .Waiting { hs: waiting } => {
+                let interest = std.sys.Interest.of(if waiting.wants_write() { std.sys.InterestFlag.Writable } else { std.sys.InterestFlag.Readable })
+                if (move try await_fd(mut slot, waiting.borrow_fd(), interest, deadline)) is .Err(e) {
+                    waiting.close()
+                    fail e
+                }
+                continue(waiting)
+            }
+        }
+    }
+}
+
+priv fn server_name(host: str) -> tls.ServerName fails { Error } {
+    try { tls.ServerName.parse(host)? } catch {
+        tls.BadServerName { .. } => fail .InvalidServerName { host: host.clone() },
+    }
+}
+
+/// A TLS 1.3 client handshake for `name`, verified against `roots`.
+priv fn tls_handshake(move name: tls.ServerName, roots: Roots, move fd: std.os.Fd, seed: [u8; 32])
+    -> tls.io.Handshake needs { std.sys.Clock } {
+    let client = tls.Client.from_shared(move name, std.sync.Shared.share<tls.TrustStore>(roots.store), [], [])
+    let hs = tls.io.Handshake.from_client_manual(client, move fd, seed, std.sys.Clock.wall())
+    client.close()
+    hs
+}
+
+priv fn connect_tls12(move name: tls.ServerName, roots: Roots, move fd: std.os.Fd, deadline: Option<u64>) -> tls12.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let left: Option<std.time.Duration> = match deadline {
+        .Some(at) => .Some(std.time.Duration { ns: std.num.min(at.saturating_sub(std.sync.wait_clock_ns()), std.i64.MAX.to_u64()).to_i64() }),
+        .None => .None,
+    }
+    // The callback that lends the store cannot move captured values, only take them out.
+    let lent: Option<(std.os.Fd, tls.ServerName)> = .Some((fd, name))
+    let connected: Option<Result<tls12.Stream, tls12.Error>> = std.sync.Shared.with(roots.store) { store =>
+        match move std.mem.replace(mut lent, .None) {
+            .Some((socket, server)) => .Some(try tls12.connect(move socket, move server, store, timeout: left)),
+            .None => .None,
+        }
+    }
+    if move lent is .Some((unused, _)) { std.sys.Net.close_quiet(move unused) }
+    let .Some(result) = connected else { fail .Closed }
+    match move result {
+        .Ok(stream) => stream,
+        .Err(e) => fail tls12_error(e),
+    }
+}
+
+/// The transport to the target: TCP, plus TLS for `wss://`. A server that refuses TLS 1.3 is
+/// dialed again for TLS 1.2.
+priv fn open_link(target: Target, proxy: Option<std.sys.SocketAddr>, roots: Roots, mut slot: std.sync.IoSlot, deadline: Option<u64>) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random } fails { Error } {
+    if !target.secure {
+        return .Plain { fd: open_stream(target, proxy, mut slot, deadline)? }
+    }
+    let name = server_name(target.host)?
+    let server = "${target.host}:${target.port}"
+    let known = speaks_tls12(roots, server)
+    if !known {
+        let seed = random_seed()?
+        let fd = open_stream(target, proxy, mut slot, deadline)?
+        let hs = tls_handshake(name.clone(), roots, move fd, seed)
+        std.mem.volatile_zero(mut seed)
+        match move finish_tls(move hs, mut slot, deadline)? {
+            .Ok(stream) => return .Tls { stream },
+            .Err(e) => if !tls12.is_version_refusal(e) { fail tls_error(e) },
+        }
+    }
+    let fd = open_stream(target, proxy, mut slot, deadline)?
+    match move try connect_tls12(move name, roots, move fd, deadline) {
+        .Ok(stream) => {
+            remember_version(roots, server, true)
+            .Tls12 { stream }
+        }
+        .Err(e) => {
+            // The server may have changed: the next attempt starts with TLS 1.3 again.
+            if known { remember_version(roots, server, false) }
+            fail e
+        }
+    }
+}
+
+priv fn write_all(mut link: Link, mut slot: std.sync.IoSlot, mut data: std.bytes.Bytes, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let at: u64 = 0
+    loop {
+        if link_write(mut link, mut data, mut at)? { return }
+        await_writable(link, mut slot, deadline)?
+    }
+}
+
+/// Reads up to the end of an HTTP head and answers its length. Bytes beyond it stay in `into`.
+priv fn read_head(mut link: Link, mut slot: std.sync.IoSlot, mut into: std.bytes.Bytes, deadline: Option<u64>) -> u64 needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let scanned: u64 = 0
+    loop {
+        if head_end(into.view_of(), scanned) is .Some(end) { return end }
+        if into.len() > MAX_HEAD { fail .HeadTooLarge }
+        if past(deadline) { fail .Timeout }
+        scanned = if into.len() > 3 { into.len() - 3 } else { 0 }
+        match link_read(mut link, mut into)? {
+            .Data => (),
+            .Eof => fail .ClosedInHandshake,
+            .Blocked => {
+                let src = link_watch(link, mut slot, link_pending(link))?
+                let ready: Result<Option<u32>, Error> = try wait_sources(mut slot, [src], deadline)
+                unwatch(mut slot, src)?
+                if (ready?) is .None { fail .Timeout }
+            }
+        }
+    }
+}
+
+/// Performs the client side of the upgrade and returns the bytes the server sent after it.
+priv fn client_handshake(mut link: Link, mut slot: std.sync.IoSlot, target: Target, headers: [(str, str)], deadline: Option<u64>) -> std.bytes.Bytes
+    needs { std.sys.Net, std.sys.Poll, std.sys.Random } fails { Error } {
+    let key = std.enc.base64_str(random_bytes(16)?.view_of(), std.enc.Base64.Standard)
+    let request = build_request(target.authority, target.resource, key, headers)?
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(request.bytes.view_of())
+    write_all(mut link, mut slot, mut out, deadline)?
+    let input = std.bytes.Bytes.new()
+    let end = read_head(mut link, mut slot, mut input, deadline)?
+    check_response(input.view_of()[..end], request)?
+    input.consume(end)
+    input
+}
+
+/// Performs the server side of the upgrade.
+priv fn server_handshake(mut link: Link, mut slot: std.sync.IoSlot, deadline: Option<u64>) needs { std.sys.Net, std.sys.Poll } fails { Error } {
+    let input = std.bytes.Bytes.new()
+    let end = read_head(mut link, mut slot, mut input, deadline)?
+    let response = server_response(input.view_of()[..end])?
+    if input.len() > end { fail .EarlyData }
+    let out = std.bytes.Bytes.new()
+    out.push_str(response)
+    write_all(mut link, mut slot, mut out, deadline)?
+}

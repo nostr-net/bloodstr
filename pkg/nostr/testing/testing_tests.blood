@@ -1,0 +1,61 @@
+/// The checks over the in-memory layers of `nostr`.
+namespace nostr.testing
+
+test "Store.Memory: storage" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_storage()? } }
+}
+
+test "Store.Memory: replacement" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_replacement()? } }
+}
+
+test "Store.Memory: deletion" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_deletion()? } }
+}
+
+test "Store.Memory: fixtures" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_fixtures()? } }
+}
+
+test "Store.Memory: delete and clear" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_delete_and_clear()? } }
+}
+
+test "Store.Memory: expiration" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { nostr.Store.Memory } { check_expiration()? } }
+}
+
+test "Store.Memory: repeated filter values" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_repeated_values()? } }
+}
+
+test "Store.Memory: many authors and kinds" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_wide_filter()? } }
+}
+
+test "Store.Memory: search" {
+    provide { std.sys.Host } { provide { nostr.Store.Memory } { check_search()? } }
+}
+
+test "Store.Memory: requests to vanish" {
+    provide { std.sys.Host } {
+        let url = nostr.RelayUrl.parse("wss://nostr.example.com")?
+        provide { nostr.Store.MemoryWith(nostr.Store.Config { relay_url: .Some(url.clone()) }) } { check_vanish(url)? }
+    }
+}
+
+test "Store.Memory: concurrent saves" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { nostr.Store.Memory } { check_concurrent_store()? } }
+}
+
+test "Outbox.Memory: lists, hints and selections" {
+    provide { std.sys.Host } { provide { nostr.Outbox.Memory } { check_outbox()? } }
+}
+
+test "Outbox.Memory: staleness" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live } { provide { nostr.Outbox.Memory } { check_staleness()? } }
+}
+
+test "Outbox.Memory: concurrent learning" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { nostr.Outbox.Memory } { check_concurrent_outbox()? } }
+}

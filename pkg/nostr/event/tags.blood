@@ -1,0 +1,306 @@
+namespace nostr
+
+/// The tags of an event: every field's text back to back, plus where fields and tags end.
+@derive(Eq, Hash)
+pub struct Tags {
+    priv fields: Tag.Writer
+    /// For each tag, how many fields the list has up to its end.
+    priv rows: Vec<u32>
+}
+
+/// The fields of the tags, appended one by one by a [[ToTag]].
+@derive(Eq, Hash)
+pub struct Tag.Writer {
+    priv text: str
+    /// The end of every field in `text`.
+    priv ends: Vec<u32>
+}
+
+/// A typed tag, as the NIP modules define them.
+pub trait ToTag {
+    /// Appends the fields of one tag, its name first.
+    fn write_tag(x: Self, mut w: Tag.Writer)
+}
+
+/// Appends one field.
+pub fn Tag.Writer.push(mut w: Tag.Writer, field: str) {
+    w.text.push(field)
+    w.ends.push(w.text.len().to_u32())
+}
+
+/// Appends one field holding `bytes` as lowercase hex.
+pub fn Tag.Writer.push_hex(mut w: Tag.Writer, bytes: [u8]) {
+    std.enc.push_hex(mut w.text, bytes, bytes.len())
+    w.ends.push(w.text.len().to_u32())
+}
+
+/// Appends one field holding `value` in decimal.
+pub fn Tag.Writer.push_u64(mut w: Tag.Writer, value: u64) {
+    w.text.push_u64(value)
+    w.ends.push(w.text.len().to_u32())
+}
+
+/// Drops the fields after the first `count`.
+priv fn truncate_fields(mut w: Tag.Writer, count: u64) {
+    w.ends.truncate(count)
+    let kept: view str = w.text[..if count == 0 { 0 } else { w.ends[count - 1].to_u64() }]
+    let text = kept.to_owned()
+    w.text = move text
+}
+
+priv fn tag_writer(move text: str, move ends: Vec<u32>) -> Tag.Writer { Tag.Writer { text, ends } }
+
+pub fn Tags.new() -> Tags { Tags { fields: tag_writer("", []), rows: [] } }
+
+/// Tags given field by field: `Tags.from_rows([["t", "blood"]])`.
+pub fn Tags.from_rows(rows: [Vec<str>]) -> Tags fails { Error } {
+    let fields: u64 = 0
+    let length: u64 = 0
+    for row in rows {
+        if row.is_empty() { fail .EmptyTag }
+        fields += row.len()
+        for field in row { length += field.len() }
+    }
+    let text = str.with_capacity(length)
+    let tags = Tags { fields: tag_writer(move text, Vec.with_capacity(fields)), rows: Vec.with_capacity(rows.len()) }
+    for row in rows {
+        for field in row { tags.fields.push(field) }
+        end_row(mut tags)
+    }
+    tags
+}
+
+/// Closes the tag whose fields were written; without any, there is none.
+priv fn end_row(mut t: Tags) {
+    let end = field_count(t.fields)
+    let start = if t.rows.is_empty() { 0 } else { t.rows[t.rows.len() - 1] }
+    if end != start { t.rows.push(end) }
+}
+
+priv fn field_count(w: Tag.Writer) -> u32 { w.ends.len().to_u32() }
+
+/// Appends a typed tag; one that writes no field adds nothing.
+pub fn Tags.push<T: ToTag>(mut t: Tags, tag: T) {
+    ToTag.write_tag(tag, mut t.fields)
+    end_row(mut t)
+}
+
+/// Appends a tag given field by field; no fields add nothing.
+pub fn Tags.push_row(mut t: Tags, fields: [view str]) {
+    for field in fields { t.fields.push(field) }
+    end_row(mut t)
+}
+
+/// Removes the last tag, if any.
+pub fn Tags.pop(mut t: Tags) {
+    if t.rows.is_empty() { return }
+    t.rows.truncate(t.rows.len() - 1)
+    truncate_fields(mut t.fields, if t.rows.is_empty() { 0 } else { t.rows[t.rows.len() - 1].to_u64() })
+}
+
+/// Removes every tag and keeps the capacity.
+pub fn Tags.clear(mut t: Tags) {
+    t.rows.clear()
+    truncate_fields(mut t.fields, 0)
+}
+
+@inline
+pub fn Tags.len(t: Tags) -> u64 { t.rows.len() }
+pub fn Tags.is_empty(t: Tags) -> bool { t.rows.is_empty() }
+
+/// The tag at `index`; traps past the end.
+@inline
+pub fn Tags.at(t: Tags, index: u64) -> Tag from { t } {
+    let first: u64 = if index == 0 { 0 } else { t.rows[index - 1].to_u64() }
+    row(t.fields, first, t.rows[index].to_u64())
+}
+
+pub fn Tags.get(t: Tags, index: u64) -> Option<Tag> from { t } { if index < t.len() { .Some(t.at(index)) } else { .None } }
+
+/// The first tag named `name`.
+pub fn Tags.find(t: Tags, name: str) -> Option<Tag> from { t } {
+    for i in 0..t.len() { if t.at(i).name() == name { return .Some(t.at(i)) } }
+    .None
+}
+
+/// The first value of the first tag named `name`.
+pub fn Tags.value(t: Tags, name: str) -> Option<view str> from { t } {
+    for i in 0..t.len() { if t.at(i).name() == name { return t.at(i).value() } }
+    .None
+}
+
+/// The value of the first `d` tag.
+pub fn Tags.identifier(t: Tags) -> Option<view str> from { t } { t.value("d") }
+
+/// The time of the first `expiration` tag, if it holds one (NIP-40).
+pub fn Tags.expiration(t: Tags) -> Option<Timestamp> {
+    let value = t.value("expiration")?
+    (try Timestamp.parse(value)).ok()
+}
+
+/// The valid public keys of the `p` tags.
+pub fn Tags.public_keys(t: Tags) -> Vec<PublicKey> {
+    let out: Vec<PublicKey> = []
+    for i in 0..t.len() {
+        let tag = t.at(i)
+        if tag.name() != "p" { continue }
+        if (try PublicKey.from_hex(tag.value() ?? "")) is .Ok(key) { out.push(key) }
+    }
+    out
+}
+
+/// The valid event IDs of the `e` tags.
+pub fn Tags.event_ids(t: Tags) -> Vec<EventId> {
+    let out: Vec<EventId> = []
+    for i in 0..t.len() {
+        let tag = t.at(i)
+        if tag.name() != "e" { continue }
+        if (try EventId.from_hex(tag.value() ?? "")) is .Ok(id) { out.push(id) }
+    }
+    out
+}
+
+/// The valid addresses of the `a` tags.
+pub fn Tags.addresses(t: Tags) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for i in 0..t.len() {
+        let tag = t.at(i)
+        if tag.name() != "a" { continue }
+        let value = (tag.value() ?? "").to_owned()
+        let parsed = try Address.parse(value)
+        if move parsed is .Ok(address) { out.push(address) }
+    }
+    out
+}
+
+/// The values of the `t` tags.
+pub fn Tags.hashtags(t: Tags) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..t.len() {
+        let tag = t.at(i)
+        if tag.name() != "t" { continue }
+        if tag.value() is .Some(value) { out.push(value.to_owned()) }
+    }
+    out
+}
+
+/// About how many bytes the JSON of the list takes.
+priv fn tags_size_hint(t: Tags) -> u64 { t.fields.text.len() + (t.fields.ends.len() + t.rows.len()) * 3 }
+
+/// The length of the list's JSON: escapes are per byte, so the text of all fields is measured
+/// at once, with two quotes and a comma or bracket added per field and two more per tag.
+priv fn tags_json_len(t: Tags) -> u64 {
+    let rows = t.rows.len()
+    if rows == 0 { return 2 }
+    std.json.str_encoded_len(t.fields.text) + 3 * t.fields.ends.len() + 2 * rows - 1
+}
+
+impl Default for Tags { fn default() -> Tags { Tags.new() } }
+impl Show for Tags { fn show(x: Tags, mut s: str) { s.push(std.json.encode(x)) } }
+
+impl std.Json for Tags {
+    fn to_json(x: Tags, mut out: [u8], mut at: u64) {
+        put_bytes(mut out, mut at, b"[")
+        for i in 0..x.len() {
+            if i > 0 { put_bytes(mut out, mut at, b",") }
+            put_tag(x.at(i), mut out, mut at)
+        }
+        put_bytes(mut out, mut at, b"]")
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Tags fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Tags fails { std.json.Bad } {
+        let body = bytes[at..]
+        let p = json_pull(body)
+        let tags = read_tags(mut p, body)?
+        at += p.offset()
+        tags
+    }
+    fn absent() -> Tags fails { std.json.Bad } { fail json_missing("tags") }
+}
+
+/// How many tags and fields a tags array holds, and at most how many bytes of text. Only
+/// meaningful for well-formed input; it sizes the blocks of [[Tags]] in advance.
+priv fn measure_tags(bytes: [u8]) -> (u64, u64, u64) {
+    let end = bytes.len()
+    let at = std.json.skip_ws(bytes, 0)
+    let depth: u64 = 0
+    let tags: u64 = 0
+    let fields: u64 = 0
+    let text: u64 = 0
+    while at < end {
+        let c = bytes[at]
+        if c == '"' {
+            let close = string_end(bytes, at + 1)
+            if depth == 2 {
+                fields += 1
+                text += close - at - 1
+            }
+            at = close
+        } else if c == '[' {
+            depth += 1
+            if depth == 2 { tags += 1 }
+        } else if c == ']' {
+            if depth <= 1 { break }
+            depth -= 1
+        }
+        if depth == 0 { break }
+        at += 1
+    }
+    (tags, fields, text)
+}
+
+/// The position of the quote closing the string whose text starts at `from`, or the end.
+priv fn string_end(bytes: [u8], from: u64) -> u64 {
+    let at = from
+    loop {
+        let quote = bytes.find_byte(at, bytes.len(), '"')
+        if quote == bytes.len() { break quote }
+        let slashes: u64 = 0
+        while quote - slashes > from && bytes[quote - slashes - 1] == '\\' { slashes += 1 }
+        if slashes % 2 == 0 { break quote }
+        at = quote + 1
+    }
+}
+
+/// Reads the tags array that starts at the position of `pull` in `bytes`.
+priv fn read_tags(mut pull: std.json.Pull, bytes: [u8]) -> Tags fails { std.json.Bad } {
+    let (tags, fields, length) = measure_tags(bytes[pull.offset()..])
+    let text = std.bytes.Bytes.with_capacity(length)
+    let ends: Vec<u32> = Vec.with_capacity(fields)
+    let rows: Vec<u32> = Vec.with_capacity(tags)
+    let scratch = std.bytes.Bytes.new()
+    pull.enter_array()?
+    while pull.next_elem_kind()? is .Some(_) {
+        let before = ends.len()
+        pull.enter_array()?
+        while pull.next_elem_kind()? is .Some(_) {
+            scratch.clear()
+            text.push_bytes(pull.read_str_bytes(mut scratch)?)
+            ends.push(text.len().to_u32())
+        }
+        if ends.len() == before { fail json_expected(pull.offset(), "a tag with at least one field") }
+        rows.push(ends.len().to_u32())
+    }
+    // The strings were validated one by one.
+    let text = text.into_str() catch { std.Malformed { at } => fail json_expected(at, "UTF-8 text") }
+    Tags { fields: tag_writer(move text, move ends), rows: move rows }
+}
+
+impl ToTag for PublicKey {
+    fn write_tag(x: PublicKey, mut w: Tag.Writer) {
+        w.push("p")
+        w.push_hex(x.bytes)
+    }
+}
+impl ToTag for EventId {
+    fn write_tag(x: EventId, mut w: Tag.Writer) {
+        w.push("e")
+        w.push_hex(x.bytes)
+    }
+}
+impl ToTag for Address {
+    fn write_tag(x: Address, mut w: Tag.Writer) {
+        w.push("a")
+        w.push("$x")
+    }
+}

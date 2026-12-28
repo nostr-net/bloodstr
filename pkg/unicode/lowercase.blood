@@ -1,0 +1,65 @@
+// The full lowercase mapping of Unicode §3.13 without language tailoring: the one-to-one mapping
+// plus the two rules of SpecialCasing.txt that hold in every language.
+
+namespace unicode
+
+/// The lowercase form of `s`: unlike `std.text.lower`, `İ` keeps its dot and a capital sigma at
+/// the end of a word becomes `ς`.
+pub fn lowercase(s: str) -> str {
+    let out = std.text.with_capacity(s.len())
+    let at: u64 = 0
+    while at < s.len() {
+        let byte = s.byte(at)
+        if byte < 128 {
+            out.push_byte(std.text.ascii_lower(byte) & 127)
+            at += 1
+            continue
+        }
+        let next = std.text.decode_char(s, at)
+        if next.c == 0x130 {
+            out.push("i\u{307}")
+        } else if next.c == 0x3a3 {
+            out.push(if ends_word(s, at, at + next.len) { "ς" } else { "σ" })
+        } else {
+            std.text.push_char(mut out, std.text.lower_char(next.c))
+        }
+        at += next.len
+    }
+    out
+}
+
+/// Whether the letter at `from..to` follows a cased letter and none follows it, looking past
+/// case-ignorable characters (`Final_Sigma`).
+priv fn ends_word(s: str, from: u64, to: u64) -> bool {
+    let before = from
+    let after_cased = false
+    while before > 0 {
+        before = s.floor_char_boundary(before - 1)
+        let c = std.text.decode_char(s, before).c
+        if in_ranges(CASE_IGNORABLE, c) { continue }
+        after_cased = in_ranges(CASED, c)
+        break
+    }
+    if !after_cased { return false }
+    let at = to
+    while at < s.len() {
+        let next = std.text.decode_char(s, at)
+        if !in_ranges(CASE_IGNORABLE, next.c) { return !in_ranges(CASED, next.c) }
+        at += next.len
+    }
+    true
+}
+
+/// Whether `c` is in one of the sorted ranges, each `first << 11 | (length - 1)`.
+priv fn in_ranges(ranges: [u32], c: u32) -> bool {
+    let key = (c << 11) | 2047
+    let low: u64 = 0
+    let high = ranges.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if ranges[mid] <= key { low = mid + 1 } else { high = mid }
+    }
+    if low == 0 { return false }
+    let range = ranges[low - 1]
+    c - (range >> 11) <= (range & 2047)
+}

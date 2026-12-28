@@ -1,0 +1,79 @@
+namespace nostr.nip18
+
+priv fn parsed(fields: [view str]) -> Quote fails { nostr.Error } { Quote.parse(nostr.internal.row(fields).at(0))? }
+
+test "a q tag cites an event" {
+    let fields: [view str; 4] = ["q", nostr.internal.ZERO, nostr.internal.RELAY, nostr.internal.BOB]
+    let quote: Quote = .Event(nostr.nip19.Event {
+        id: nostr.EventId.from_hex(nostr.internal.ZERO)?,
+        author: .Some(nostr.PublicKey.from_hex(nostr.internal.BOB)?),
+        relays: [nostr.RelayUrl.parse(nostr.internal.RELAY)?],
+    })
+    assert parsed(fields)? == quote
+    assert nostr.internal.writes(quote, fields)
+}
+
+test "a q tag cites an address" {
+    let address = nostr.Address { kind: .LongFormTextNote, pubkey: nostr.PublicKey.from_hex(nostr.internal.BOB)?, identifier: "article" }
+    let text = "$address"
+    let quote: Quote = .Address(nostr.nip19.Address { address, relays: [nostr.RelayUrl.parse(nostr.internal.RELAY)?] })
+    assert parsed(["q", text, nostr.internal.RELAY])? == quote
+    assert nostr.internal.writes(quote, ["q", text, nostr.internal.RELAY])
+}
+
+priv fn event(kind: nostr.Kind, tags: nostr.Tags, content: str) -> nostr.Event {
+    nostr.internal.event_of(nostr.Draft { kind, tags: tags.clone(), content: content.clone() })
+}
+
+test "a repost of a text note embeds it and names it and its author" {
+    let note = event(.TextNote, nostr.Tags.new(), "hello")
+    let relay = nostr.RelayUrl.parse(nostr.internal.RELAY)?
+    let draft = repost(note, .Some(relay))
+    assert draft.kind == nostr.Kind.Repost
+    assert draft.content == std.json.encode(note)
+    assert draft.tags == nostr.Tags.from_rows([["e", note.id.to_hex(), nostr.internal.RELAY.clone()], ["p", nostr.internal.ALICE.clone()]])?
+}
+
+test "a generic repost of a replaceable event has its address and kind" {
+    let mutes = event(.MuteList, nostr.Tags.new(), "")
+    let draft = repost(mutes)
+    assert draft.kind == nostr.Kind.GenericRepost
+    assert draft.tags == nostr.Tags.from_rows([["a", "10000:${nostr.internal.ALICE}:"], ["e", mutes.id.to_hex()], ["p", nostr.internal.ALICE.clone()], ["k", "10000"]])?
+}
+
+test "a generic repost of an addressable event names its identifier" {
+    let set = event(.FollowSet, nostr.internal.row(["d", "lorem"]), "")
+    let draft = repost(set)
+    assert draft.tags == nostr.Tags.from_rows([["a", "30000:${nostr.internal.ALICE}:lorem"], ["e", set.id.to_hex()], ["p", nostr.internal.ALICE.clone()], ["k", "30000"]])?
+}
+
+test "a repost of a protected event does not embed it" {
+    let protected = event(.TextNote, nostr.internal.row(["-"]), "protected")
+    let draft = repost(protected)
+    assert draft.content.is_empty()
+    assert Repost.parse(nostr.internal.event_of(draft))?.embedded.is_none()
+}
+
+test "a repost whose content is no event is refused" {
+    let broken = event(.Repost, nostr.internal.row(["e", nostr.internal.ZERO]), "hello")
+    let read: Option<Repost> = try Repost.parse(broken)
+    assert read.is_none()
+}
+
+test "every repost reads back" {
+    verify.property(name: "nip18_round_trip") { mut t =>
+        let kind: nostr.Kind = match t.pick(3) { 0 => .TextNote, 1 => .LongFormTextNote, _ => .Poll }
+        let tags = nostr.Tags.new()
+        if kind == .LongFormTextNote { tags.push_row(["d", "a"]) }
+        if t.bool() { tags.push_row(["-"]) }
+        let original = event(kind, tags, t.utf8(16))
+        let relay = nostr.internal.draw_relay(mut t)
+        let back: Option<Repost> = try Repost.parse(nostr.internal.event_of(repost(original, relay)))
+        let .Some(read) = move back else { return false }
+        let relays: Vec<nostr.RelayUrl> = []
+        if relay is .Some(hint) { relays.push(hint.clone()) }
+        let target = nostr.nip19.Event { id: original.id, author: .Some(original.pubkey), kind: .Some(kind), relays }
+        let embedded = if original.is_protected() { read.embedded.is_none() } else { read.embedded is .Some(inner) && inner == original }
+        read.event == target && embedded && read.address.is_some() == (kind == .LongFormTextNote)
+    }
+}

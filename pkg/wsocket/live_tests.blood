@@ -1,0 +1,49 @@
+/// The few checks that need the host's sockets and certificate store.
+namespace wsocket;
+
+/// An echo, a `wss://` one too, and a close over loopback TCP.
+priv fn live_session(ports: std.sync.Channel<u16>, scheme: str, roots: Roots)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, std.sys.Random, std.test.Asserts } {
+    match move dial_with(url_of(scheme, port_from(ports)), roots) {
+        .Err(e) => std.test.fail_msg("$e"),
+        .Ok(c) => {
+            assert send_one(mut c, .Text("hello"))
+            assert read_one(mut c) == "text hello"
+            // Larger than the socket buffers.
+            let big: Vec<u8> = Vec.filled(4_000_000, 42)
+            assert send_one(mut c, .Binary(big.clone()))
+            assert (try c.recv(soon())) is .Ok(.Binary(got)) && got == big
+            c.close(.Some(CloseFrame { code: 1001, reason: "away" }))
+        }
+    }
+}
+
+@tag("live")
+test "ws and wss connections over loopback TCP" {
+    provide { std.tasks.PoolTasks, std.sys.Host } {
+        let roots = trust(test_ca()?)?
+        defer roots.release()
+        let ports: std.sync.Channel<u16> = std.sync.Channel.new(1)
+        defer ports.release()
+        scope {
+            let server = fork { serve_echo(ports) }
+            live_session(ports, "ws", roots)
+            assert server.join_ok() == "connection closed"
+        }
+        scope {
+            let server = fork { serve_tls_echo(ports) }
+            live_session(ports, "wss", roots)
+            assert server.join_ok() == "connection closed"
+        }
+    }
+}
+
+@tag("live")
+test "system roots load once and are shared" {
+    provide { std.sys.Host } {
+        let roots = Roots.system()?
+        let again = roots.share()
+        roots.release()
+        again.release()
+    }
+}

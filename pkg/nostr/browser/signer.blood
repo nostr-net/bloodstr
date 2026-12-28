@@ -1,0 +1,93 @@
+/// The browser extension as the ambient `nostr.Signer` (NIP-07).
+namespace nostr.browser
+
+/// What `glue.js` answers, see [[Window]].
+@derive(std.Json)
+priv struct Reply {
+    @std.Json(default)
+    result: Option<std.json.Value>
+    @std.Json(default)
+    missing: Option<str>
+    @std.Json(default)
+    error: Option<str>
+}
+
+priv fn ask_window(method: str, args: str) -> Reply needs { Window } fails { nostr.Signer.Error } {
+    let text = Window.call("{\"method\":\"$method\",\"args\":[$args]}")
+    std.json.decode<Reply>(text) catch { std.json.Bad { .. } => fail nostr.Signer.Error.BadResponse }
+}
+
+/// Whether the page has a `window.nostr`.
+pub fn is_available() -> bool needs { Window } {
+    match (try ask_window("", "")) {
+        .Ok(reply) => reply.missing.is_none() && reply.error.is_none()
+        .Err(_) => false
+    }
+}
+
+/// What a function of the extension resolved to.
+priv fn result_of(move reply: Reply) -> std.json.Value fails { nostr.Signer.Error } {
+    if reply.missing is .Some(path) { fail .Unavailable { reason: "the page has no window.nostr function $path" } }
+    if reply.error is .Some(reason) { fail .Rejected { reason: reason.clone() } }
+    reply.result.clone() ?? .Null
+}
+
+priv fn text_of(move value: std.json.Value) -> str fails { nostr.Signer.Error } {
+    match move value {
+        .Str { value: text } => text
+        _ => fail .BadResponse
+    }
+}
+
+priv fn account_of(account: std.sync.Mutex<Option<nostr.PublicKey>>) -> nostr.PublicKey
+    needs { Window } fails { nostr.Signer.Error } {
+    if account.with({ a => a }) is .Some(known) { return known }
+    let hex = text_of(result_of(ask_window("getPublicKey", "")?)?)?
+    let asked = nostr.PublicKey.from_hex(hex) catch { _ => fail nostr.Signer.Error.BadResponse }
+    account.with { mut a =>
+        if a.is_none() { a = .Some(asked) }
+        a ?? asked
+    }
+}
+
+/// `window.nostr.nip04` and `.nip44`, which an extension may not have.
+priv fn cipher_call(cipher: nostr.Cipher, operation: str, peer: nostr.PublicKey, text: str) -> str
+    needs { Window } fails { nostr.Signer.Error } {
+    let name: str = match cipher { .Nip04 => "nip04", .Nip44 => "nip44" }
+    let reply = ask_window("$name.$operation", "\"$peer\",${std.json.encode(text)}")?
+    if reply.missing.is_some() { fail .Unsupported { cipher } }
+    text_of(result_of(move reply)?)?
+}
+
+/// An account switched in the extension is noticed when it signs, not by `encrypt` or `decrypt`.
+///
+/// Signs and encrypts with the extension of the page, which asks its user as it sees fit:
+/// `provide { nostr.browser.Window.Page, nostr.browser.Signer } { .. }`.
+pub layer Signer: nostr.Signer needs { Window, std.sys.Clock } {
+    /// The account the extension first reported; signatures of any other are refused.
+    let account: std.sync.Mutex<Option<nostr.PublicKey>> = std.sync.Mutex.new(.None)
+
+    fn public_key() -> nostr.PublicKey fails { nostr.Signer.Error } { account_of(account)? }
+
+    fn sign(move draft: nostr.Draft) -> nostr.Event fails { nostr.Signer.Error } {
+        let created_at = draft.created_at ?? nostr.Timestamp.now()
+        let wanted = nostr.Draft { created_at: .Some(created_at), ..move draft }
+        let user = account_of(account)?
+        let value = result_of(ask_window("signEvent", std.json.encode(wanted))?)?
+        let event: nostr.Event = std.json.decode<nostr.Event>(std.json.Value.encode(value)) catch { std.json.Bad { .. } => fail .BadResponse }
+        // What comes back has to be what was asked for, validly signed.
+        if event.pubkey != user || event.kind != wanted.kind || event.content != wanted.content || event.tags != wanted.tags || event.created_at != created_at {
+            fail .BadResponse
+        }
+        event.verify() catch { _ => fail .BadResponse }
+        event
+    }
+
+    fn encrypt(recipient: nostr.PublicKey, plaintext: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        cipher_call(cipher, "encrypt", recipient, plaintext)?
+    }
+
+    fn decrypt(sender: nostr.PublicKey, payload: str, cipher: nostr.Cipher) -> str fails { nostr.Signer.Error } {
+        cipher_call(cipher, "decrypt", sender, payload)?
+    }
+}

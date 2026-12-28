@@ -1,0 +1,17 @@
+/// Asks a relay what it supports (NIP-11): `blood run examples.relay_info.main -- wss://nos.lol`.
+namespace examples.relay_info
+
+pub fn main() fails { nostr.Error, http.ClientError, http.InvalidHeader, std.json.Bad, std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let relay = nostr.RelayUrl.parse(if args.is_empty() { "wss://nos.lol" } else { args[0] })?
+        let request = http.ClientRequest.get(nostr.nip11.url(relay)?.as_str().to_owned())
+            .with_header("Accept", nostr.nip11.MEDIA_TYPE)?
+        let response = provide { http.DnsLookup } {
+            provide { http_tls.Live(.None) } { http.Client.execute(request)? }
+        }
+        let info = std.json.decode<nostr.nip11.Document>(response.body.to_str()?)?
+        std.sys.Stdio.write_out("${info.name ?? "unnamed"} runs ${info.software ?? "unknown software"}\n")?
+        if info.supported_nips is .Some(nips) { std.sys.Stdio.write_out("NIPs: $nips\n")? }
+    }
+}

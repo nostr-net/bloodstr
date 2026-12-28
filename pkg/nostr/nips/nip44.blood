@@ -1,0 +1,240 @@
+/// NIP-44 version 2: `version | nonce | ciphertext | MAC`, in base64 on the wire.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/44.md>
+namespace nostr.nip44
+
+priv const VERSION: u8 = 2
+priv const NONCE_SIZE: u64 = 32
+priv const MAC_SIZE: u64 = 32
+priv const SHORT_PREFIX_SIZE: u64 = 2
+priv const EXTENDED_PREFIX_SIZE: u64 = 6
+/// From this plaintext length on, the length takes [[EXTENDED_PREFIX_SIZE]] bytes.
+priv const EXTENDED_THRESHOLD: u64 = 65_536
+priv const MIN_PAYLOAD_SIZE: u64 = 99
+pub const MAX_PLAINTEXT_SIZE: u64 = 4_294_967_295
+/// The length of the payload that carries the longest plaintext.
+pub const MAX_PAYLOAD_SIZE: u64 = 4_294_967_367
+/// The length of that payload in base64.
+pub const MAX_ENCODED_PAYLOAD_SIZE: u64 = 5_726_623_156
+
+@derive(Copy, Eq)
+pub enum Error {
+    UnknownVersion { version: u8 }
+    /// The plaintext to encrypt is empty.
+    EmptyPlaintext
+    TooLong { len: u64, max: u64 }
+    TooShort { len: u64 }
+    InvalidBase64
+    /// The payload was altered, or is for other keys.
+    BadMac
+    BadPadding
+    NotUtf8
+    InvalidPublicKey
+    /// A conversation key that is not 32 bytes.
+    InvalidKeyLength { len: u64 }
+    /// The operating system gave no random bytes.
+    Random { errno: std.os.Errno }
+}
+
+impl Show for Error {
+    fn show(x: Error, mut s: str) {
+        match x {
+            .UnknownVersion { version } => s.push("unknown encryption version $version")
+            .EmptyPlaintext => s.push("nothing to encrypt")
+            .TooLong { len, max } => s.push("$len bytes, at most $max fit")
+            .TooShort { len } => s.push("a payload of $len bytes is too short")
+            .InvalidBase64 => s.push("invalid base64")
+            .BadMac => s.push("the MAC does not match")
+            .BadPadding => s.push("invalid padding")
+            .NotUtf8 => s.push("the plaintext is not UTF-8")
+            .InvalidPublicKey => s.push("not a public key")
+            .InvalidKeyLength { len } => s.push("a conversation key has 32 bytes, not $len")
+            .Random { errno } => s.push("no random bytes: $errno")
+        }
+    }
+}
+
+/// The key two users share. It encrypts many messages between them without new key agreement.
+pub linear struct ConversationKey {
+    priv key: std.crypto.Secret<[u8; 32]>
+}
+
+/// The key of one user's secret key and the other's public key; either way round gives the same.
+pub fn ConversationKey.derive(keys: nostr.Keys, other: nostr.PublicKey) -> ConversationKey fails { Error } {
+    let shared = keys.shared_secret(other) catch { _ => fail Error.InvalidPublicKey }
+    let key = std.crypto.hkdf_sha256_extract("nip44-v2", shared.expose_bytes())
+    shared.wipe()
+    ConversationKey { key: std.crypto.Secret.from_mut<[u8; 32]>(mut key) }
+}
+
+/// Takes the 32 bytes of a key and zeroes `bytes`, also on failure.
+pub fn ConversationKey.from_bytes(mut bytes: [u8]) -> ConversationKey fails { Error } {
+    let len = bytes.len()
+    let key: [u8; 32] = [0; 32]
+    if len == 32 { let _ = std.slice.copy_bytes(mut key, bytes) }
+    std.mem.volatile_zero_slice(mut bytes)
+    if len != 32 { fail Error.InvalidKeyLength { len } }
+    ConversationKey { key: std.crypto.Secret.from_mut<[u8; 32]>(mut key) }
+}
+
+/// The 32 key bytes, borrowed.
+pub fn ConversationKey.expose_bytes(k: ConversationKey) -> [u8] from { k } { k.key.expose_bytes() }
+
+/// Overwrites the key.
+pub fn ConversationKey.wipe(move k: ConversationKey) {
+    let ConversationKey { key } = k
+    key.wipe()
+}
+
+impl Show for ConversationKey { fn show(_x: ConversationKey, mut s: str) { s.push("<REDACTED>") } }
+
+/// The binary payload of `plaintext`. `nonce` must be new for every message.
+pub fn ConversationKey.seal(k: ConversationKey, plaintext: [u8], nonce: [u8; 32]) -> Vec<u8> fails { Error } {
+    let len = plaintext.len()
+    if len == 0 { fail .EmptyPlaintext }
+    if len > MAX_PLAINTEXT_SIZE { fail Error.TooLong { len, max: MAX_PLAINTEXT_SIZE } }
+    let prefix_len = if len < EXTENDED_THRESHOLD { SHORT_PREFIX_SIZE } else { EXTENDED_PREFIX_SIZE }
+    let ciphertext_len = prefix_len + padded_len(len)
+
+    // [length | plaintext | zero padding]
+    let padded = Vec.filled<u8>(ciphertext_len, 0)
+    if prefix_len == SHORT_PREFIX_SIZE {
+        padded[0] = (len >> 8).to_u8()
+        padded[1] = len.to_u8()
+    } else {
+        for i in 0..4 { padded[2 + i] = (len >> (24 - 8 * i)).to_u8() }
+    }
+    let _ = std.slice.copy_bytes(mut padded.items.slice_mut(prefix_len, prefix_len + len), plaintext)
+
+    let mac_start = 1 + NONCE_SIZE + ciphertext_len
+    let payload = Vec.filled<u8>(mac_start + MAC_SIZE, 0)
+    payload[0] = VERSION
+    let _ = std.slice.copy_bytes(mut payload.items.slice_mut(1, 1 + NONCE_SIZE), nonce)
+
+    let keys: [u8; 76] = [0; 76]
+    defer std.mem.volatile_zero(mut keys)
+    message_keys(k, nonce, mut keys)
+    xor_keystream(keys, padded.view_of(), mut payload.items.slice_mut(1 + NONCE_SIZE, mac_start))
+    std.mem.volatile_zero(mut padded)
+    let mac = authenticate(keys, payload.view_of()[1..mac_start])
+    let _ = std.slice.copy_bytes(mut payload.items.slice_mut(mac_start, mac_start + MAC_SIZE), mac)
+    payload
+}
+
+/// The plaintext of a binary payload.
+pub fn ConversationKey.open(k: ConversationKey, payload: [u8]) -> Vec<u8> fails { Error } {
+    let len = payload.len()
+    if len < MIN_PAYLOAD_SIZE { fail Error.TooShort { len } }
+    if len > MAX_PAYLOAD_SIZE { fail Error.TooLong { len, max: MAX_PAYLOAD_SIZE } }
+    if payload[0] != VERSION { fail Error.UnknownVersion { version: payload[0] } }
+
+    let nonce: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut nonce, payload[1..1 + NONCE_SIZE])
+    let keys: [u8; 76] = [0; 76]
+    defer std.mem.volatile_zero(mut keys)
+    message_keys(k, nonce, mut keys)
+    let mac = authenticate(keys, payload[1..len - MAC_SIZE])
+    if !std.crypto.ct_eq(payload[len - MAC_SIZE..], mac) { fail .BadMac }
+
+    let ciphertext = payload[1 + NONCE_SIZE..len - MAC_SIZE]
+    let decrypted = Vec.filled<u8>(ciphertext.len(), 0)
+    defer std.mem.volatile_zero(mut decrypted)
+    xor_keystream(keys, ciphertext, mut decrypted.items.slice_mut(0, ciphertext.len()))
+    let (start, end) = unpadded_range(decrypted.view_of()) ?? fail Error.BadPadding
+    let plaintext = Vec.filled<u8>(end - start, 0)
+    let _ = std.slice.copy_bytes(mut plaintext.items.slice_mut(0, end - start), decrypted.view_of()[start..end])
+    plaintext
+}
+
+/// Encrypts for `recipient` under a random nonce; the base64 payload.
+pub fn encrypt(keys: nostr.Keys, recipient: nostr.PublicKey, plaintext: str) -> str needs { std.sys.Random } fails { Error } {
+    let random = std.sys.Random.bytes(32) catch { errno => fail Error.Random { errno } }
+    let nonce: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut nonce, random)
+    let key = ConversationKey.derive(keys, recipient)?
+    let payload = try key.seal(plaintext, nonce)
+    key.wipe()
+    std.enc.base64_str((payload?).view_of(), .Standard)
+}
+
+/// Decrypts a base64 payload from `sender`.
+///
+/// NIP-44 permits up to 4 GiB of plaintext: limit the size of untrusted events where memory
+/// is scarce.
+pub fn decrypt(keys: nostr.Keys, sender: nostr.PublicKey, payload: str) -> str fails { Error } {
+    // The version and the size limit apply before the whole payload is decoded.
+    let encoded: [u8] = payload
+    let head = decode_base64(encoded[..std.num.min(encoded.len(), 4)])?
+    if head.is_empty() { fail Error.TooShort { len: 0 } }
+    if head[0] != VERSION { fail Error.UnknownVersion { version: head[0] } }
+    check_encoded_size(payload.len())?
+    let decoded = decode_base64(encoded)?
+    let key = ConversationKey.derive(keys, sender)?
+    let opened = try key.open(decoded.view_of())
+    key.wipe()
+    let plaintext = opened?
+    let text = try std.text.from_utf8_slice(plaintext.view_of())
+    std.mem.volatile_zero(mut plaintext)
+    match move text {
+        .Ok(out) => out
+        .Err(_) => fail .NotUtf8
+    }
+}
+
+priv fn check_encoded_size(len: u64) fails { Error } {
+    if len > MAX_ENCODED_PAYLOAD_SIZE { fail Error.TooLong { len, max: MAX_ENCODED_PAYLOAD_SIZE } }
+}
+
+priv fn decode_base64(text: [u8]) -> Vec<u8> fails { Error } {
+    std.enc.base64_decode_vec(text, .Standard) catch { _ => fail Error.InvalidBase64 }
+}
+
+/// Where the plaintext lies in a decrypted `[length | plaintext | padding]` buffer, unless the
+/// padding is invalid.
+priv fn unpadded_range(padded: [u8]) -> Option<(u64, u64)> {
+    let (start, len) = plaintext_length(padded)?
+    // `len` is never zero: a zero short length announces an extended one of at least 65536.
+    if start + len > padded.len() || padded.len() != start + padded_len(len) { return .None }
+    .Some((start, start + len))
+}
+
+/// The size of the length prefix and the plaintext length it states.
+priv fn plaintext_length(buffer: [u8]) -> Option<(u64, u64)> {
+    if buffer.len() < SHORT_PREFIX_SIZE { return .None }
+    let short = std.bytes.load_u16_be(buffer, 0).to_u64()
+    if short != 0 { return .Some((SHORT_PREFIX_SIZE, short)) }
+    if buffer.len() < EXTENDED_PREFIX_SIZE { return .None }
+    let extended = std.bytes.load_u32_be(buffer, SHORT_PREFIX_SIZE).to_u64()
+    if extended < EXTENDED_THRESHOLD { return .None }
+    .Some((EXTENDED_PREFIX_SIZE, extended))
+}
+
+/// ChaCha20 key (32 bytes), nonce (12) and HMAC key (32).
+priv fn message_keys(k: ConversationKey, nonce: [u8; 32], mut keys: [u8; 76]) {
+    std.crypto.hkdf_sha256_expand_into(k.key.expose_bytes(), nonce, mut keys) catch {
+        // 76 bytes is far below the HKDF output limit.
+        std.crypto.HkdfError.OutputTooLong => { assert false }
+    }
+}
+
+priv fn xor_keystream(keys: [u8; 76], data: [u8], mut out: [u8]) requires out.len == data.len {
+    let key: [u8; 32] = [0; 32]
+    let nonce: [u8; 12] = [0; 12]
+    for i in 0..32 { key[i] = keys[i] }
+    for i in 0..12 { nonce[i] = keys[32 + i] }
+    std.crypto.chacha20_xor_into(key, 0, nonce, data, mut out) catch {
+        // Payload sizes are bounded far below the 256 GiB the block counter covers.
+        _ => { assert false }
+    }
+    std.mem.volatile_zero(mut key)
+}
+
+priv fn authenticate(keys: [u8; 76], data: [u8]) -> [u8; 32] { std.crypto.hmac_sha256(keys[44..], data) }
+
+/// The padded length of a plaintext of `len` bytes.
+pub fn padded_len(len: u64) -> u64 {
+    if len <= 32 { return 32 }
+    let next_power = 1u64 << (64 - (len - 1).leading_zeros())
+    let chunk = if next_power <= 256 { 32 } else { next_power / 8 }
+    chunk * ((len - 1) / chunk + 1)
+}

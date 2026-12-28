@@ -1,0 +1,149 @@
+/// The TLS 1.2 key schedule (RFC 5246 §5, §6.3; RFC 7627) and AEAD record protection
+/// (RFC 5288, RFC 7905).
+namespace tls12
+
+priv const MASTER_LEN: u64 = 48
+priv const VERIFY_LEN: u64 = 12
+priv const EXPLICIT_NONCE_LEN: u64 = 8
+priv const PLAIN_MAX: u64 = 16384
+priv const CIPHER_MAX: u64 = PLAIN_MAX + 2048
+priv const RECORD_HEADER: u64 = 5
+/// AES-GCM records per key before the connection refuses to send (rustls' confidentiality limit).
+priv const GCM_SEAL_LIMIT: u64 = 1 << 24
+
+priv const KIND_CCS: u8 = 20
+priv const KIND_ALERT: u8 = 21
+priv const KIND_HANDSHAKE: u8 = 22
+priv const KIND_APPDATA: u8 = 23
+
+/// PRF(secret, label, seed) = P_hash(secret, label + seed) (RFC 5246 §5), filling `out`.
+priv fn prf(alg: tls.HashAlg, secret: [u8], label: str, seed: [u8], mut out: [u8]) {
+    let n: u64 = alg.len()
+    // A(i) || label || seed; A(1) = HMAC(secret, label || seed).
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + label.len() + seed.len)
+    for _ in 0..n { buf.push_byte(0) }
+    buf.push_str(label)
+    buf.push_bytes(seed)
+    let a: [u8; 64] = [0; 64]
+    let block: [u8; 64] = [0; 64]
+    tls.hmac_into(alg, secret, buf.view_of()[n..buf.len()], mut a[0..n])
+    loop (at: u64 = 0) {
+        if at >= out.len { break }
+        let _ = std.slice.copy_bytes(mut buf.slice_mut(0, n), a[0..n])
+        tls.hmac_into(alg, secret, buf.view_of(), mut block[0..n])
+        let take: u64 = if out.len - at < n { out.len - at } else { n }
+        let _ = std.slice.copy_bytes(mut out[at..at + take], block[0..take])
+        tls.hmac_into(alg, secret, buf.view_of()[0..n], mut a[0..n])
+        continue(at + take)
+    }
+    std.mem.volatile_zero(mut a)
+    std.mem.volatile_zero(mut block)
+    buf.zeroize()
+}
+
+/// One direction's record protection and the number of its next record.
+priv struct Half {
+    priv key: tls.AeadKey
+    /// GCM: the 4-byte implicit salt, then zeros. ChaCha20-Poly1305: the 12-byte IV.
+    priv iv: [u8; 12]
+}
+
+priv fn iv_len(a: tls.AeadAlg) -> u64 {
+    if a is tls.AeadAlg.ChaCha20Poly1305 { 12 } else { 4 }
+}
+
+priv fn half_new(alg: tls.AeadAlg, key: [u8], iv: [u8]) -> Half
+    requires key.len == alg.key_len() && iv.len == iv_len(alg) {
+    let h = Half { key: tls.AeadKey.new(alg, key), iv: [0; 12] }
+    let _ = std.slice.copy_bytes(mut h.iv[0..iv.len], iv)
+    h
+}
+
+priv fn half_wipe(move h: Half) {
+    let Half { key, iv, .. } = h
+    key.wipe()
+    std.mem.volatile_zero(mut iv)
+}
+
+/// Splits the key block (client key, server key, client IV, server IV; RFC 5246 §6.3) into the
+/// client's write half and read half.
+priv fn key_block(suite: Suite, master: [u8], client_random: [u8], server_random: [u8]) -> (Half, Half) {
+    let alg: tls.AeadAlg = suite.aead()
+    let k: u64 = alg.key_len()
+    let v: u64 = iv_len(alg)
+    let seed: [u8; 64] = [0; 64]
+    let _ = std.slice.copy_bytes(mut seed[0..32], server_random)
+    let _ = std.slice.copy_bytes(mut seed[32..64], client_random)
+    let block: [u8; 88] = [0; 88]
+    let need: u64 = 2 * (k + v)
+    prf(suite.hash(), master, "key expansion", seed, mut block[0..need])
+    let write = half_new(alg, block[0..k], block[2 * k..2 * k + v])
+    let read = half_new(alg, block[k..2 * k], block[2 * k + v..need])
+    std.mem.volatile_zero(mut block)
+    (write, read)
+}
+
+/// The nonce of record `seq` (RFC 5288 §3 with the sequence number as explicit part; RFC 7905 §2).
+priv fn nonce_for(alg: tls.AeadAlg, iv: [u8; 12], seq: u64) -> [u8; 12] {
+    let n: [u8; 12] = iv
+    if alg is tls.AeadAlg.ChaCha20Poly1305 {
+        std.bytes.store_u64_be_slice(mut n, 4, std.bytes.load_u64_be(iv, 4) ^ seq)
+    } else {
+        std.bytes.store_u64_be_slice(mut n, 4, seq)
+    }
+    n
+}
+
+/// seq_num || type || version || length (RFC 5246 §6.2.3.3).
+priv fn additional_data(seq: u64, kind: u8, version: u16, len: u64) -> [u8; 13] {
+    let a: [u8; 13] = [0; 13]
+    std.bytes.store_u64_be_slice(mut a, 0, seq)
+    a[8] = kind
+    std.bytes.store_u16_be_slice(mut a, 9, version)
+    std.bytes.store_u16_be_slice(mut a, 11, (len & 0xffff).to_u16())
+    a
+}
+
+/// A direction has used every record number its key allows.
+@derive(Copy)
+priv struct Spent {}
+
+/// Appends one protected record numbered `seq`, then advances it.
+priv fn half_seal(h: Half, mut seq: u64, kind: u8, content: [u8], mut out: std.bytes.Bytes) fails { Spent }
+    requires content.len <= PLAIN_MAX {
+    let alg: tls.AeadAlg = h.key.alg()
+    let gcm: bool = !(alg is tls.AeadAlg.ChaCha20Poly1305)
+    let limit: u64 = if gcm { GCM_SEAL_LIMIT } else { std.u64.MAX }
+    if seq >= limit { fail Spent {} }
+    let explicit: u64 = if gcm { EXPLICIT_NONCE_LEN } else { 0 }
+    let len: u64 = explicit + content.len + tls.AEAD_TAG_LEN
+    out.reserve(RECORD_HEADER + len)
+    out.push_byte(kind)
+    out.push_u16_be(0x0303)
+    out.push_u16_be((len & 0xffff).to_u16())
+    if gcm { out.push_u64_be(seq) }
+    let nonce: [u8; 12] = nonce_for(alg, h.iv, seq)
+    let aad: [u8; 13] = additional_data(seq, kind, 0x0303, content.len)
+    h.key.seal(nonce, aad, content, mut out)
+    seq += 1
+}
+
+/// Opens the body of one record and appends its content to `out`; `out` is unchanged on failure.
+priv fn half_open(h: Half, mut seq: u64, kind: u8, version: u16, body: [u8], mut out: std.bytes.Bytes) fails { Error } {
+    let alg: tls.AeadAlg = h.key.alg()
+    let explicit: u64 = if alg is tls.AeadAlg.ChaCha20Poly1305 { 0 } else { EXPLICIT_NONCE_LEN }
+    if body.len < explicit + tls.AEAD_TAG_LEN { fail Error.Protocol(.BadRecordMac) }
+    let len: u64 = body.len - explicit - tls.AEAD_TAG_LEN
+    if len > PLAIN_MAX { fail Error.Protocol(.RecordOverflow) }
+    if seq == std.u64.MAX { fail Error.Closed }
+    let nonce: [u8; 12] = if explicit == 0 {
+        nonce_for(alg, h.iv, seq)
+    } else {
+        nonce_for(alg, h.iv, std.bytes.load_u64_be(body, 0))
+    }
+    let aad: [u8; 13] = additional_data(seq, kind, version, len)
+    try {
+        h.key.open(nonce, aad, body[explicit..body.len], mut out)?
+    } catch { tls.BadTag { .. } => fail Error.Protocol(.BadRecordMac) }
+    seq += 1
+}

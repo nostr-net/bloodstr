@@ -1,0 +1,103 @@
+/// Benchmarks of the core paths: `blood bench pkg/nostr/bench`.
+namespace nostr_bench
+
+const EVENT: str = r#"{"content":"uRuvYr585B80L6rSJiHocw==?iv=oh6LVqdsYYol3JfFnXTbPA==","created_at":1640839235,"id":"2be17aa3031bdcb006f0fce80c146dea9c1c0268b0af2398bb673365c6444d45","kind":4,"pubkey":"f86c44a2de95d9149b51c6a29afeabba264c18e2fa7c49de93424a0c56947785","sig":"a5d9290ef9659083c490b303eb7ee41356d8778ff19f2f91776c8dc4443388a64ffcf336e61af4c25c05ac3ae952d1ced889ed655b67790891222aaa15b99fdd","tags":[["p","13adc511de7e1cfcf1c6b7f6365fb5a03442d7bcacf565ea57fa7770912c023d"]]}"#
+
+priv fn sample_rows() -> Vec<Vec<str>> {
+    [
+        ["d", "1737226417:my-beautiful-event"],
+        ["e", "378f145897eea948952674269945e88612420db35791784abf0616b4fed56ef7", "wss://relay.damus.io"],
+        ["p", "13adc511de7e1cfcf1c6b7f6365fb5a03442d7bcacf565ea57fa7770912c023d", "wss://nostr.oxtr.dev"],
+        ["a", "30023:a695f6b60119d9521934a691347d9f78e8770b56da16bb255ee286ddf9fda919:ipsum"],
+        ["t", "nostr"],
+        ["t", "bitcoin"],
+        ["expiration", "1728728536"],
+        ["r", "wss://relay.damus.io", ""],
+        ["content-warning", "reason"],
+        ["subject", "A beautiful subject"],
+    ]
+}
+
+priv fn parse_event() -> nostr.Event {
+    let parsed: Option<nostr.Event> = try std.json.decode(EVENT)
+    match move parsed { .Some(event) => event, .None => parse_event() }
+}
+
+/// The `i`th of the made-up 32-byte values.
+priv fn value(i: u64) -> [u8; 32] { std.crypto.sha256("$i") }
+
+/// A filter with `count` ids, authors and `p` values, one of each matching `event` or none.
+priv fn filter_of(event: nostr.Event, count: u64, matching: bool) -> nostr.Filter {
+    let ids = [nostr.EventId { bytes: value(i) } for i in 1..count]
+    let authors = [nostr.PublicKey { bytes: value(i) } for i in 1..count]
+    let keys = ["${nostr.PublicKey { bytes: value(i) }}" for i in 1..count]
+    if matching {
+        ids.push(event.id)
+        authors.push(event.pubkey)
+        keys.push((event.tags.at(0).value() ?? "").to_owned())
+    } else {
+        ids.push(nostr.EventId { bytes: value(count) })
+        authors.push(nostr.PublicKey { bytes: value(count) })
+        keys.push("${nostr.PublicKey { bytes: value(count) }}")
+    }
+    let filter = nostr.Filter { ids: .Some(move ids), authors: .Some(move authors), kinds: .Some([event.kind]) }
+    filter.tags.insert(nostr.TagLetter.P, move keys)
+    filter
+}
+
+pub fn bench_event_from_json(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        let event = parse_event()
+        total += event.tags.len()
+    }
+    total
+}
+
+pub fn bench_event_as_json(mut b: std.perf.Bencher) -> u64 {
+    let event = parse_event()
+    let total: u64 = 0
+    while b.step() { total += std.json.encode(event).len() }
+    total
+}
+
+pub fn bench_event_verify(mut b: std.perf.Bencher) -> u64 {
+    let event = parse_event()
+    let total: u64 = 0
+    while b.step() { if (try event.verify()) is .Ok(_) { total += 1 } }
+    total
+}
+
+priv fn run_match(mut b: std.perf.Bencher, count: u64, matching: bool) -> u64 {
+    let event = parse_event()
+    let matcher = filter_of(event, count, matching).matcher()
+    let total: u64 = 0
+    while b.step() { if matcher.matches(event) { total += 1 } }
+    total
+}
+
+pub fn bench_match_event_1_hit(mut b: std.perf.Bencher) -> u64 { run_match(mut b, 1, true) }
+pub fn bench_match_event_1_miss(mut b: std.perf.Bencher) -> u64 { run_match(mut b, 1, false) }
+pub fn bench_match_event_1000_hit(mut b: std.perf.Bencher) -> u64 { run_match(mut b, 1000, true) }
+pub fn bench_match_event_1000_miss(mut b: std.perf.Bencher) -> u64 { run_match(mut b, 1000, false) }
+
+pub fn bench_tags_parse(mut b: std.perf.Bencher) -> u64 {
+    let raw = sample_rows()
+    let total: u64 = 0
+    while b.step() {
+        let tags: Option<nostr.Tags> = try nostr.Tags.from_rows(raw.view_of())
+        total += (move tags ?? nostr.Tags.new()).len()
+    }
+    total
+}
+
+pub fn bench_tags_from_json(mut b: std.perf.Bencher) -> u64 {
+    let parsed: Option<nostr.Tags> = try nostr.Tags.from_rows(sample_rows().view_of())
+    let text = std.json.encode(parsed ?? nostr.Tags.new())
+    let total: u64 = 0
+    while b.step() {
+        let tags: Option<nostr.Tags> = try std.json.decode(text)
+        total += (move tags ?? nostr.Tags.new()).len()
+    }
+    total
+}

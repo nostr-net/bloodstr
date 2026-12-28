@@ -1,0 +1,93 @@
+/// NIP-39: identities on other platforms, claimed with `i` tags.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/39.md>
+namespace nostr.nip39
+
+/// The event kind holding a user's claims.
+priv const IDENTITIES: nostr.Kind = .Custom(10011)
+
+/// Where an identity lives.
+@derive(Eq, Hash)
+pub enum Platform {
+    GitHub
+    Twitter
+    Mastodon
+    Telegram
+    Bluesky
+    Discord
+    /// Any other provider; its name has no `:`.
+    Custom(str)
+}
+
+/// The platform named in a claim.
+pub fn Platform.parse(name: str) -> Platform from {} {
+    match name {
+        "github" => .GitHub
+        "twitter" => .Twitter
+        "mastodon" => .Mastodon
+        "telegram" => .Telegram
+        "bluesky" => .Bluesky
+        "discord" => .Discord
+        _ => .Custom(name.clone())
+    }
+}
+
+pub fn Platform.as_str(p: Platform) -> view str {
+    match p {
+        .GitHub => "github"
+        .Twitter => "twitter"
+        .Mastodon => "mastodon"
+        .Telegram => "telegram"
+        .Bluesky => "bluesky"
+        .Discord => "discord"
+        .Custom(name) => name
+    }
+}
+
+impl Show for Platform { fn show(x: Platform, mut s: str) { s.push(x.as_str()) } }
+
+/// An account on another platform, with the proof that its owner claims this key.
+@derive(Eq, Hash, Show)
+pub struct Identity {
+    pub platform: Platform
+    /// The user name or ID on the platform.
+    pub name: str
+    pub proof: str
+}
+
+/// Reads an `i` tag: `["i", "<platform>:<name>", "<proof>"]`.
+pub fn Identity.parse(tag: nostr.Tag) -> Identity fails { nostr.Error } {
+    if tag.name() != "i" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    let claim = tag.field(1)?
+    let proof = tag.field(2)?
+    let at = claim.find(":") catch { _ => fail nostr.Error.InvalidTag { name: "i" } }
+    if at == 0 || at + 1 == claim.len() { fail nostr.Error.InvalidTag { name: "i" } }
+    let name: view str = claim[at + 1..]
+    let platform = Platform.parse(claim[..at].clone())
+    Identity { platform, name: name.to_owned(), proof: proof.to_owned() }
+}
+
+impl nostr.ToTag for Identity {
+    fn write_tag(x: Identity, mut w: nostr.Tag.Writer) {
+        w.push("i")
+        w.push("${x.platform}:${x.name}")
+        w.push(x.proof)
+    }
+}
+
+/// The list of a user's claims (kind 10011).
+pub fn identity_list(identities: [Identity]) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for identity in identities { tags.push(identity.clone()) }
+    nostr.Draft { kind: IDENTITIES, tags }
+}
+
+/// The claims of an identity list; `i` tags that do not parse are skipped.
+pub fn identities(event: nostr.Event) -> Vec<Identity> fails { nostr.Error } {
+    if event.kind != IDENTITIES { fail nostr.Error.WrongKind { expected: IDENTITIES, found: event.kind } }
+    let out: Vec<Identity> = []
+    for i in 0..event.tags.len() {
+        if (try Identity.parse(event.tags.at(i))) is .Ok(identity) { out.push(identity.clone()) }
+    }
+    out
+}
