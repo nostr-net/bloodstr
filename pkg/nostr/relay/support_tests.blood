@@ -51,7 +51,9 @@ priv fn say(rules: Rules, mut session: Session, frame: str) -> Vec<str>
     needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error, nostr.Error, std.json.Bad } {
     let (message, size) = decode_message(frame, rules.limits)?
     let out: Vec<Output> = []
-    handle_message(rules, nostr.RelayUrl.parse(RELAY_URL)?, mut session, move message, size, mut out)?
+    let verifier = nostr.Verifier.new()
+    defer verifier.release()
+    handle_message(rules, nostr.RelayUrl.parse(RELAY_URL)?, verifier, mut session, move message, size, mut out)?
     let frames: Vec<str> = []
     for output in out {
         if output is .Send(sent) { frames.push(sent.clone()) }

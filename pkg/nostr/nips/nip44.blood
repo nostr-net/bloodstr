@@ -81,6 +81,13 @@ pub fn ConversationKey.from_bytes(mut bytes: [u8]) -> ConversationKey fails { Er
 /// The 32 key bytes, borrowed.
 pub fn ConversationKey.expose_bytes(k: ConversationKey) -> [u8] from { k } { k.key.expose_bytes() }
 
+/// A second copy of the key, which has to be wiped too.
+pub fn ConversationKey.duplicate(k: ConversationKey) -> ConversationKey {
+    let key: [u8; 32] = [0; 32]
+    let _ = std.slice.copy_bytes(mut key, k.key.expose_bytes())
+    ConversationKey { key: std.crypto.Secret.from_mut<[u8; 32]>(mut key) }
+}
+
 /// Overwrites the key.
 pub fn ConversationKey.wipe(move k: ConversationKey) {
     let ConversationKey { key } = k
@@ -156,15 +163,32 @@ priv fn open_checked(k: ConversationKey, payload: [u8]) -> Vec<u8> fails { Error
     plaintext
 }
 
-/// Encrypts for `recipient` under a random nonce; the base64 payload.
-pub fn encrypt(keys: nostr.Keys, recipient: nostr.PublicKey, plaintext: str) -> str needs { std.sys.Random } fails { Error } {
+/// A random nonce for [[ConversationKey.encrypt]]. Encrypting takes it before it looks at the
+/// recipient, so that a failing random source is what gets reported.
+pub fn random_nonce() -> [u8; 32] needs { std.sys.Random } fails { Error } {
     let random = std.sys.Random.bytes(32) catch { errno => fail Error.Random { errno } }
     let nonce: [u8; 32] = [0; 32]
     let _ = std.slice.copy_bytes(mut nonce, random)
+    nonce
+}
+
+/// The base64 payload of `plaintext`. `nonce` must be new for every message.
+pub fn ConversationKey.encrypt(k: ConversationKey, plaintext: str, nonce: [u8; 32]) -> str fails { Error } {
+    std.enc.base64_str(k.seal(plaintext, nonce)?.view_of(), .Standard)
+}
+
+/// The text of a base64 payload. Verify the enclosing event first.
+pub fn ConversationKey.decrypt(k: ConversationKey, payload: str) -> str fails { Error } {
+    open_text(k, decode_payload(payload)?.view_of())?
+}
+
+/// Encrypts for `recipient` under a random nonce; the base64 payload.
+pub fn encrypt(keys: nostr.Keys, recipient: nostr.PublicKey, plaintext: str) -> str needs { std.sys.Random } fails { Error } {
+    let nonce = random_nonce()?
     let key = ConversationKey.derive(keys, recipient)?
-    let payload = try key.seal(plaintext, nonce)
+    let payload = try key.encrypt(plaintext, nonce)
     key.wipe()
-    std.enc.base64_str((payload?).view_of(), .Standard)
+    payload?
 }
 
 /// Decrypts a base64 payload from `sender`. Verify the enclosing event first.
@@ -172,14 +196,24 @@ pub fn encrypt(keys: nostr.Keys, recipient: nostr.PublicKey, plaintext: str) -> 
 /// NIP-44 permits up to 4 GiB of plaintext: limit the size of untrusted events where memory
 /// is scarce.
 pub fn decrypt(keys: nostr.Keys, sender: nostr.PublicKey, payload: str) -> str fails { Error } {
+    let decoded = decode_payload(payload)?
+    let key = ConversationKey.derive(keys, sender)?
+    let text = try open_text(key, decoded.view_of())
+    key.wipe()
+    text?
+}
+
+/// The binary payload of a base64 one, checked as far as that goes without a key.
+priv fn decode_payload(payload: str) -> Vec<u8> fails { Error } {
     if payload.starts_with("#") { fail Error.UnknownVersion { version: '#' } }
     check_encoded_size(payload.len())?
     let decoded = std.enc.base64_decode_vec(payload, .Standard) catch { _ => fail Error.InvalidBase64 }
     check_payload(decoded)?
-    let key = ConversationKey.derive(keys, sender)?
-    let opened = try open_checked(key, decoded)
-    key.wipe()
-    let plaintext = opened?
+    decoded
+}
+
+priv fn open_text(k: ConversationKey, decoded: [u8]) -> str fails { Error } {
+    let plaintext = open_checked(k, decoded)?
     let text = try std.text.from_utf8_slice(plaintext.view_of())
     std.mem.volatile_zero(mut plaintext)
     match move text {

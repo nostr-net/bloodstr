@@ -30,6 +30,8 @@ priv linear enum Command {
         done: std.sync.Sink<Option<Error>>,
     }
     Publish(std.sync.Shared<Published>)
+    /// The publications queued before this one have reached the connection.
+    Settled { connection: u64, serial: u64 }
     /// A worker gives back the session of a connection with what its message led to.
     Handled { connection: u64, serial: u64, session: Session, out: Vec<Output>, failure: Option<Error> }
     /// Drop every connection and the listener.
@@ -40,15 +42,14 @@ priv linear enum Command {
 
 /// Work for the workers.
 priv linear enum Job {
-    /// A message of a connection of task `task`, which waits for the session.
-    Message {
+    /// Messages of a connection of task `task`, which waits for the session.
+    Batch {
         hub: std.sync.Shared<Hub>,
         task: u64,
         connection: u64,
         serial: u64,
         session: Session,
-        message: nostr.ClientMessage,
-        size: u64,
+        batch: Vec<Incoming>,
     }
     /// [[Relay.publish]].
     Publish {
@@ -61,7 +62,7 @@ priv linear enum Job {
 /// Drops `job` without doing it.
 priv fn discard_job(move job: Job) {
     match move job {
-        .Message { hub, task: _, connection: _, serial: _, session: _, message: _, size: _ } => hub_release(move hub),
+        .Batch { hub, task: _, connection: _, serial: _, session: _, batch: _ } => hub_release(move hub),
         .Publish { hub, event: _, reply } => {
             answer(move reply, .Err(.Closed))
             hub_release(move hub)
@@ -142,6 +143,8 @@ priv struct Hub {
     url: nostr.RelayUrl
     /// The HTTP response that serves the NIP-11 document.
     info: str
+    /// Shared, so that the key of an author is prepared once for all connections.
+    verifier: nostr.Verifier
     /// Behind a lock because the configuration of a TLS server is not shared between tasks.
     tls: std.sync.Mutex<Option<tls.TlsServer>>
     links: Vec<Link>
@@ -176,6 +179,7 @@ priv fn discard(move command: Command) needs { std.sys.Net } {
             answer(move done, .Some(.Closed))
         }
         .Publish(published) => published.release(),
+        .Settled { connection: _, serial: _ } => (),
         .Handled { connection: _, serial: _, session: _, out: _, failure: _ } => (),
         .Shutdown | .Quit => (),
     }
@@ -243,12 +247,13 @@ priv fn hub_release(move hub: std.sync.Shared<Hub>) {
         let Hub {
             rules: _, url: _, info: _, tls, links, jobs, publishes, order, running: _, clients: _, connections: _,
             handshakes: _, next: _,
-            published: _,
+            published: _, verifier,
         } = move h
         close_tls(std.sync.Mutex.into_inner(move tls))
         release_jobs(move jobs)
         release_jobs(move publishes)
         links.drain_with { move link => release_link(move link) }
         std.sync.Mutex.into_inner(move order)
+        verifier.release()
     }
 }

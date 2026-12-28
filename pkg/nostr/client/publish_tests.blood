@@ -16,7 +16,7 @@ test "withdrawing an unwritten event removes its frame without withdrawing anoth
         publication(mut r, 2, id)
         apply(mut r, .Withdraw { ticket: Ticket { id: 1 } }, 2 * SECOND)
         assert sent(mut r) == ["[\"EVENT\"]"]
-        hear(mut r, ok_frame(id, true, ""))?
+        hear(mut r, ok_frame(id, true, ""))
         assert told(mut r) == ["accepted"]
         publication(mut r, 3, id)
         tick(mut r, 12 * SECOND, 0)

@@ -17,6 +17,8 @@ priv fn example() fails { bip340.Error } {
 
 In real use both the secret and `aux` come from the operating system's random source.
 
+To check many signatures of one key, prepare it once with `bip340.VerifyKey.parse` and call its `verify`.
+
 ## License
 
 See [LICENSE](../../LICENSE) and [THIRD-PARTY-NOTICES.md](../../THIRD-PARTY-NOTICES.md).

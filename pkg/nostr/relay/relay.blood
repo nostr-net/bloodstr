@@ -36,7 +36,7 @@ pub fn Relay.is_running(r: Relay) -> bool { r.hub.with { hub => hub.running.load
 /// events. The policy is not asked.
 pub fn Relay.publish(r: Relay, move event: nostr.Event) -> nostr.Store.Outcome fails { Error } {
     if !r.is_running() { fail .Closed }
-    check(event)?
+    r.hub.with { hub => try check(hub.verifier, event) }?
     let replies = std.sync.Channel.new<Result<nostr.Store.Outcome, Error>>(1)
     let reply = replies.sink()
     let publishes = r.hub.with { hub => share_jobs(hub.publishes) }
@@ -59,7 +59,7 @@ pub fn Relay.publish(r: Relay, move event: nostr.Event) -> nostr.Store.Outcome f
 /// store another way. NIP-42 authentication events are never forwarded.
 pub fn Relay.broadcast(r: Relay, move event: nostr.Event) needs { std.sys.Net } fails { Error } {
     if !r.is_running() { fail .Closed }
-    check(event)?
+    r.hub.with { hub => try check(hub.verifier, event) }?
     if event.kind == .Authentication { return }
     let number = r.hub.with { hub => publication_number(hub) }
     let published = publication(number, move event)
@@ -67,8 +67,8 @@ pub fn Relay.broadcast(r: Relay, move event: nostr.Event) needs { std.sys.Net } 
     published.release()
 }
 
-priv fn check(event: nostr.Event) fails { Error } {
-    if (try event.verify()) is .Err(cause) { fail .InvalidEvent { cause } }
+priv fn check(verifier: nostr.Verifier, event: nostr.Event) fails { Error } {
+    if (try verifier.verify(event)) is .Err(cause) { fail .InvalidEvent { cause } }
 }
 
 /// Stops accepting work and asks the connection tasks to close the listener and every connection.
@@ -265,7 +265,8 @@ priv fn listen(address: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } f
 priv fn new_hub(config: Config, url: nostr.RelayUrl, move tls: Option<tls.TlsServer>, move links: Vec<Link>, jobs: Jobs,
     publishes: Jobs) -> Hub {
     Hub {
-        rules: rules_of(config), url: url.clone(), info: document_response(config), tls: std.sync.Mutex.new(move tls),
+        rules: rules_of(config), url: url.clone(), info: document_response(config), verifier: nostr.Verifier.new(),
+        tls: std.sync.Mutex.new(move tls),
         links, jobs: share_jobs(jobs), publishes: share_jobs(publishes), order: std.sync.Mutex.new(()),
         running: std.sync.Atomic.new(true), clients: std.sync.Atomic.new(0), connections: std.sync.Atomic.new(0),
         handshakes: std.sync.Atomic.new(0), next: std.sync.Atomic.new(0), published: std.sync.Atomic.new(0),
@@ -340,31 +341,49 @@ priv fn quit(move relay: Relay) needs { std.sys.Net } {
 /// One worker: handles what may take long, so that the connection tasks never wait for the store
 /// or the policy. It ends once its queue is closed and empty.
 priv fn work_task(move jobs: std.sync.Shared<std.sync.Channel<Job>>)
-    needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    needs { nostr.Store, Policy, std.tasks.Tasks, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
     loop {
         let next: Result<Job, std.sync.ChannelClosed> = jobs.with { ch => try ch.recv() }
         match move next {
-            .Ok(job) => run_job(move job),
+            .Ok(job) => run_job(verify_ahead(move job)),
             .Err(_) => break,
         }
     }
     drop_queue(move jobs)
 }
 
+/// Checks the signatures of a batch before it is answered, which [[run_job]] would otherwise do
+/// one after another.
+priv fn verify_ahead(move job: Job) -> Job needs { std.tasks.Tasks, std.sys.Clock } {
+    match move job {
+        .Batch { hub, task, connection, serial, session, batch } => {
+            let session = session
+            let batch = batch
+            if batch.len() > 1 {
+                batch = hub.with { h =>
+                    verify_batch(h.verifier, check_batch(h.rules, h.url, mut session, std.mem.replace(mut batch, [])))
+                }
+            }
+            .Batch { hub, task, connection, serial, session, batch }
+        }
+        other => other,
+    }
+}
+
 /// What a worker takes with it into the hub.
 priv struct Work {
     session: Session
-    message: nostr.ClientMessage
+    batch: Vec<Incoming>
 }
 
-/// Handles the message of a job and gives the session back to its connection task.
-priv fn handle_job(hub: Hub, task: u64, connection: u64, serial: u64, mut work: Option<Work>, size: u64)
+/// Answers the messages of a job and gives the session back to its connection task.
+priv fn handle_job(hub: Hub, task: u64, connection: u64, serial: u64, mut work: Option<Work>)
     needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(taken) = std.mem.replace(mut work, .None) else { return }
-    let Work { session, message } = move taken
+    let Work { session, batch } = move taken
     let session = session
     let out: Vec<Output> = []
-    let failure: Option<Error> = match try handle_message(hub.rules, hub.url, mut session, move message, size, mut out) {
+    let failure: Option<Error> = match try handle_batch(hub.rules, hub.url, hub.verifier, mut session, move batch, mut out) {
         .Ok(_) => .None
         .Err(e) => .Some(e)
     }
@@ -389,9 +408,9 @@ priv fn store_and_send(hub: Hub, move event: nostr.Event) -> Result<nostr.Store.
 
 priv fn run_job(move job: Job) needs { nostr.Store, Policy, std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
     match move job {
-        .Message { hub, task, connection, serial, session, message, size } => {
-            let work: Option<Work> = .Some(Work { session, message })
-            hub.with { h => handle_job(h, task, connection, serial, mut work, size) }
+        .Batch { hub, task, connection, serial, session, batch } => {
+            let work: Option<Work> = .Some(Work { session, batch })
+            hub.with { h => handle_job(h, task, connection, serial, mut work) }
             hub_release(move hub)
         }
         .Publish { hub, event, reply } => {

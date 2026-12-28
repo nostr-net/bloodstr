@@ -6,6 +6,10 @@ namespace nostr
 pub shareable service Store {
     /// Applies the storage rules to an event whose id and signature were already verified.
     fn save(event: Event) -> Store.Outcome fails { Store.Error }
+    /// [[Store.save]] for each event in order, written together, which costs a store on disk one
+    /// write instead of one for each event. When saving one of them fails, those before it stay
+    /// saved.
+    fn save_all(events: [Event]) -> Vec<Store.Outcome> fails { Store.Error }
     fn status(id: EventId) -> Store.Status fails { Store.Error }
     /// `event`, `query`, `count` and `ids` leave out what is expired at the time of the call
     /// (NIP-40), before a limit counts.

@@ -293,6 +293,489 @@ test "what is published while a REQ waits for a worker reaches it" {
     }
 }
 
+/// Writes `frames` at once, so that the relay finds them all buffered.
+priv fn say_all(mut rig: Rig, mut c: wsocket.Conn, frames: [str])
+    needs { nostr.Store, Policy, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log }
+    fails { wsocket.Error } {
+    for frame in frames { c.queue(.Text(frame.clone()))? }
+    let _ = c.flush()?
+    pump(mut rig)
+}
+
+priv fn forged(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    let event = note(keys, content)?
+    event.sig = note(keys, "another")?.sig
+    event
+}
+
+test "a batch with a bad signature is answered in message order" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let first = note(keys, "first")?
+            let bad = forged(keys, "bad")?
+            let last = note(keys, "last")?
+            say_all(mut rig, mut c, [publish_frame(first), "nonsense", publish_frame(bad), publish_frame(last)])?
+            assert heard(mut rig, mut c) == [
+                ok(first, true, ""), "[\"NOTICE\",\"invalid client message\"]",
+                ok(bad, false, "invalid: invalid event signature"), ok(last, true, ""),
+            ]
+        }?
+    }
+}
+
+test "a REQ after an EVENT of the same write sees the event once" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let event = note(keys, "stored")?
+            say_all(mut rig, mut c, [publish_frame(event), "[\"REQ\",\"a\",{}]", "[\"CLOSE\",\"a\"]"])?
+            assert heard(mut rig, mut c) == [ok(event, true, ""), event_line("a", event), "[\"EOSE\",\"a\"]"]
+        }?
+    }
+}
+
+test "the event limiter refuses inside a batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { rates: Rates { events: per_minute(2) } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let events = [note(keys, "one")?, note(keys, "two")?, note(keys, "three")?]
+            say_all(mut rig, mut c, [publish_frame(events[0]), publish_frame(events[1]), publish_frame(events[2])])?
+            assert heard(mut rig, mut c) ==
+                [ok(events[0], true, ""), ok(events[1], true, ""), ok(events[2], false, "rate-limited: slow down")]
+        }?
+    }
+}
+
+test "the message limiter ends the connection after the answers before it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { rates: Rates { messages: per_minute(2) } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let events = [note(keys, "one")?, note(keys, "two")?, note(keys, "three")?]
+            say_all(mut rig, mut c, [publish_frame(events[0]), publish_frame(events[1]), publish_frame(events[2])])?
+            assert heard(mut rig, mut c) == [ok(events[0], true, ""), ok(events[1], true, ""), ENDED]
+        }?
+    }
+}
+
+test "an AUTH between two events of a batch counts for the second only" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let early = event_of(keys, .TextNote, "early", [["-"]])?
+            let late = event_of(keys, .TextNote, "late", [["-"]])?
+            say_to(mut rig, mut c, publish_frame(early))?
+            let challenge = challenge_of(heard(mut rig, mut c)[0])?
+            say_all(mut rig, mut c, [publish_frame(early), auth_frame(keys, "ws://${rig.address.text()}", challenge)?, publish_frame(late)])?
+            let frames = heard(mut rig, mut c)
+            // The first is still refused, with the challenge once more.
+            assert frames[1] == ok(early, false, "auth-required: you must auth")
+            assert frames[2].ends_with(",true,\"\"]")
+            assert frames[3..] == [ok(late, true, "")]
+        }?
+    }
+}
+
+test "more messages than one turn takes are all answered" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let asked = ["[\"REQ\",\"$i\",{\"limit\":0}]" for i in 0..3]
+            let closes: Vec<str> = ["[\"CLOSE\",\"x\"]" for _ in 0..200]
+            closes.append_move(asked)
+            say_all(mut rig, mut c, closes.view_of())?
+            assert heard(mut rig, mut c) == ["[\"EOSE\",\"$i\"]" for i in 0..3]
+        }?
+    }
+}
+
+test "what a closed connection had with a worker is still published" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let reader = upgraded(mut rig)?
+            defer reader.abort()
+            say_to(mut rig, mut reader, "[\"REQ\",\"live\",{}]")?
+            assert heard(mut rig, mut reader) == ["[\"EOSE\",\"live\"]"]
+            let events = [note(keys, "one")?, note(keys, "two")?]
+            let writer = upgraded(mut rig)?
+            rig.held = true
+            let written = try say_all(mut rig, mut writer, [publish_frame(events[0]), publish_frame(events[1])])
+            writer.abort()
+            assert written is .Ok(_)
+            pump(mut rig)
+            rig.held = false
+            assert heard(mut rig, mut reader) == [event_line("live", events[0]), event_line("live", events[1])]
+        }?
+    }
+}
+
+/// Every write to a socket finds it full.
+priv layer WriteBlocked: std.sys.Net needs { std.sys.Net } {
+    fn send_from(_fd: std.os.Fd, _tx: std.bytes.Bytes, _from: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .WouldBlock, path: "send" }
+    }
+    ..
+}
+
+/// A store whose counts take two seconds.
+priv layer SlowCount: nostr.Store needs { nostr.Store, std.sys.Clock } {
+    fn count(filter: nostr.Filter) -> u64 fails { nostr.Store.Error } {
+        std.sys.Clock.sleep(std.time.seconds(2))
+        nostr.Store.count(filter)?
+    }
+    ..
+}
+
+/// A masked `COUNT` frame, as a client puts it on the wire.
+priv fn push_count_frame(mut into: std.bytes.Bytes) {
+    let message = r#"["COUNT","a",{}]"#
+    into.push_bytes([0x81, 0x80 | message.len().to_u8(), 0, 0, 0, 0])
+    into.push_str(message)
+}
+
+/// Hands the relay an upgraded socket on which `buffered` has been read already.
+priv fn serve_buffered(mut rig: Rig, move far: std.os.Fd, move buffered: std.bytes.Bytes, move done: std.sync.Sink<Option<Error>>)
+    needs { std.sys.Net } {
+    let link = rig.hub.with { h => share_link(h.links[0]) }
+    post_through(link, .Upgraded { fd: far, buffered: buffered.into_vec(), peer: rig.address, done })
+    release_link(move link)
+}
+
+priv const COUNTED: str = r#"["COUNT","a",{"count":0}]"#
+
+test "a message is answered before the WebSocket close that came with it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            c.queue(.Text(r#"["COUNT","a",{}]"#))?
+            c.queue(.Close(.None))?
+            let _ = c.flush()?
+            assert heard(mut rig, mut c) == [COUNTED, ENDED]
+        }?
+    }
+}
+
+test "a message is answered before a broken frame that came with it ends the connection" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let (near, far) = tcp_pair()?
+            let buffered = std.bytes.Bytes.new()
+            push_count_frame(mut buffered)
+            // Not masked.
+            buffered.push_bytes([0x81, 0])
+            let ends = std.sync.Channel.new<Option<Error>>(1)
+            defer ends.release()
+            serve_buffered(mut rig, move far, move buffered, ends.sink())
+            let c = wsocket.Conn.from_upgraded(move near, .Client)?
+            defer c.abort()
+            assert heard(mut rig, mut c) == [COUNTED, ENDED]
+        }?
+    }
+}
+
+test "a connection that closes keeps its slot until the worker is done with it" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { limits: Limits { max_connections: .Some(1) } }) { mut rig =>
+            rig.held = true
+            for _ in 0..5 {
+                let fd = dial(rig)?
+                let _ = try std.sys.Net.send(fd, std.bytes.of_str(UPGRADE).view_of())
+                pump(mut rig)
+                let (response, _) = drain(fd) ?? ("", true)
+                if !response.starts_with("HTTP/1.1 101") {
+                    std.sys.Net.close_quiet(move fd)
+                    continue
+                }
+                let c = wsocket.Conn.from_upgraded(move fd, .Client)?
+                defer c.abort()
+                c.queue(.Text(r#"["COUNT","a",{}]"#))?
+                c.queue(.Close(.None))?
+                let _ = c.flush()?
+                pump(mut rig)
+            }
+            let jobs = rig.jobs.queue.with { ch => ch.len() }
+            rig.held = false
+            assert jobs <= 1
+        }?
+    }
+}
+
+test "answers that wait for the socket go out before the failure that follows them" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        let rig = open_rig(Config { rates: Rates { messages: per_minute(1) } })?
+        defer close_rig(move rig)
+        pump(mut rig)
+        let c = upgraded(mut rig)?
+        defer c.abort()
+        rig.held = true
+        c.queue(.Text(r#"["COUNT","a",{}]"#))?
+        c.queue(.Text(r#"["COUNT","b",{}]"#))?
+        let _ = c.flush()?
+        pump(mut rig)
+        let _ = run_queued(rig.jobs.queue)
+        let hub = rig.hub.share()
+        defer hub_release(move hub)
+        provide { WriteBlocked } { hub.with { h => run_commands(h, mut rig.task, rig.commands) } }
+        rig.held = false
+        assert heard(mut rig, mut c) == [COUNTED, ENDED]
+    }
+}
+
+test "a publication reaches the subscription that a later CLOSE of the same write ends" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            say_to(mut rig, mut c, r#"["REQ","s",{"limit":0}]"#)?
+            assert heard(mut rig, mut c) == [r#"["EOSE","s"]"#]
+            let a = note(keys, "first")?
+            say_all(mut rig, mut c, [publish_frame(a), r#"["COUNT","n",{}]"#, r#"["CLOSE","s"]"#])?
+            assert heard(mut rig, mut c) == [ok(a, true, ""), r#"["COUNT","n",{"count":1}]"#, event_line("s", a)]
+        }?
+    }
+}
+
+test "a publication reaches the subscription that a later REQ of the same write replaces" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            say_to(mut rig, mut c, r#"["REQ","s",{"limit":0}]"#)?
+            assert heard(mut rig, mut c) == [r#"["EOSE","s"]"#]
+            let a = note(keys, "first")?
+            say_all(mut rig, mut c, [publish_frame(a), r#"["COUNT","n",{}]"#, r#"["REQ","s",{"limit":0}]"#])?
+            assert heard(mut rig, mut c)
+                == [ok(a, true, ""), r#"["COUNT","n",{"count":1}]"#, event_line("s", a), r#"["EOSE","s"]"#]
+        }?
+    }
+}
+
+test "an event that expires while an earlier message of its write is handled is refused" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults, SlowCount } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let expires = "${nostr.Timestamp.now().secs + 1}"
+            let event = event_of(keys, .Custom(20_001), "brief", [["expiration", expires]])?
+            say_all(mut rig, mut c, [r#"["COUNT","a",{}]"#, publish_frame(event)])?
+            assert event.is_expired(nostr.Timestamp.now())
+            assert heard(mut rig, mut c) == [COUNTED, ok(event, false, "blocked: event is expired")]
+        }?
+    }
+}
+
+test "the event limiter is charged when the signature is checked, after an earlier slow message" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults, SlowCount } {
+        let rate = ratelimit.Config { rate: ratelimit.Rate.per_minute(60), burst: 1 }
+        with_rig(Config { rates: Rates { events: rate } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let a = note(keys, "first")?
+            let b = note(keys, "second")?
+            say_all(mut rig, mut c, [r#"["COUNT","a",{}]"#, publish_frame(a)])?
+            assert heard(mut rig, mut c) == [COUNTED, ok(a, true, "")]
+            say_to(mut rig, mut c, publish_frame(b))?
+            assert heard(mut rig, mut c) == [ok(b, false, "rate-limited: slow down")]
+        }?
+    }
+}
+
+test "binary messages count against what one turn takes" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let (near, far) = tcp_pair()?
+            defer std.sys.Net.close_quiet(move near)
+            let buffered = std.bytes.Bytes.new()
+            let payload = "b".repeat(8192)
+            for _ in 0..32 {
+                buffered.push_bytes([0x82, 0xfe, 0x20, 0, 0, 0, 0, 0])
+                buffered.push_str(payload)
+            }
+            push_count_frame(mut buffered)
+            let ends = std.sync.Channel.new<Option<Error>>(1)
+            defer ends.release()
+            serve_buffered(mut rig, move far, move buffered, ends.sink())
+            let hub = rig.hub.share()
+            defer hub_release(move hub)
+            hub.with { h =>
+                run_commands(h, mut rig.task, rig.commands)
+                turn(h, mut rig.task, 0)
+            }
+            assert rig.jobs.queue.with { ch => ch.len() } == 0
+        }?
+    }
+}
+
+/// Lets a subscriber's `COUNT` be answered while `events` wait for it, with the socket full for
+/// the first write of them.
+priv fn block_backlog(mut rig: Rig, mut c: wsocket.Conn, events: [nostr.Event])
+    needs { nostr.Store, Policy, Peers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log, std.test.Asserts }
+    fails { Error, nostr.Error, wsocket.Error } {
+    say_to(mut rig, mut c, r#"["REQ","s",{"limit":0}]"#)?
+    assert heard(mut rig, mut c) == [r#"["EOSE","s"]"#]
+    rig.held = true
+    say_to(mut rig, mut c, r#"["COUNT","n",{}]"#)?
+    for event in events { announce(mut rig, event)? }
+    let _ = run_queued(rig.jobs.queue)
+    let hub = rig.hub.share()
+    defer hub_release(move hub)
+    hub.with { h => run_commands(h, mut rig.task, rig.commands) }
+    provide { WriteBlocked } { hub.with { h => turn(h, mut rig.task, 0) } }
+    rig.held = false
+}
+
+test "an event that expires while its backlog waits for the socket is not sent" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let first = note(keys, "retained")?
+            let expires = "${nostr.Timestamp.now().secs + 1}"
+            let second = event_of(keys, .TextNote, "brief", [["expiration", expires]])?
+            block_backlog(mut rig, mut c, [first.clone(), second.clone()])?
+            std.sys.Clock.sleep(std.time.seconds(2))
+            assert second.is_expired(nostr.Timestamp.now())
+            assert heard(mut rig, mut c) == [r#"["COUNT","n",{"count":0}]"#, event_line("s", first)]
+        }?
+    }
+}
+
+test "a backlog that waits for the socket still counts against its limit" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { limits: Limits { max_backlog: 2 } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            let first = note(keys, "first")?
+            block_backlog(mut rig, mut c, [first.clone(), note(keys, "second")?])?
+            let relay = handle_of(rig)?
+            defer release_handle(move relay)
+            relay.broadcast(note(keys, "third")?)?
+            relay.broadcast(note(keys, "fourth")?)?
+            let hub = rig.hub.share()
+            defer hub_release(move hub)
+            hub.with { h => run_commands(h, mut rig.task, rig.commands) }
+            assert heard(mut rig, mut c)
+                == [r#"["COUNT","n",{"count":0}]"#, event_line("s", first), "[\"CLOSED\",\"s\",\"$OVERFLOW\"]"]
+        }?
+    }
+}
+
+/// Every read of a socket fails, and not as one that would block.
+priv layer ReadsFail: std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(_fd: std.os.Fd, mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Invalid, path: "read" }
+    }
+    ..
+}
+
+/// A masked text frame of any length, under the zero key.
+priv fn push_text_frame(mut into: std.bytes.Bytes, text: str) {
+    into.push_bytes([0x81, 0xff])
+    into.push_u64_be(text.len())
+    into.push_bytes([0, 0, 0, 0])
+    into.push_str(text)
+}
+
+test "a read failure met while reading ahead is reported by the next read" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        let (near, far) = tcp_pair()?
+        defer std.sys.Net.close_quiet(move near)
+        let c = wsocket.Conn.from_upgraded(move far, .Server)?
+        defer c.abort()
+        provide { ReadsFail } { assert c.poll_ahead() is .None }
+        let frame = std.bytes.Bytes.new()
+        push_count_frame(mut frame)
+        std.sys.Net.send(near, frame.view_of())?
+        assert (try c.poll()) is .Err(.Io { .. })
+    }
+}
+
+test "a failed connection that never takes its answers gives up its slot" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        let rig = open_rig(Config { limits: Limits { max_connections: .Some(1) }, rates: Rates { messages: per_minute(1) } })?
+        defer close_rig(move rig)
+        pump(mut rig)
+        let c = upgraded(mut rig)?
+        defer c.abort()
+        rig.held = true
+        say_all(mut rig, mut c, [r#"["COUNT","a",{}]"#, r#"["COUNT","b",{}]"#])?
+        let _ = run_queued(rig.jobs.queue)
+        rig.held = false
+        let hub = rig.hub.share()
+        defer hub_release(move hub)
+        provide { WriteBlocked } {
+            hub.with { h => run_commands(h, mut rig.task, rig.commands) }
+            assert hub.with { h => h.connections.load(.SeqCst) } == 1
+            std.sys.Clock.sleep(std.time.seconds(60))
+            hub.with { h => step(h, mut rig.task, rig.commands, mut rig.events, .Some(0)) }
+        }
+        assert hub.with { h => h.connections.load(.SeqCst) } == 0
+    }
+}
+
+test "an event left for the next batch counts against the bytes of that batch" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config { limits: Limits { max_event_bytes: 500_000 } }) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "x".repeat(262_144))?
+            let second = note(keys, "y".repeat(65_536))?
+            let buffered = std.bytes.Bytes.new()
+            push_count_frame(mut buffered)
+            push_text_frame(mut buffered, publish_frame(first))
+            push_text_frame(mut buffered, publish_frame(second))
+            let ends = std.sync.Channel.new<Option<Error>>(1)
+            defer ends.release()
+            let (near, far) = tcp_pair()?
+            defer std.sys.Net.close_quiet(move near)
+            serve_buffered(mut rig, move far, move buffered, ends.sink())
+            let hub = rig.hub.share()
+            defer hub_release(move hub)
+            // The first turn takes the `COUNT`, the second the first event alone.
+            for _ in 0..2 {
+                hub.with { h =>
+                    run_commands(h, mut rig.task, rig.commands)
+                    turn(h, mut rig.task, 0)
+                }
+                assert run_queued(rig.jobs.queue)
+            }
+            assert nostr.Store.status(first.id)? == .Stored
+            assert nostr.Store.status(second.id)? == .Unknown
+        }?
+    }
+}
+
 test "the messages of a connection are answered in order" {
     provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
         with_rig(Config {}) { mut rig =>
@@ -469,6 +952,54 @@ test "events arrive whole and in order over a socket that takes a part at a time
                 announce(mut rig, event)?
                 expected.push(event_line("live", event))
             }
+            assert heard(mut rig, mut c) == expected
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
+        }?
+    }
+}
+
+test "each subscription an event matches gets it once, in the order the subscriptions were made" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            // Both filters of the first match: it is one subscription all the same.
+            say_to(mut rig, mut c, "[\"REQ\",\"first\",{\"kinds\":[1]},{}]")?
+            say_to(mut rig, mut c, "[\"REQ\",\"second\",{}]")?
+            assert heard(mut rig, mut c) == ["[\"EOSE\",\"first\"]", "[\"EOSE\",\"second\"]"]
+            let one = note(keys, "one")?
+            let two = note(keys, "two")?
+            announce(mut rig, one)?
+            announce(mut rig, two)?
+            assert heard(mut rig, mut c) == [
+                event_line("first", one), event_line("second", one), event_line("first", two), event_line("second", two),
+            ]
+        }?
+    }
+}
+
+test "a backlog of more than one write arrives whole and in order" (seed: u64) {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, Defaults } {
+        with_rig(Config {}) { mut rig =>
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let c = upgraded(mut rig)?
+            defer c.abort()
+            say_to(mut rig, mut c, "[\"REQ\",\"live\",{}]")?
+            assert heard(mut rig, mut c) == ["[\"EOSE\",\"live\"]"]
+            rig.held = true
+            say_to(mut rig, mut c, "[\"COUNT\",\"pause\",{}]")?
+            let expected: Vec<str> = ["[\"COUNT\",\"pause\",{\"count\":0}]"]
+            for i in 0..8 {
+                let event = note(keys, "${"a".repeat(20_000)}$i")?
+                announce(mut rig, event)?
+                expected.push(event_line("live", event))
+            }
+            std.sim.TapeCtrl.seed(seed)
+            std.sim.NetCtrl.set_faults(std.sim.NetFaults { eagain_one_in: 3, short_io: true })
+            rig.held = false
             assert heard(mut rig, mut c) == expected
             std.sim.NetCtrl.set_faults(std.sim.NetFaults.none())
         }?

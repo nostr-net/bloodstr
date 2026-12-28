@@ -49,6 +49,32 @@ test "field operations obey the ring laws" {
     }
 }
 
+test "the variable time field operations agree with the constant time ones" {
+    for i in 0..60 {
+        for j in 0..12 {
+            let a = sample_fe(i)
+            let b = sample_fe(j)
+            assert same(fe_add_var(a, b), fe_add(a, b))
+            assert same(fe_sub_var(a, b), fe_sub(a, b))
+            assert same(fe_mul_var(a, b), fe_mul(a, b))
+        }
+        let a = sample_fe(i)
+        assert same(fe_neg_var(a), fe_neg(a))
+        assert same(fe_sqr_var(a), fe_sqr(a))
+        assert same(fe_inv_var(a), fe_inv(a))
+    }
+    // Inversions that halve often and by more than a limb at once.
+    for k in 0..4 {
+        for shift in 0..64 {
+            let limbs: [u64; 4] = [0; 4]
+            limbs[k] = 1u64 << shift
+            let a = Fe { n0: limbs[0], n1: limbs[1], n2: limbs[2], n3: limbs[3] }
+            assert same(fe_inv_var(a), fe_inv(a))
+            assert same(fe_inv_var(fe_neg(a)), fe_inv(fe_neg(a)))
+        }
+    }
+}
+
 test "field squares of minus one and minus two" {
     let minus_one = fe_neg(FE_ONE)
     assert same(fe_sqr(minus_one), FE_ONE)
@@ -115,6 +141,19 @@ test "wnaf digits are small odd numbers that sum to the scalar" {
             }
         }
     }
+}
+
+// The general Jacobian addition, the reference for the mixed one.
+priv fn gej_add(p: Gej, q: Gej) -> Gej {
+    if p.infinity { return q }
+    if q.infinity { return p }
+    let pzz = fe_sqr_var(p.z)
+    let qzz = fe_sqr_var(q.z)
+    let u1 = fe_mul_var(p.x, qzz)
+    let u2 = fe_mul_var(q.x, pzz)
+    let s1 = fe_mul_var(p.y, fe_mul_var(q.z, qzz))
+    let s2 = fe_mul_var(q.y, fe_mul_var(p.z, pzz))
+    gej_add_tail(p, u1, s1, fe_sub_var(u2, u1), s2, fe_mul_var(p.z, q.z))
 }
 
 priv fn same_point(a: Gej, b: Gej) -> bool {

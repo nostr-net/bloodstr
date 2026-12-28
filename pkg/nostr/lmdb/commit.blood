@@ -3,12 +3,15 @@ namespace nostr.lmdb
 
 priv enum Op {
     Save { event: nostr.Event, now: nostr.Timestamp }
+    /// The events of one [[nostr.Store.save_all]], saved in one transaction.
+    SaveAll { events: Vec<nostr.Event>, now: nostr.Timestamp }
     Delete(nostr.Filter)
     Clear
 }
 
 priv enum Done {
     Saved(nostr.Store.Outcome)
+    SavedAll(Vec<nostr.Store.Outcome>)
     Deleted(u64)
     Cleared
     Failed(nostr.Store.Error)
@@ -47,6 +50,40 @@ priv fn drop_queue(move q: Queue) {
 /// What a caller gets when the task committing for it went away.
 priv fn abandoned() -> Done { .Failed(nostr.Store.Error { kind: .Backend, detail: "the write was abandoned" }) }
 
+priv fn save_events(store: State, events: [nostr.Event]) -> Vec<nostr.Store.Outcome>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    // An event that is refused before writing ends the batch there.
+    let batch: Vec<nostr.Event> = Vec.with_capacity(events.len())
+    let refused: Option<nostr.Store.Error> = .None
+    for event in events {
+        if store.options.apply_deletions && event.kind == .Deletion {
+            if (try check_recordable(event)) is .Err(e) {
+                refused = .Some(move e)
+                break
+            }
+        }
+        batch.push(event.clone())
+    }
+    // Ephemeral events are answered without waiting for the writer.
+    let out: Vec<nostr.Store.Outcome> = if all_ephemeral(batch.view_of()) {
+        [.Rejected(.Ephemeral) for _ in 0..batch.len()]
+    } else {
+        match submit(store, .SaveAll { events: move batch, now: nostr.Timestamp.now() }) {
+            .SavedAll(outcomes) => outcomes
+            .Failed(e) => fail e.clone()
+            .Saved(_) | .Deleted(_) | .Cleared => unreachable_reply()?
+        }
+    }
+    if refused is .Some(e) { fail e.clone() }
+    out
+}
+
+priv fn all_ephemeral(events: [nostr.Event]) -> bool {
+    for event in events { if !event.kind.is_ephemeral() { return false } }
+    true
+}
+
 priv fn save_event(store: State, event: nostr.Event) -> nostr.Store.Outcome
     needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
 {
@@ -56,7 +93,7 @@ priv fn save_event(store: State, event: nostr.Event) -> nostr.Store.Outcome
     match submit(store, .Save { event: event.clone(), now: nostr.Timestamp.now() }) {
         .Saved(outcome) => outcome
         .Failed(e) => fail e.clone()
-        .Deleted(_) | .Cleared => unreachable_reply()?
+        .SavedAll(_) | .Deleted(_) | .Cleared => unreachable_reply()?
     }
 }
 
@@ -76,12 +113,26 @@ priv fn delete_events(store: State, filter: nostr.Filter) -> u64 needs { std.sys
     match submit(store, .Delete(filter.clone())) {
         .Deleted(count) => count
         .Failed(e) => fail e.clone()
-        .Saved(_) | .Cleared => unreachable_reply()?
+        .Saved(_) | .SavedAll(_) | .Cleared => unreachable_reply()?
     }
 }
 
 priv fn clear_events(store: State) needs { std.sys.Fs } fails { nostr.Store.Error } {
     if submit(store, .Clear) is .Failed(e) { fail e.clone() }
+}
+
+/// Mends the list of expiring events in a transaction of its own. The count that asks has its
+/// answer already, so this waits for no writer, and a file that cannot be written, or has no room,
+/// is left as it is.
+priv fn relist(store: State) needs { std.sys.Fs } {
+    let covered = 0u64
+    let mended: Result<(), lmdb.Error> = try store.env.try_write { mut w =>
+        let rebuilt = list_expiry(mut w, store.dbs)?
+        if !rebuilt { mend_expiry(mut w, store.dbs)? }
+        if rebuilt || w.changed() { stamp_expiry(mut w, store.dbs)? }
+        covered = if w.changed() { w.as_read().id() } else { w.as_read().id() - 1 }
+    }
+    if mended is .Ok(_) { store.checked.store(covered, .Release) }
 }
 
 /// Every operation is answered in its own shape; anything else is a fault of the queue.
@@ -92,6 +143,11 @@ priv fn unreachable_reply<T>() -> T fails { nostr.Store.Error } {
 priv fn apply(mut w: lmdb.WriteTxn, store: State, op: Op, mut key: std.bytes.Bytes) -> Done fails { lmdb.Error } {
     match op {
         .Save { event, now } => .Saved(save(mut w, store, event, now, mut key)?)
+        .SaveAll { events, now } => {
+            let out: Vec<nostr.Store.Outcome> = Vec.with_capacity(events.len())
+            for event in events { out.push(save(mut w, store, event, now, mut key)?) }
+            .SavedAll(out)
+        }
         .Delete(filter) => .Deleted(delete_matching(mut w, store.dbs, filter, mut key)?)
         .Clear => {
             clear_all(mut w, store.dbs)?
@@ -102,12 +158,19 @@ priv fn apply(mut w: lmdb.WriteTxn, store: State, op: Op, mut key: std.bytes.Byt
 
 /// One write transaction over `ops`; on failure nothing of it is written.
 priv fn commit_group(store: State, ops: [Op]) -> Vec<Done> needs { std.sys.Fs } fails { lmdb.Error } {
-    store.env.write { mut w =>
+    let rebuilt_in = std.u64.MAX
+    let done: Vec<Done> = store.env.write { mut w =>
         let key = std.bytes.Bytes.with_capacity(256)
+        let rebuilt = list_expiry(mut w, store.dbs)?
         let out: Vec<Done> = Vec.with_capacity(ops.len())
         for op in ops { out.push(apply(mut w, store, op, mut key)?) }
+        // A transaction that writes nothing keeps its predecessor's ID, and so its stamp.
+        if rebuilt || w.changed() { stamp_expiry(mut w, store.dbs)? }
+        if rebuilt { rebuilt_in = w.as_read().id() }
         out
     }?
+    if rebuilt_in != std.u64.MAX { store.checked.store(rebuilt_in, .Release) }
+    done
 }
 
 /// Commits the operations in one transaction. When that fails, each gets its own, so that one
@@ -116,12 +179,32 @@ priv fn commit(store: State, ops: [Op]) -> Vec<Done> needs { std.sys.Fs } {
     match move try commit_group(store, ops) {
         .Ok(done) => done
         .Err(error) => {
-            if ops.len() == 1 { return [.Failed(backend(error))] }
+            if ops.len() == 1 {
+                if ops[0] is .SaveAll { events, now } && events.len() > 1 {
+                    return [save_singly(store, events.view_of(), now)]
+                }
+                return [.Failed(backend(error))]
+            }
             let out: Vec<Done> = Vec.with_capacity(ops.len())
             for i in 0..ops.len() { out.append_move(commit(store, ops[i..i + 1])) }
             out
         }
     }
+}
+
+/// A batch that cannot be written as one is written event by event, so that those before the one
+/// that fails stay saved.
+priv fn save_singly(store: State, events: [nostr.Event], now: nostr.Timestamp) -> Done needs { std.sys.Fs } {
+    let out: Vec<nostr.Store.Outcome> = Vec.with_capacity(events.len())
+    for event in events {
+        let one: Vec<Op> = [.Save { event: event.clone(), now }]
+        let done = commit(store, one.view_of())
+        match done.pop() catch { std.NotFound { .. } => abandoned() } {
+            .Saved(outcome) => out.push(outcome),
+            other => return other,
+        }
+    }
+    .SavedAll(out)
 }
 
 /// Queues an operation; true when no one is committing, so the caller has to.

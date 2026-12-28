@@ -21,6 +21,9 @@ pub layer Open(path: str): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sy
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
         save_event(db, event, Options {})?
     }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        save_events(db, events, Options {})?
+    }
     fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } { stored_status(db, id)? }
     fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } { stored_event(db, id)? }
     fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } { stored_events(db, filter)? }
@@ -42,6 +45,9 @@ pub layer OpenWith(path: str, options: Options): nostr.Store needs { std.sys.Clo
     defer close(move db)
 
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(db, event, options)? }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        save_events(db, events, options)?
+    }
     fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } { stored_status(db, id)? }
     fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } { stored_event(db, id)? }
     fn query(filter: nostr.Filter) -> Vec<nostr.Event> fails { nostr.Store.Error } { stored_events(db, filter)? }
@@ -60,6 +66,9 @@ pub layer Memory: nostr.Store needs { std.sys.Clock, std.sys.Random } fails { no
 
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
         provide { std.sys.Fs.Empty } { save_event(db, event, Options {})? }
+    }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        provide { std.sys.Fs.Empty } { save_events(db, events, Options {})? }
     }
     fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
         provide { std.sys.Fs.Empty } { stored_status(db, id)? }
@@ -117,6 +126,20 @@ priv fn in_store<T>(move result: Result<T, Failure>) -> T fails { nostr.Store.Er
         .Ok(value) => move value
         .Err(f) => fail store_error(f)
     }
+}
+
+priv fn save_events(db: Connection, events: [nostr.Event], options: Options) -> Vec<nostr.Store.Outcome>
+    needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error }
+{
+    let now = nostr.Timestamp.now()
+    let batch: Result<Vec<nostr.Store.Outcome>, Failure> = try {
+        std.sync.Mutex.with(db.db) { mut c => save_batch(mut c, events, options, now)? }
+    }
+    if batch is .Ok(outcomes) { return outcomes.clone() }
+    // Nothing of the batch is kept: saved one by one, those before the one that fails stay.
+    let out: Vec<nostr.Store.Outcome> = Vec.with_capacity(events.len())
+    for event in events { out.push(save_event(db, event, options)?) }
+    out
 }
 
 priv fn save_event(db: Connection, event: nostr.Event, options: Options) -> nostr.Store.Outcome

@@ -143,6 +143,15 @@ priv fn take_from(mut mail: Mail) -> Option<Reply> {
     .Some(move reply)
 }
 
+/// The next reply that is already there, if it is an event.
+priv fn take_queued_event(client: Hub, ticket: Ticket) -> Option<Reply> {
+    client.post.with { mut post =>
+        let .Some(i) = find_mail(post, ticket.id) else { return .None }
+        if !(post.boxes[i].replies.front() is .Some(.Event { .. })) { return .None }
+        take_from(mut post.boxes[i])
+    }
+}
+
 /// The next reply that is already there.
 priv fn take_reply(client: Hub, ticket: Ticket) -> Option<Reply> {
     client.post.with { mut post =>

@@ -28,7 +28,7 @@ priv struct Hub {
     priv leaving: std.sync.Mutex<Vec<std.sync.Shared<Link>>>
     priv watchers: std.sync.Mutex<Vec<Ticket>>
     priv subscriptions: std.sync.Mutex<Vec<Consumer>>
-    priv verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>
+    priv checker: Checker
     priv tracked: std.sync.Mutex<Tracked>
     /// One refresh of relay lists at a time.
     priv refreshing: std.sync.Semaphore
@@ -135,7 +135,7 @@ priv fn open_hub(move config: Config, hosted: bool) -> Hub {
         leaving: std.sync.Mutex.new(Vec.new_linear()),
         watchers: std.sync.Mutex.new([]),
         subscriptions: std.sync.Mutex.new([]),
-        verified: new_verified(),
+        checker: new_checker(),
         tracked: std.sync.Mutex.new(Tracked {}),
         refreshing: std.sync.Semaphore.new(1),
         stopping: std.sync.WaitFlag.new(),
@@ -155,7 +155,7 @@ priv fn release_hub(move hub: std.sync.Shared<Hub>) needs { std.sys.Net, std.sys
 priv fn close_hub(move hub: Hub) needs { std.sys.Net, std.sys.Poll } {
     let Hub {
         settings: _, proxy: _, max_relays: _, subscription_buffer: _, outbox: _, hosted: _, table, post, ids: _, starts,
-        unborn, leaving, watchers, subscriptions, verified, tracked, refreshing: _, stopping,
+        unborn, leaving, watchers, subscriptions, checker, tracked, refreshing: _, stopping,
     } = move hub
     table.into_inner().drain_with { move entry => drop_entry(move entry) }
     drop_post(move post)
@@ -164,7 +164,7 @@ priv fn close_hub(move hub: Hub) needs { std.sys.Net, std.sys.Poll } {
     leaving.into_inner().drain_with { move link => release_link(move link) }
     let _ = watchers.into_inner()
     let _ = subscriptions.into_inner()
-    let _ = verified.into_inner()
+    drop_checker(move checker)
     let _ = tracked.into_inner()
     stopping.close()
 }

@@ -1,0 +1,389 @@
+/// The list of expiring events that counting relies on, and saving a batch at once.
+namespace nostr.lmdb
+
+priv fn expiring(keys: nostr.Keys, content: str, at: u64) -> nostr.Event
+    needs { std.sys.Clock, std.sys.Random } fails { nostr.Error }
+{
+    signed(keys, .TextNote, content, [["expiration", "$at"]], 1700000000)?
+}
+
+/// The count over all of time and over a range that holds every event of these tests.
+priv fn counts() -> (u64, u64) needs { nostr.Store } fails { nostr.Store.Error } {
+    let ranged = nostr.Filter { since: .Some(nostr.Timestamp.from_secs(1)) }
+    (nostr.Store.count(nostr.Filter {})?, nostr.Store.count(ranged)?)
+}
+
+test "counts are right with no, some and only expired events" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        with_dir { path =>
+            provide { std.sys.Clock.Test, nostr.lmdb.Open(path) } {
+                let soon = nostr.Timestamp.now().secs + 10
+                assert counts()? == (0, 0)
+                assert nostr.Store.save(expiring(keys, "first", soon)?)? == .Stored
+                assert nostr.Store.save(expiring(keys, "second", soon + 10)?)? == .Stored
+                assert counts()? == (2, 2)
+                std.time.sleep(std.time.seconds(15))
+                assert counts()? == (1, 1)
+                assert nostr.Store.save(note(keys, "lasting")?)? == .Stored
+                assert counts()? == (2, 2)
+                std.time.sleep(std.time.seconds(10))
+                assert counts()? == (1, 1)
+                assert nostr.Store.delete(nostr.Filter {})? == 3
+                assert counts()? == (0, 0)
+                let far = expiring(keys, "far", soon + 1000)?
+                assert nostr.Store.save(far)? == .Stored
+                nostr.Store.clear()?
+                assert counts()? == (0, 0)
+            }
+        }?
+    }
+}
+
+/// Writes an event as a program that does not keep the list does: record and time index only.
+priv fn write_around(mut w: lmdb.WriteTxn, dbs: Dbs, event: nostr.Event) fails { lmdb.Error } {
+    let buffer = std.bytes.Bytes.new()
+    let start = encode_event(event, mut buffer)
+    let bytes: [u8] = buffer.view_of()[start..]
+    w.put(dbs.events, event.id.bytes, bytes)?
+    let key = std.bytes.Bytes.new()
+    set_index(mut w, dbs.ci, .Time, decode_event(bytes)?, mut key, false)?
+}
+
+/// Removes it the same way.
+priv fn remove_around(mut w: lmdb.WriteTxn, dbs: Dbs, event: nostr.Event) fails { lmdb.Error } {
+    let buffer = std.bytes.Bytes.new()
+    let start = encode_event(event, mut buffer)
+    let _ = w.delete(dbs.events, event.id.bytes)?
+    let key = std.bytes.Bytes.new()
+    set_index(mut w, dbs.ci, .Time, decode_event(buffer.view_of()[start..])?, mut key, true)?
+}
+
+priv fn listed(store: State) -> bool needs { std.sys.Fs } fails { lmdb.Error } {
+    store.env.read { t => expiry_listed(t, store.dbs, t.id())? }?
+}
+
+priv fn count_at(store: State, now: u64) -> u64 needs { std.sys.Fs } fails { lmdb.Error } {
+    store.env.read { t => count_of(t, store.dbs, nostr.Filter {}, now, list_trusted(t, store.dbs, store.checked)?)? }?
+}
+
+test "a write that goes around the list is counted, and the next write lists it" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let gone = expiring(keys, "gone", 100)?
+        let lasting = note(keys, "lasting")?
+        let later = note(keys, "later")?
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, lasting)? == .Stored
+                assert listed(store)?
+                writing(store) { mut w => write_around(mut w, store.dbs, gone)? }?
+                assert !listed(store)?
+                assert count_at(store, 200)? == 1
+                assert count_at(store, 50)? == 2
+                assert put(store, later)? == .Stored
+                assert listed(store)?
+                assert count_at(store, 200)? == 2
+                // Removed behind the store's back: the entry of the list outlives the event.
+                writing(store) { mut w => remove_around(mut w, store.dbs, gone)? }?
+                assert count_at(store, 200)? == 2
+            }?
+            // The first count lists what was written while the store was closed.
+            opened(path) { store =>
+                assert stored_count(store, nostr.Filter {})? == 2
+                assert listed(store)?
+                assert count_at(store, 200)? == 2
+                writing(store) { mut w => write_around(mut w, store.dbs, gone)? }?
+            }?
+            opened(path) { store =>
+                assert !listed(store)?
+                assert stored_count(store, nostr.Filter {})? == 2
+                assert listed(store)?
+                assert count_at(store, 200)? == 2
+                assert count_at(store, 50)? == 3
+            }?
+        }?
+    }
+}
+
+priv fn save_in_batches() needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error } {
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let first = note(keys, "first")?
+    let fleeting = signed(keys, .Custom(20000), "fleeting", [], 1)?
+    let second = note(keys, "second")?
+    let batch = [first.clone(), fleeting, first.clone(), second.clone()]
+    let outcomes = nostr.Store.save_all(batch)?
+    assert outcomes == [.Stored, .Rejected(.Ephemeral), .Rejected(.Duplicate), .Stored]
+    assert nostr.Store.count(nostr.Filter {})? == 2
+    assert nostr.Store.save_all([])?.is_empty()
+}
+
+test "a batch answers as saving its events one by one does" {
+    provide { std.sys.Host } {
+        with_dir { path => provide { nostr.lmdb.Open(path) } { save_in_batches()? } }?
+    }
+}
+
+priv fn fail_in_the_middle(refused: nostr.Event, kind: nostr.Store.Error.Kind, keys: nostr.Keys)
+    needs { nostr.Store, std.sys.Clock, std.sys.Random } fails { nostr.Error, nostr.Store.Error }
+{
+    let before = note(keys, "before $kind")?
+    let after = note(keys, "after $kind")?
+    let result: Result<Vec<nostr.Store.Outcome>, nostr.Store.Error> =
+        try nostr.Store.save_all([before.clone(), refused.clone(), after.clone()])
+    match result {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.kind == kind,
+    }
+    assert nostr.Store.event(before.id)?.is_some()
+    assert nostr.Store.event(after.id)?.is_none()
+}
+
+test "a batch keeps what was saved before the event that fails" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let long = "x".repeat(600)
+        let unrecordable = deletion_of(keys, [], ["30000:${keys.public_key().to_hex()}:$long"])?
+        let too_large = note(keys, "y".repeat(200000))?
+        with_dir { path =>
+            provide { nostr.lmdb.OpenWith(path, map_size: 131072) } {
+                fail_in_the_middle(unrecordable, .Unsupported, keys)?
+                fail_in_the_middle(too_large, .Backend, keys)?
+            }
+        }?
+    }
+}
+
+/// Batches and single saves of the same events from several tasks: each event is stored once.
+priv fn batches_beside_saves() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let keys = nostr.Keys.generate()?
+    defer keys.wipe()
+    let events = numbered(keys, 120)?
+    let parts: Vec<u64> = [0u64, 1, 2, 3, 4, 5]
+    let stored: Vec<u64> = std.tasks.par_map(parts.view_of()) { part => saved_of(events.view_of(), part) }
+    let total: u64 = 0
+    for count in stored { total += count }
+    assert total == 120
+    assert nostr.Store.count(nostr.Filter {})? == 120
+}
+
+/// How many events the task `part` stored: the even ones save every event in a batch, the odd
+/// ones one by one.
+priv fn saved_of(events: [nostr.Event], part: u64) -> u64 needs { nostr.Store } {
+    let stored: u64 = 0
+    if part % 2 == 0 {
+        let result: Result<Vec<nostr.Store.Outcome>, nostr.Store.Error> = try nostr.Store.save_all(events)
+        if result is .Ok(outcomes) {
+            for outcome in outcomes { if outcome.is_stored() { stored += 1 } }
+        }
+    } else {
+        for event in events { if code(event) == 1 { stored += 1 } }
+    }
+    stored
+}
+
+test "batches beside single saves store each event once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_dir { path => provide { nostr.lmdb.OpenWith(path, max_readers: 64) } { batches_beside_saves()? } }?
+    }
+}
+
+test "an ephemeral event of a batch that fails is not stored" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let passing = signed(keys, .Custom(20001), "passing", [], 1)?
+        let too_large = note(keys, "y".repeat(200000))?
+        with_dir { path =>
+            provide { nostr.lmdb.OpenWith(path, map_size: 131072) } {
+                let result = try nostr.Store.save_all([passing.clone(), too_large.clone()])
+                assert result is .Err(e) && e.kind == .Backend
+                assert nostr.Store.event(passing.id)?.is_none()
+            }
+        }?
+    }
+}
+
+priv layer NoWriter: std.sys.Fs needs { std.sys.Fs } {
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        if how is .Exclusive { fail std.sys.IoError { kind: .Denied, path: "lock.mdb" } }
+        std.sys.Fs.lock(fd, how)?
+    }
+    ..
+}
+
+test "a batch with nothing to write needs no writer" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let passing = signed(keys, .Custom(20001), "passing", [], 1)?
+        with_dir { path =>
+            opened(path) { store =>
+                provide { NoWriter } {
+                    let none = try save_events(store, [])
+                    assert none is .Ok(out) && out.is_empty()
+                    let ephemeral = try save_events(store, [passing.clone()])
+                    assert ephemeral is .Ok(out) && out == [.Rejected(.Ephemeral)]
+                }
+            }?
+        }?
+    }
+}
+
+test "a version 3 file that is full to its map size opens and counts" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let prior = note(keys, "prior")?
+        with_dir { path =>
+            {
+                let env = lmdb.Env.open(path, max_dbs: 12, map_size: 32768)?
+                defer env.close()
+                env.write { mut w =>
+                    let .Ok(dbs) = prepare(mut w)? else { fail lmdb.Error.Corrupted }
+                    let key = std.bytes.Bytes.new()
+                    store_event(mut w, dbs, prior, mut key)?
+                }?
+                // The last page of the map.
+                assert env.info()?.last_page == 7
+            }
+            let result = try {
+                provide { nostr.lmdb.OpenWith(path, map_size: 32768) } {
+                    assert nostr.Store.event(prior.id)?.is_some()
+                    assert nostr.Store.count(nostr.Filter {})? == 1
+                }
+            }
+            assert result is .Ok(_)
+        }?
+    }
+}
+
+/// Lays out what a compacting copy of a store holding `original` with `stamp` keeps, numbered from
+/// transaction 1, and lets a program that does not keep the list replace the event in one more.
+priv fn copy_and_replace(path: str, original: nostr.Event, replacement: nostr.Event, stamp: [u8])
+    needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { lmdb.Error }
+{
+    let env = lmdb.Env.open(path, max_dbs: 12)?
+    defer env.close()
+    env.write { mut w =>
+        let .Ok(dbs) = prepare(mut w)? else { fail lmdb.Error.Corrupted }
+        let key = std.bytes.Bytes.new()
+        store_event(mut w, dbs, original, mut key)?
+        w.put(dbs.metadata, EXPIRY_STAMP, stamp)?
+    }?
+    env.write { mut w =>
+        let .Ok(dbs) = prepare(mut w)? else { fail lmdb.Error.Corrupted }
+        let key = std.bytes.Bytes.new()
+        assert remove_event(mut w, dbs, original.id.bytes, mut key)?
+        write_around(mut w, dbs, replacement)?
+    }?
+    assert env.info()?.last_txn == 2
+}
+
+test "a stamp that happens to match after a compacting copy is not trusted" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let prior = signed(keys, .Metadata, "{}", [], 5)?
+        let newer = signed(keys, .Metadata, "{ }", [["expiration", "100"]], 10)?
+        let stamp: Vec<u8> = []
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, prior)? == .Stored
+                reading(store) { t => stamp = (t.get(store.dbs.metadata, EXPIRY_STAMP)? ?? b"").to_vec() }?
+            }?
+        }?
+        with_dir { path =>
+            copy_and_replace(path, prior, newer, stamp.view_of())?
+            opened(path) { store =>
+                assert stored_count(store, nostr.Filter {})? == 0
+            }?
+        }?
+    }
+}
+
+test "opening does not read the events" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            opened(path) { store =>
+                // A record that no scan of the expiring events can decode.
+                writing(store) { mut w => w.put(store.dbs.events, "k".repeat(32), "expiration")? }?
+            }?
+            opened(path) { store =>
+                let counted = try stored_count(store, nostr.Filter {})
+                assert counted is .Err(e) && e.kind == .Corrupt
+            }?
+        }?
+    }
+}
+
+/// Both tasks make the first count of the process.
+priv fn count_twice() needs { nostr.Store, std.tasks.Tasks } fails { nostr.Store.Error } {
+    let asked: Vec<u64> = [0u64, 1]
+    let counts: Vec<u64> = std.tasks.par_map(asked.view_of()) { _ =>
+        let count: Result<u64, nostr.Store.Error> = try nostr.Store.count(nostr.Filter {})
+        count.unwrap_or(0)
+    }
+    assert counts == [1u64, 1]
+    assert nostr.Store.count(nostr.Filter {})? == 1
+}
+
+test "two first counts at once are both right" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let gone = expiring(keys, "gone", 100)?
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, note(keys, "lasting")?)? == .Stored
+                writing(store) { mut w => write_around(mut w, store.dbs, gone)? }?
+            }?
+            provide { nostr.lmdb.Open(path) } { count_twice()? }
+        }?
+    }
+}
+
+test "a snapshot older than the mended list reads the events" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let prior = signed(keys, .Metadata, "{}", [], 5)?
+        let newer = signed(keys, .Metadata, "{ }", [["expiration", "100"]], 10)?
+        let stamp: Vec<u8> = []
+        with_dir { path =>
+            opened(path) { store =>
+                assert put(store, prior)? == .Stored
+                reading(store) { t => stamp = (t.get(store.dbs.metadata, EXPIRY_STAMP)? ?? b"").to_vec() }?
+            }?
+        }?
+        with_dir { path =>
+            copy_and_replace(path, prior, newer, stamp.view_of())?
+            opened(path) { store =>
+                reading(store) { held =>
+                    // Another count mends the list while this snapshot is held.
+                    assert stored_count(store, nostr.Filter {})? == 0
+                    let trusted = list_trusted(held, store.dbs, store.checked)?
+                    assert count_of(held, store.dbs, nostr.Filter {}, 200, trusted)? == 0
+                }?
+            }?
+        }?
+    }
+}
+
+test "a count does not wait for a writer the caller holds" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            provide { nostr.lmdb.Open(path) } {
+                let other = lmdb.Env.open(path, max_dbs: 12)?
+                defer other.close()
+                other.write { mut _w => assert nostr.Store.count(nostr.Filter {})? == 0 }?
+            }
+        }?
+    }
+}

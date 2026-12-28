@@ -383,3 +383,84 @@ test "a deletion that arrived early counts after deletions are turned off" {
         }
     }
 }
+
+test "conformance: batches" {
+    provide { std.sys.Host } { provide { nostr.sqlite.Memory } { nostr.testing.check_save_all()? } }
+}
+
+test "an event the schema cannot hold keeps those before it in a batch" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.MemFs } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let first = note(keys, "first", 1000)?
+        let impossible = note(keys, "impossible", std.u64.MAX)?
+        let after = note(keys, "after", 1001)?
+        provide { nostr.sqlite.Open("/events.db") } {
+            let batch = [first.clone(), impossible, after.clone()]
+            let saved = try nostr.Store.save_all(batch)
+            assert saved is .Err(_)
+        }
+        provide { nostr.sqlite.Open("/events.db") } {
+            assert nostr.Store.status(first.id)? == .Stored
+            assert nostr.Store.status(after.id)? == .Unknown
+        }
+    }
+}
+
+test "statements kept by an open store see what another connection writes" {
+    provide { std.sys.Host } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let dir = std.r#test.TempDir.with_prefix("nostr-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = std.path.join(dir.path(), "events.db")
+        let by_author = nostr.Filter { authors: .Some([keys.public_key()]) }
+        provide { nostr.sqlite.Open(path) } {
+            assert put(note(keys, "first", 1000)?)? is .Stored
+            assert total(by_author)? == 1
+            raw(path, "CREATE TABLE unrelated(x)")?
+            raw(path, "INSERT INTO events (id, pubkey, created_at, kind, content, tags, sig) VALUES (zeroblob(32), x'${keys.public_key().to_hex()}', 5, 1, '', '[[\"expiration\",\"1\"]]', zeroblob(64))")?
+            assert total(by_author)? == 1
+            assert put(note(keys, "second", 1001)?)? is .Stored
+            assert total(by_author)? == 2
+            assert found(by_author)?.len() == 2
+        }
+    }
+}
+
+/// Has another connection commit an expired event when the file is locked for the `after_lock`th time.
+priv layer Interleave(path: str, after_lock: u64): std.sys.Fs needs { std.sys.Fs } {
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } {
+        std.sys.Fs.lock(fd, how)?
+        let n = std.sync.Mutex.with(calls) { mut count =>
+            count += 1
+            count
+        }
+        if n == after_lock {
+            let write = try raw(path, "INSERT INTO events (id, pubkey, created_at, kind, content, tags, sig) VALUES (zeroblob(32), zeroblob(32), 5, 1, '', '[[\"expiration\",\"1\"]]', zeroblob(64))")
+            assert write is .Ok(_)
+        }
+    }
+    ..
+}
+
+test "a count does not take in an expired event committed while it runs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nostr-sqlite")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fired = false
+        // Every lock a count takes, in turn.
+        for i in 1u64..16 {
+            let path = std.path.join(dir.path(), "events$i.db")
+            let db = open_file(path)?
+            defer close(move db)
+            assert stored_count(db, nostr.Filter {})? == 0
+            let seen: u64 = 0
+            provide { Interleave(path, i) } { seen = stored_count(db, nostr.Filter {})? }
+            if stored_status(db, nostr.EventId { bytes: [0; 32] })? == .Stored { fired = true }
+            std.test.assert_eq("count with a commit at lock $i", seen, 0)
+        }
+        assert fired
+    }
+}

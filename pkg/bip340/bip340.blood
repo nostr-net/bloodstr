@@ -156,10 +156,31 @@ pub fn Keypair.sign(k: Keypair, msg: [u8], aux: [u8; 32]) -> [u8; 64] {
     sig
 }
 
+/// An x-only public key prepared for verification: checking several signatures of one key costs
+/// less with it than [[verify]] does each time. It holds 768 bytes of multiples of the key.
+pub struct VerifyKey {
+    /// The first is the point of the key.
+    priv odd: OddMultiples
+}
+
+/// Prepares the x-only key `pubkey`; `.None` when it is not the x coordinate of a curve point.
+pub fn VerifyKey.parse(pubkey: [u8; 32]) -> Option<VerifyKey> {
+    let p = Ge { x: FE_ZERO, y: FE_ZERO }
+    if !lift_x(pubkey, mut p) { return .None }
+    .Some(VerifyKey { odd: odd_multiples(p) })
+}
+
 /// Whether `sig` is a valid BIP-340 signature of `msg` by the x-only key `pubkey`.
 pub fn verify(pubkey: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
-    let p = Ge { x: FE_ZERO, y: FE_ZERO }
-    if !lift_x(pubkey, mut p) { return false }
+    match VerifyKey.parse(pubkey) {
+        .Some(key) => key.verify(msg, sig)
+        .None => false
+    }
+}
+
+/// Whether `sig` is a valid BIP-340 signature of `msg` by `key`.
+pub fn VerifyKey.verify(key: VerifyKey, msg: [u8], sig: [u8; 64]) -> bool {
+    let pubkey = fe_to_bytes(key.odd.points[0].x)
     let rx: [u8; 32] = [0u8; 32]
     for i in 0..32 {
         rx[i] = sig[i]
@@ -169,12 +190,12 @@ pub fn verify(pubkey: [u8; 32], msg: [u8], sig: [u8; 64]) -> bool {
     let s = scalar_limbs(sig[32..64])
     if scalar_in_range(s) == 0 { return false }
     let e = challenge(rx, pubkey, msg)
-    let point = ecmult_verify(scalar_neg(e), p, s)
+    let point = ecmult_odd(scalar_neg(e), key.odd, s)
     if point.infinity { return false }
-    // R must have x = r and an even y.
-    let zi = fe_inv(point.z)
-    let zi2 = fe_sqr(zi)
-    fe_eq(fe_mul(point.x, zi2), r) && fe_mul(point.y, fe_mul(zi2, zi)).n0 & 1 == 0
+    // R must have x = r, which needs no division to check, and an even y.
+    if !fe_eq(point.x, fe_mul_var(r, fe_sqr_var(point.z))) { return false }
+    let zi = fe_inv_var(point.z)
+    fe_mul_var(point.y, fe_mul_var(fe_sqr_var(zi), zi)).n0 & 1 == 0
 }
 
 /// The x coordinate of the ECDH point with the public key `public_key` (its even-y point). The

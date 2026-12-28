@@ -8,6 +8,7 @@ Package {
         Dep { name: "bech32" }
         Dep { name: "ciphers" }
         Dep { name: "unicode" }
+        Dep { name: "cache", source: .Blood }
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

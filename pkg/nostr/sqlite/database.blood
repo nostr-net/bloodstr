@@ -24,9 +24,21 @@ priv fn describe(f: Failure) -> str {
     }
 }
 
+/// A statement kept for its next use.
+priv struct Prepared {
+    sql: str
+    statement: bsqlite.Statement
+}
+
+/// An open database and the statements prepared on it.
+priv struct Session {
+    db: bsqlite.Database
+    statements: Vec<Prepared>
+}
+
 /// One connection, used by one task at a time.
 priv struct Connection {
-    db: std.sync.Mutex<bsqlite.Database>
+    db: std.sync.Mutex<Session>
 }
 
 /// Opens the file at `path`, or a database in memory, and applies the `scripts` its schema lacks:
@@ -40,21 +52,39 @@ priv fn open_database(path: Option<str>, scripts: [str], foreign_keys: bool, ext
         .Some(file) => bsqlite.Database.open_rw_with_key(file, key) catch { e => fail engine(e) }
         .None => bsqlite.Database.open_memory_rw_with_key(key) catch { e => fail engine(e) }
     }
-    if (try prepare_schema(mut db, scripts, foreign_keys, extra)) is .Err(e) {
-        bsqlite.Database.close(move db)
+    let session = Session { db: move db, statements: Vec.new_linear() }
+    if (try prepare_schema(mut session, scripts, foreign_keys, extra)) is .Err(e) {
+        end(move session)
         fail e.clone()
     }
-    Connection { db: std.sync.Mutex.new(move db) }
+    Connection { db: std.sync.Mutex.new(move session) }
 }
 
 priv fn close(move connection: Connection) needs { std.sys.Fs } {
     let Connection { db } = move connection
-    bsqlite.Database.close(std.sync.Mutex.into_inner(move db))
+    end(std.sync.Mutex.into_inner(move db))
 }
 
-priv fn prepare_schema(mut db: bsqlite.Database, scripts: [str], foreign_keys: bool, extra: str) needs { std.sys.Fs } fails { Failure } {
-    db.set_busy_timeout(std.time.millis(5000))
-    if (try db.exec("PRAGMA journal_mode = WAL")) is .Err(_) { run(mut db, "PRAGMA journal_mode = DELETE")? }
+/// Ends the statements, then closes the database.
+priv fn end(move session: Session) needs { std.sys.Fs } {
+    let Session { db, statements } = move session
+    statements.drain_with { move prepared => finish(mut db, move prepared) }
+    bsqlite.Database.close(move db)
+}
+
+priv fn finish(mut db: bsqlite.Database, move prepared: Prepared) needs { std.sys.Fs } {
+    let Prepared { sql: _, statement } = move prepared
+    match move statement.finish(mut db) {
+        .Closed => {}
+        // It reported the failure when it ran.
+        .Failed(_) => {}
+        .WrongOwner(other) => release(move other)
+    }
+}
+
+priv fn prepare_schema(mut db: Session, scripts: [str], foreign_keys: bool, extra: str) needs { std.sys.Fs } fails { Failure } {
+    db.db.set_busy_timeout(std.time.millis(5000))
+    if (try db.db.exec("PRAGMA journal_mode = WAL")) is .Err(_) { run(mut db, "PRAGMA journal_mode = DELETE")? }
     if foreign_keys { run(mut db, "PRAGMA foreign_keys = ON")? }
     transaction(mut db) { mut tx =>
         upgrade(mut tx, scripts)?
@@ -63,7 +93,7 @@ priv fn prepare_schema(mut db: bsqlite.Database, scripts: [str], foreign_keys: b
     }?
 }
 
-priv fn upgrade(mut db: bsqlite.Database, scripts: [str]) needs { std.sys.Fs } fails { Failure } {
+priv fn upgrade(mut db: Session, scripts: [str]) needs { std.sys.Fs } fails { Failure } {
     let version = first_int(mut db, "PRAGMA user_version", [])? ?? 0
     if version < 0 { fail Failure.Corrupt("negative schema version") }
     if version.to_u64() > scripts.len() { fail Failure.Newer { found: version, known: scripts.len() } }
@@ -71,48 +101,51 @@ priv fn upgrade(mut db: bsqlite.Database, scripts: [str]) needs { std.sys.Fs } f
 }
 
 /// Runs `body` in a write transaction, committed only if it returns `true`.
-priv fn transaction(mut db: bsqlite.Database, body: (mut bsqlite.Database) -> bool from { body } fails E)
+priv fn transaction(mut db: Session, body: (mut Session) -> bool from { body } fails E)
     needs { std.sys.Fs } fails { Failure, E }
 {
-    run(mut db, "BEGIN IMMEDIATE")?
+    change(mut db, "BEGIN IMMEDIATE", [])?
     let committed = false
     defer {
-        if !committed && db.is_in_transaction() {
+        if !committed && db.db.is_in_transaction() {
             // The failure that led here is what the caller hears of.
-            match (try db.exec("ROLLBACK")) { .Ok(_) | .Err(_) => {} }
+            match (try db.db.exec("ROLLBACK")) { .Ok(_) | .Err(_) => {} }
         }
     }
     if body(mut db)? {
-        run(mut db, "COMMIT")?
+        change(mut db, "COMMIT", [])?
         committed = true
     }
 }
 
-/// Runs a script whose rows are not wanted.
-priv fn run(mut db: bsqlite.Database, sql: str) needs { std.sys.Fs } fails { Failure } {
-    let _ = db.exec(sql) catch { e => fail engine(e) }
+/// Runs a script whose rows are not wanted, and keeps nothing of it.
+priv fn run(mut db: Session, sql: str) needs { std.sys.Fs } fails { Failure } {
+    let _ = db.db.exec(sql) catch { e => fail engine(e) }
 }
 
-/// Runs one statement and returns how many rows it changed.
-priv fn change(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> i64 needs { std.sys.Fs } fails { Failure } {
-    db.exec_params(sql, params) catch { e => fail engine(e) }
+/// Runs a statement whose rows are not wanted.
+priv fn change(mut db: Session, sql: str, params: [bsqlite.OwnedVal]) needs { std.sys.Fs } fails { Failure } {
+    each(mut db, sql, params) { _ => .Ok(true) }?
+}
+
+/// The place of the statement for `sql`, prepared on first use. The texts are few: what varies is bound.
+priv fn prepared(mut db: Session, sql: str) -> u64 needs { std.sys.Fs } fails { Failure } {
+    for i in 0..db.statements.len() { if db.statements[i].sql == sql { return i } }
+    let statement = db.db.prepare(sql) catch { e => fail engine(e) }
+    db.statements.push_linear(Prepared { sql: sql.clone(), statement })
+    db.statements.len() - 1
 }
 
 /// Calls `row` with the statement on each result row until it returns `false`.
-priv fn each(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal], row: bsqlite.Statement -> Result<bool, Failure>)
+priv fn each(mut db: Session, sql: str, params: [bsqlite.OwnedVal], row: bsqlite.Statement -> Result<bool, Failure>)
     needs { std.sys.Fs } fails { Failure }
 {
-    let st = db.prepare(sql) catch { e => fail engine(e) }
-    let walked = try walk_rows(mut db, mut st, params, row)
-    match move st.finish(mut db) {
-        .Closed => walked?
-        // A statement that failed reports it again when it ends.
-        .Failed(e) => {
-            walked?
-            fail engine(e)
-        }
-        .WrongOwner(other) => release(move other)
-    }
+    let at = prepared(mut db, sql)?
+    let walked = try walk_rows(mut db.db, mut db.statements[at].statement, params, row)
+    let ended = try db.statements[at].statement.reset(mut db.db)
+    walked?
+    // A statement that failed reports it again when it ends.
+    if ended is .Err(e) { fail engine(e) }
 }
 
 priv fn walk_rows(mut db: bsqlite.Database, mut st: bsqlite.Statement, params: [bsqlite.OwnedVal], row: bsqlite.Statement -> Result<bool, Failure>)
@@ -141,7 +174,7 @@ priv fn release(move st: bsqlite.Statement) {
 }
 
 /// Whether a query returns any row.
-priv fn exists(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } fails { Failure } {
+priv fn exists(mut db: Session, sql: str, params: [bsqlite.OwnedVal]) -> bool needs { std.sys.Fs } fails { Failure } {
     let found = false
     each(mut db, sql, params) { _ =>
         found = true
@@ -151,7 +184,7 @@ priv fn exists(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -
 }
 
 /// The integer in the first column of the first row; `.None` without a row or for NULL.
-priv fn first_int(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Option<i64>
+priv fn first_int(mut db: Session, sql: str, params: [bsqlite.OwnedVal]) -> Option<i64>
     needs { std.sys.Fs } fails { Failure }
 {
     let found: Option<i64> = .None
@@ -202,7 +235,7 @@ priv fn id_column(st: bsqlite.Statement, column: u32) -> [u8; 32] fails { Failur
     out
 }
 
-/// A blob literal, `x'..'`. The engine only seeks on values written into the statement.
+/// A blob literal, `x'..'`, for lists written into a statement that is run once.
 priv fn blob(bytes: [u8]) -> str {
     let out = "x'"
     std.enc.push_hex(mut out, bytes, bytes.len())

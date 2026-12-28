@@ -251,3 +251,51 @@ test "oversized control frames cannot be sent" {
     assert c.tx.len() == 0
     assert c.state == .Open
 }
+
+test "a Text message given in parts is framed like the whole one" {
+    for n in [0u64, 125, 126, 65_535, 65_536] {
+        let head = "a".repeat(n / 3)
+        let body = "b".repeat(n - n / 3 - n / 5)
+        let tail = "c".repeat(n / 5)
+        let whole = str.with_capacity(n)
+        whole.push(head)
+        whole.push(body)
+        whole.push(tail)
+        assert whole.len() == n
+        for role in [Role.Server, Role.Client] {
+            let joined = proto_new(role, Config {}, "")
+            client_frame(mut joined, .Text(whole.clone()))
+            let parted = proto_new(role, Config {}, "")
+            parted.masks = [0x37, 0xfa, 0x21, 0x3d]
+            provide { std.sys.Random.Fixed } {
+                assert (try proto_send_text(mut parted, [head, body, tail])) is .Ok
+            }
+            assert sent(parted) == sent(joined)
+        }
+    }
+}
+
+test "no Text message in parts follows a Close" {
+    let p = server_with("")
+    client_frame(mut p, .Close(.None))
+    provide { std.sys.Random.Fixed } {
+        assert (try proto_send_text(mut p, ["late"])) is .Err(.Closed)
+    }
+    assert sent(p) == [0x88, 0x00]
+}
+
+@budget(max_heap_allocs: 0)
+priv fn send_in_parts(mut p: Proto, head: str, body: str) needs { std.sys.Random } fails { Error } {
+    proto_send_text(mut p, [head, body, "]"])?
+}
+
+test "queueing a Text message in parts allocates nothing once the buffer has room" {
+    let p = server_with("")
+    p.tx.reserve(4096)
+    let head = "a".repeat(100)
+    let body = "b".repeat(1000)
+    provide { std.sys.Random.Fixed } {
+        assert (try send_in_parts(mut p, head, body)) is .Ok
+    }
+    assert p.tx.len() == 1105
+}

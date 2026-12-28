@@ -34,11 +34,10 @@ priv fn told(mut r: Relay) -> Vec<str> {
     out
 }
 
-priv fn hear(mut r: Relay, text: str) needs { Admission, nostr.Outbox, std.Log } fails { cache.Error } {
-    let lru: cache.Lru<nostr.EventId, nostr.Signature> = cache.Lru.new(16)?
-    let verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>> = std.sync.Mutex.new(move lru)
-    received(mut r, text, 2 * SECOND, nostr.Timestamp.from_secs(1_700_000_001), verified)
-    let _ = verified.into_inner()
+priv fn hear(mut r: Relay, text: str) needs { Admission, nostr.Outbox, std.Log } {
+    let checker = new_checker()
+    received(mut r, text, 2 * SECOND, nostr.Timestamp.from_secs(1_700_000_001), checker)
+    drop_checker(move checker)
 }
 
 priv fn open_count(mut r: Relay) needs { std.Log } {
@@ -53,10 +52,10 @@ test "an authenticated retry has a fresh fetch deadline regardless of reply orde
         let r = open_machine(Config { ping_interval: .None, fetch_timeout: .Some(std.time.seconds(10)) })?
         open_count(mut r)
         r.authenticated = true
-        hear(mut r, "[\"CLOSED\",\"count-1\",\"auth-required: log in\"]")?
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"auth-required: log in\"]")
         tick(mut r, 11 * SECOND, 0)
         assert told(mut r).is_empty()
-        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":42}]")?
+        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":42}]")
         assert told(mut r) == ["count 42"]
     }
 }
@@ -66,10 +65,10 @@ test "only the matching COUNT answers a count" {
         let r = open_machine(Config {})?
         open_count(mut r)
         assert sent(mut r).len() == 1
-        hear(mut r, "[\"EOSE\",\"count-1\"]")?
-        hear(mut r, "[\"COUNT\",\"other\",{\"count\":7}]")?
+        hear(mut r, "[\"EOSE\",\"count-1\"]")
+        hear(mut r, "[\"COUNT\",\"other\",{\"count\":7}]")
         assert told(mut r).is_empty()
-        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":0}]")?
+        hear(mut r, "[\"COUNT\",\"count-1\",{\"count\":0}]")
         assert told(mut r) == ["count 0"]
         assert sent(mut r) == ["[\"CLOSE\",\"count-1\"]"]
     }
@@ -79,7 +78,7 @@ test "a count ends with the relay's refusal, a lost connection or its time" {
     provide { Machine } {
         let r = open_machine(Config {})?
         open_count(mut r)
-        hear(mut r, "[\"CLOSED\",\"count-1\",\"error: no counting here\"]")?
+        hear(mut r, "[\"CLOSED\",\"count-1\",\"error: no counting here\"]")
         assert told(mut r) == ["ended: the relay refused: error: no counting here"]
         open_count(mut r)
         lost(mut r, "reset by peer", 2 * SECOND, 0)
@@ -97,8 +96,8 @@ test "events under the number of a count or a reconciliation are not taken" {
         open_count(mut r)
         let ticket = Ticket { id: 2 }
         apply(mut r, .Open { ticket, id: "sync-1", filters: [nostr.Filter {}], mode: .Sync { message: "61", patience: SECOND } }, SECOND)
-        hear(mut r, event_frame("count-1")?)?
-        hear(mut r, event_frame("sync-1")?)?
+        hear(mut r, event_frame("count-1")?)
+        hear(mut r, event_frame("sync-1")?)
         assert told(mut r).is_empty()
     }
 }
@@ -108,7 +107,7 @@ test "a relay may end a reconciliation with CLOSED" {
         let r = open_machine(Config {})?
         apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "sync", filters: [nostr.Filter {}],
             mode: .Sync { message: "61", patience: SECOND } }, SECOND)
-        hear(mut r, "[\"CLOSED\",\"sync\",\"blocked: no reads\"]")?
+        hear(mut r, "[\"CLOSED\",\"sync\",\"blocked: no reads\"]")
         assert told(mut r) == ["ended: the relay refused: blocked: no reads"]
     }
 }
@@ -119,7 +118,7 @@ test "a reconciliation refused with auth-required is opened again once authentic
         apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "sync", filters: [nostr.Filter {}],
             mode: .Sync { message: "61", patience: SECOND } }, SECOND)
         let _ = sent(mut r)
-        hear(mut r, "[\"CLOSED\",\"sync\",\"auth-required: log in\"]")?
+        hear(mut r, "[\"CLOSED\",\"sync\",\"auth-required: log in\"]")
         assert told(mut r).is_empty()
         resend_waiting(mut r, 2 * SECOND)
         let again = sent(mut r)
@@ -146,10 +145,10 @@ test "a reconciliation takes one NEG-MSG for every frame it was sent" {
         let r = open_machine(Config {})?
         let ticket = Ticket { id: 2 }
         apply(mut r, .Open { ticket, id: "sync-1", filters: [nostr.Filter {}], mode: .Sync { message: "61", patience: SECOND } }, SECOND)
-        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6100\"]")? }
+        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6100\"]") }
         assert told(mut r) == ["negentropy 6100"]
         apply(mut r, .Send { id: "sync-1", message: "6101" }, SECOND)
-        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6102\"]")? }
+        for _ in 0..3 { hear(mut r, "[\"NEG-MSG\",\"sync-1\",\"6102\"]") }
         assert told(mut r) == ["negentropy 6102"]
     }
 }
@@ -166,8 +165,8 @@ priv fn publication(mut r: Relay, ticket: u64, id: nostr.EventId) needs { std.Lo
     apply(mut r, .Publish { ticket: Ticket { id: ticket }, event_id: id, frame: "[\"EVENT\"]" }, 2 * SECOND)
 }
 
-priv fn refuse_auth_required(mut r: Relay, id: nostr.EventId) needs { Admission, nostr.Outbox, std.Log } fails { cache.Error } {
-    hear(mut r, "[\"OK\",\"$id\",false,\"auth-required: log in\"]")?
+priv fn refuse_auth_required(mut r: Relay, id: nostr.EventId) needs { Admission, nostr.Outbox, std.Log } {
+    hear(mut r, "[\"OK\",\"$id\",false,\"auth-required: log in\"]")
 }
 
 test "an OK goes to a publication that waits for one, not to one that waits for authentication" {
@@ -177,8 +176,8 @@ test "an OK goes to a publication that waits for one, not to one that waits for 
         publication(mut r, 1, id)
         publication(mut r, 2, id)
         assert sent(mut r).len() == 2
-        refuse_auth_required(mut r, id)?
-        refuse_auth_required(mut r, id)?
+        refuse_auth_required(mut r, id)
+        refuse_auth_required(mut r, id)
         // Both wait for the authentication; neither has failed.
         assert told(mut r).is_empty()
         assert r.publishing[0].retry is .Waiting { .. } && r.publishing[1].retry is .Waiting { .. }
@@ -191,7 +190,7 @@ test "while an authentication is waited for, only its deadline wakes the machine
         let id = nostr.EventId { bytes: [7; 32] }
         publication(mut r, 1, id)
         assert sent(mut r).len() == 1
-        refuse_auth_required(mut r, id)?
+        refuse_auth_required(mut r, id)
         // Past the publication's own deadline there is nothing to do until the other one.
         let later = 10 * SECOND
         r.ping_at = 100 * SECOND
@@ -241,10 +240,10 @@ test "a late signer cannot answer a newer helper's challenge" {
 test "a new authentication challenge replaces the one being signed" {
     provide { Machine } {
         let r = open_machine(Config {})?
-        hear(mut r, "[\"AUTH\",\"first\"]")?
+        hear(mut r, "[\"AUTH\",\"first\"]")
         assert take_challenge(mut r) == .Some("first")
         // One at a time.
-        hear(mut r, "[\"AUTH\",\"second\"]")?
+        hear(mut r, "[\"AUTH\",\"second\"]")
         assert take_challenge(mut r) is .None
         apply(mut r, .Signed { epoch: r.epoch, event: .None }, 2 * SECOND)
         assert sent(mut r).is_empty()
@@ -255,13 +254,13 @@ test "a new authentication challenge replaces the one being signed" {
 test "a signature for an earlier connection is ignored" {
     provide { Machine } {
         let r = open_machine(Config {})?
-        hear(mut r, "[\"AUTH\",\"old\"]")?
+        hear(mut r, "[\"AUTH\",\"old\"]")
         let _ = take_challenge(mut r)
         let old = r.epoch
         lost(mut r, "reset by peer", 2 * SECOND, 0)
         let _ = dial_started(mut r, 20 * SECOND)
         connected(mut r, 20 * SECOND, nostr.Timestamp.from_secs(1_700_000_019))
-        hear(mut r, "[\"AUTH\",\"new\"]")?
+        hear(mut r, "[\"AUTH\",\"new\"]")
         assert take_challenge(mut r) == .Some("new")
         apply(mut r, .Signed { epoch: old, event: .None }, 21 * SECOND)
         assert r.signing == .Some("new")
@@ -345,11 +344,11 @@ test "an event that two filters match does not use up the window of either" {
         let newest = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(1) }
         let own = nostr.Filter { authors: .Some([mine.public_key()]), limit: .Some(1) }
         apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "two", filters: [newest, own], mode: .Live }, SECOND)
-        hear(mut r, note_frame("two", mine, "in the second window")?)?
-        hear(mut r, note_frame("two", theirs, "in the first")?)?
+        hear(mut r, note_frame("two", mine, "in the second window")?)
+        hear(mut r, note_frame("two", theirs, "in the first")?)
         assert told(mut r).len() == 2
         assert r.status == .Connected
-        hear(mut r, note_frame("two", theirs, "in neither")?)?
+        hear(mut r, note_frame("two", theirs, "in neither")?)
         assert r.status == .Banned
     }
 }
@@ -363,9 +362,9 @@ test "a written publication keeps its place in the order of answers when nobody 
         let _ = sent(mut r)
         apply(mut r, .Withdraw { ticket: Ticket { id: 1 } }, 3 * SECOND)
         // The answer to the withdrawn one.
-        hear(mut r, "[\"OK\",\"$id\",true,\"\"]")?
+        hear(mut r, "[\"OK\",\"$id\",true,\"\"]")
         assert told(mut r).is_empty()
-        hear(mut r, "[\"OK\",\"$id\",false,\"blocked: twice\"]")?
+        hear(mut r, "[\"OK\",\"$id\",false,\"blocked: twice\"]")
         assert told(mut r) == ["refused: the relay refused: blocked: twice"]
         assert r.publishing.len() == 0
     }
@@ -380,7 +379,7 @@ test "a stored event does not fit in the windows of filters it does not match" {
         let own = nostr.Filter { authors: .Some([mine.public_key()]), limit: .Some(0) }
         let reactions = nostr.Filter { kinds: .Some([.Reaction]), limit: .Some(1) }
         apply(mut r, .Open { ticket: Ticket { id: 1 }, id: "three", filters: [notes, own, reactions], mode: .Live }, SECOND)
-        hear(mut r, note_frame("three", mine, "no window takes it")?)?
+        hear(mut r, note_frame("three", mine, "no window takes it")?)
         assert r.status == .Banned
     }
 }

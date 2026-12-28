@@ -77,11 +77,9 @@ priv fn next_mask(mut p: Proto) -> [u8; 4] needs { std.sys.Random } fails { Erro
     [p.masks[at], p.masks[at + 1], p.masks[at + 2], p.masks[at + 3]]
 }
 
-/// Appends one final frame to `tx`, masked when we are the client.
-priv fn put_frame(mut p: Proto, opcode: u8, payload: [u8]) needs { std.sys.Random } fails { Error } {
-    let n = payload.len()
+/// Appends the header of a final frame of `n` payload bytes to `tx`, without the masking key.
+priv fn put_frame_header(mut p: Proto, opcode: u8, n: u64) {
     let mbit: u8 = if p.role == .Client { 0x80 } else { 0 }
-    let key: [u8; 4] = if p.role == .Client { next_mask(mut p)? } else { [0, 0, 0, 0] }
     p.tx.reserve(n + 14)
     p.tx.push_byte(0x80 | opcode)
     if n < 126 {
@@ -93,14 +91,36 @@ priv fn put_frame(mut p: Proto, opcode: u8, payload: [u8]) needs { std.sys.Rando
         p.tx.push_byte(mbit | 127)
         p.tx.push_u64_be(n)
     }
+}
+
+/// Appends one final frame to `tx`, masked when we are the client.
+priv fn put_frame(mut p: Proto, opcode: u8, payload: [u8]) needs { std.sys.Random } fails { Error } {
+    let n = payload.len()
     if p.role == .Client {
+        let key = next_mask(mut p)?
+        put_frame_header(mut p, opcode, n)
         p.tx.push_bytes(key)
         let start = p.tx.len()
         p.tx.push_bytes(payload)
         xor_mask(mut p.tx.slice_mut(start, start + n), key)
     } else {
+        put_frame_header(mut p, opcode, n)
         p.tx.push_bytes(payload)
     }
+}
+
+/// [[proto_send]] of the Text message that `parts` spell one after the other.
+priv fn proto_send_text(mut p: Proto, parts: [view str]) needs { std.sys.Random } fails { Error } {
+    if p.state != .Open { fail .Closed }
+    flush_pong(mut p)?
+    let n: u64 = 0
+    for part in parts { n += part.len() }
+    let key: [u8; 4] = if p.role == .Client { next_mask(mut p)? } else { [0, 0, 0, 0] }
+    put_frame_header(mut p, OP_TEXT, n)
+    if p.role == .Client { p.tx.push_bytes(key) }
+    let start = p.tx.len()
+    for part in parts { p.tx.push_str(part) }
+    if p.role == .Client { xor_mask(mut p.tx.slice_mut(start, start + n), key) }
 }
 
 /// Moves a waiting Pong into `tx` when nothing else is queued, so only the newest is answered
@@ -158,6 +178,15 @@ priv fn proto_eof(p: Proto) -> Error {
 /// Whether the closing handshake is over and a server should drop the transport.
 priv fn proto_server_done(p: Proto) -> bool {
     p.role == .Server && (p.state == .ClosedByPeer || p.state == .Acked)
+}
+
+/// Whether the next buffered frame is a whole data message's first and only one; `.None` when
+/// nothing is buffered.
+priv fn proto_data_next(p: Proto) -> Option<bool> {
+    if p.rx_at == p.rx.len() { return .None }
+    let first = p.rx.view_of()[p.rx_at]
+    let opcode = first & 0x0f
+    .Some(p.partial_op == 0 && (first & 0x80) != 0 && (opcode == OP_TEXT || opcode == OP_BINARY))
 }
 
 /// Decodes frames until one completes a message, or `.None` when more input is needed.

@@ -475,10 +475,48 @@ test "a store that fails while a sync begins leaves no relay with an open reques
     }
 }
 
+/// A store that saves the first `room` events of the downloads and then fails.
+priv layer nostr.Store.Full(room: u64): nostr.Store needs { nostr.Store } {
+    let saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        let out: Vec<nostr.Store.Outcome> = []
+        for event in events {
+            if saved.fetch_add(1, .Relaxed) >= room { fail nostr.Store.Error { kind: .Backend, detail: "full" } }
+            out.push(nostr.Store.save(event)?)
+        }
+        out
+    }
+    ..
+}
+
+test "a store that fails in the middle of a download keeps what came before and ends the sync" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 20)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.Full(7) } {
+                    let failed = try { client.sync(kind_filter(.TextNote))? }
+                    assert failed is .Err(.Store { cause }) && cause.detail == "full"
+                }
+                assert count_stored()? == 7
+            }?
+        }
+    }
+}
+
 /// A store that cannot save.
 priv layer nostr.Store.ReadOnly: nostr.Store needs { nostr.Store } {
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
         fail nostr.Store.Error { kind: .Backend, detail: "read-only ${event.id}" }
+    }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        fail nostr.Store.Error { kind: .Backend, detail: "read-only ${events.len()}" }
     }
     ..
 }
@@ -527,9 +565,10 @@ priv layer nostr.Store.CloggingRead(client: Client): nostr.Store needs { nostr.S
 priv layer nostr.Store.CloggingSave(client: Client): nostr.Store needs { nostr.Store } {
     let saved: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
 
-    fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } {
-        if saved.fetch_add(1, .Relaxed) + 1 == DOWNLOAD_BATCH { clog(client) }
-        nostr.Store.save(event)?
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        let before = saved.fetch_add(events.len(), .Relaxed)
+        if before < DOWNLOAD_BATCH && before + events.len() >= DOWNLOAD_BATCH { clog(client) }
+        nostr.Store.save_all(events)?
     }
     ..
 }
@@ -705,6 +744,333 @@ test "the limit of a fetch does not cut a download short" {
                 let report = client.sync(kind_filter(.TextNote))?
                 assert sorted(report.received.view_of()) == ids_of(theirs.view_of())
                 assert report.failed.is_empty()
+            }?
+        }
+    }
+}
+
+/// A store that takes `each` nanoseconds to save one event.
+priv layer nostr.Store.Slow(each: u64): nostr.Store needs { nostr.Store, std.sim.ClockCtrl } {
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        std.sim.ClockCtrl.advance(each * events.len())
+        nostr.Store.save_all(events)?
+    }
+    ..
+}
+
+test "the time the store takes is not the relay's silence" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "theirs", 70)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.Slow(2_000_000) } {
+                    let report = client.sync(kind_filter(.TextNote), idle_timeout: std.time.millis(100))?
+                    assert report.failed.is_empty()
+                    assert report.received.len() == 70
+                }
+            }?
+        }
+    }
+}
+
+/// A store whose save number `from`, and each after it, outlasts the caller's patience.
+priv layer nostr.Store.GivingUp(from: u64): nostr.Store needs { nostr.Store, std.tasks.Tasks } {
+    let saves: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        if saves.fetch_add(1, .Relaxed) + 1 >= from { let _ = try std.tasks.sleep(std.time.seconds(10)) }
+        nostr.Store.save_all(events)?
+    }
+    ..
+}
+
+test "a cancelled sync starts no further save" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A, B])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let _ = relay_notes(net, A, keys, "one", 3)?
+            let _ = relay_notes(net, B, keys, "other", 3)?
+            run(relays: [A, B]) { client =>
+                let _ = client.wait_connected(seconds(1))?
+                provide { nostr.Store.GivingUp(1) } {
+                    let gave_up = false
+                    with_timeout(seconds(5)) { let _ = try client.sync(kind_filter(.TextNote)) } catch {
+                        std.tasks.Timeout => { gave_up = true }
+                    }
+                    assert gave_up
+                }
+                assert count_stored()? == 3
+            }?
+        }
+    }
+}
+
+test "an upload is reported even when the download saved after it fails" {
+    provide { Virtual } {
+        set_date()
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            // Of 200 transfers one is below the step that is told while the sync goes on.
+            let _ = save_notes(keys, "ours", 1)?
+            let _ = relay_notes(net, A, keys, "theirs", 199)?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.ReadOnly } {
+                    let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                    defer progress.release()
+                    let failed = try { client.sync(kind_filter(.TextNote), direction: .Both, progress: .Some(progress))? }
+                    assert failed is .Err(.Store { .. })
+                    let last = SyncProgress {}
+                    while progress.try_recv() is .Ok(update) { last = update }
+                    assert last.done == 1
+                }
+            }?
+        }
+    }
+}
+
+/// A store that cannot read an event.
+priv layer nostr.Store.Unreadable: nostr.Store needs { nostr.Store } {
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        fail nostr.Store.Error { kind: .Backend, detail: "unreadable $id" }
+    }
+    ..
+}
+
+/// A peer with `key` that has named what it has and is downloading `event`.
+priv fn downloading_peer(key: u64, event: nostr.Event) -> Peer fails { nostr.Error } {
+    let side = new_side(Vec.new(), kind_filter(.TextNote), .Down, std.u64.MAX)
+    side.reconciled = true
+    side.downloading = true
+    side.deadline = std.u64.MAX
+    side.missing.insert(event.id, ())
+    Peer { target: Target { key, url: url(A)? }, side: move side, id: "sync $key", download: "download $key" }
+}
+
+priv fn downloaded(key: u64) -> Reply {
+    .Ended { from: key, request: "download $key", refusal: .None, complete: true }
+}
+
+/// Runs the sync from the point where `replies` wait to be read.
+priv fn reconcile_queued(client: Client, mut replies: Vec<Reply>, mut peers: Vec<Peer>, mut report: SyncReport,
+    progress: std.sync.Channel<SyncProgress>)
+    needs { Services, nostr.Store }
+    fails { Error } {
+    let done: Result<(), Error> = client.hub.with { h =>
+        try {
+            let ticket = open_box(h)?
+            defer release_box(h, ticket)
+            while !replies.is_empty() {
+                if (try replies.remove(0)) is .Ok(reply) { post(h, ticket, move reply) }
+            }
+            reconcile(h, ticket, mut peers, SyncOptions { progress: .Some(progress) }, mut report)?
+        }
+    }
+    done?
+}
+
+priv fn last_done(progress: std.sync.Channel<SyncProgress>) -> u64 {
+    let last = SyncProgress {}
+    while progress.try_recv() is .Ok(update) { last = update }
+    last.done
+}
+
+test "a sync cancelled during a save answers no further message of a relay" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            let theirs = note(keys, "theirs")?.id
+            run(relays: [A]) { client =>
+                provide { nostr.Store.GivingUp(1) } {
+                    // Everything is in the task that gives up: it goes on to the assertions.
+                    let gave_up = false
+                    with_timeout(seconds(5)) {
+                        let other = side_with(Vec.new().view_of(), .Down)
+                        let _ = open_side(mut other, 0, std.u64.MAX)
+                        let peers: Vec<Peer> = [downloading_peer(1, first)?]
+                        peers.push(Peer { target: Target { key: 2, url: url(B)? }, side: move other, id: "sync 2" })
+                        let replies: Vec<Reply> = [
+                            .Event { from: 1, event: first.clone() },
+                            .Negentropy { from: 2, message: unending("$theirs") },
+                        ]
+                        let report = SyncReport {}
+                        let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                        defer progress.release()
+                        let _ = try reconcile_queued(client, mut replies, mut peers, mut report, progress)
+                        assert report.received.len() == 1
+                        assert report.remote.is_empty()
+                    } catch { std.tasks.Timeout => { gave_up = true }
+                        _ => ?
+                    }
+                    assert gave_up
+                }
+            }?
+        }
+    }
+}
+
+test "a cancelled sync reports what was done and only the relays that were not through" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            let second = note(keys, "second")?
+            run(relays: [A]) { client =>
+                provide { nostr.Store.GivingUp(2) } {
+                    // Everything is in the task that gives up: it goes on to the assertions.
+                    let gave_up = false
+                    with_timeout(seconds(5)) {
+                        let peers: Vec<Peer> = [downloading_peer(1, first)?, downloading_peer(2, second)?]
+                        let replies: Vec<Reply> = [
+                            .Event { from: 1, event: first.clone() },
+                            downloaded(1),
+                            .Event { from: 2, event: second.clone() },
+                            downloaded(2),
+                        ]
+                        let report = SyncReport {}
+                        let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                        defer progress.release()
+                        let _ = try reconcile_queued(client, mut replies, mut peers, mut report, progress)
+                        assert report.failed.len() == 1
+                        assert last_done(progress) == 2
+                    } catch { std.tasks.Timeout => { gave_up = true }
+                        _ => ?
+                    }
+                    assert gave_up
+                }
+            }?
+        }
+    }
+}
+
+test "a download is reported as done before a later upload cannot be read" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            let mine = note(keys, "mine")?
+            // A relay that holds nothing answers: the store's event is to be uploaded.
+            let other = side_with([mine.clone()], .Up)
+            let relay = negentropy.Responder.new(negentropy.Storage.from_items(Vec.new()))?
+            let opening: Option<Vec<u8>> = try std.enc.hex_decode_vec(open_side(mut other, 0, std.u64.MAX))
+            let .Some(bytes) = opening else { assert false }
+            let answer = std.enc.hex_str(relay.reply(bytes.view_of())?.view_of())
+            let peers: Vec<Peer> = [downloading_peer(1, first)?]
+            peers.push(Peer { target: Target { key: 2, url: url(B)? }, side: move other, id: "sync 2" })
+            let replies: Vec<Reply> = [.Event { from: 1, event: first.clone() }, .Negentropy { from: 2, message: answer }]
+            run(relays: [A]) { client =>
+                let report = SyncReport {}
+                let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                defer progress.release()
+                provide { nostr.Store.Unreadable } {
+                    let failed = try { reconcile_queued(client, mut replies, mut peers, mut report, progress)? }
+                    assert failed is .Err(.Store { .. })
+                }
+                assert last_done(progress) == 1
+            }?
+        }
+    }
+}
+
+/// A store whose reads of an event outlast the caller's patience.
+priv layer nostr.Store.SlowRead: nostr.Store needs { nostr.Store, std.tasks.Tasks } {
+    fn event(id: nostr.EventId) -> Option<nostr.Event> fails { nostr.Store.Error } {
+        let _ = try std.tasks.sleep(std.time.seconds(10))
+        nostr.Store.event(id)?
+    }
+    ..
+}
+
+test "a cancelled sync takes no further queued event and saves what it took" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let first = note(keys, "first")?
+            let second = note(keys, "second")?
+            run(relays: [A]) { client =>
+                let peers: Vec<Peer> = [downloading_peer(1, first)?]
+                peers[0].side.missing.insert(second.id, ())
+                let report = SyncReport {}
+                let done: Result<(), Error> = client.hub.with { h =>
+                    try {
+                        let ticket = open_box(h)?
+                        defer release_box(h, ticket)
+                        post(h, ticket, .Event { from: 1, event: second.clone() })
+                        let fetches = fetched_so_far()
+                        let progress = SyncProgress {}
+                        scope {
+                            std.tasks.scope_token().cancel()
+                            take_events(h, ticket, mut peers, .Event { from: 1, event: first.clone() }, mut fetches,
+                                mut progress, mut report)?
+                        }
+                        assert take_reply(h, ticket) is .Some(_)
+                    }
+                }
+                assert done is .Ok(_)
+                assert report.received.len() == 1
+            }?
+        }
+    }
+}
+
+test "a sync cancelled while it reads an upload takes no further answer" {
+    provide { Virtual } {
+        let net = new_net([A])?
+        defer close_net(move net)
+        provide { Transport.Fake(net.share()), nostr.Store.Memory } {
+            let keys = nostr.Keys.generate()?
+            defer keys.wipe()
+            let mine = note(keys, "mine")?
+            let _ = nostr.Store.save(mine)?
+            let theirs = note(keys, "theirs")?.id
+            run(relays: [A]) { client =>
+                provide { nostr.Store.SlowRead } {
+                    let gave_up = false
+                    with_timeout(seconds(5)) {
+                        let uploading = side_with(Vec.new().view_of(), .Up)
+                        uploading.reconciled = true
+                        uploading.deadline = std.u64.MAX
+                        uploading.have.push(mine.id)
+                        let other = side_with(Vec.new().view_of(), .Down)
+                        let _ = open_side(mut other, 0, std.u64.MAX)
+                        let peers: Vec<Peer> = [Peer { target: Target { key: 1, url: url(A)? }, side: move uploading, id: "sync 1" }]
+                        peers.push(Peer { target: Target { key: 2, url: url(B)? }, side: move other, id: "sync 2" })
+                        let replies: Vec<Reply> = [.Negentropy { from: 2, message: unending("$theirs") }]
+                        let report = SyncReport {}
+                        let progress: std.sync.Channel<SyncProgress> = std.sync.Channel.new(16)
+                        defer progress.release()
+                        let _ = try reconcile_queued(client, mut replies, mut peers, mut report, progress)
+                        assert report.remote.is_empty()
+                    } catch {
+                        std.tasks.Timeout => { gave_up = true }
+                        _ => ?
+                    }
+                    assert gave_up
+                }
             }?
         }
     }

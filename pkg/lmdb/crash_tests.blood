@@ -168,3 +168,45 @@ priv fn fresh_cases(path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Cloc
 test "a new environment has C's file layout and garbage is refused" {
     provide { std.sys.Host } { with_dir { path => fresh_cases(path)? }? }
 }
+
+priv layer StopAfterGrowth: std.sys.Fs needs { std.sys.Fs } {
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } {
+        std.sys.Fs.truncate(fd, len)?
+        fail std.sys.IoError { kind: .Denied, path: "data.mdb" }
+    }
+    ..
+}
+
+/// The last transaction ID and the value of "k" agree, whichever commit they are from.
+priv fn expect_whole_commit(env: Env) needs { std.sys.Fs } fails { Error } {
+    let txn = env.info()?.last_txn
+    env.read { t =>
+        let value = t.get(t.open_db("a")?, "k")? ?? ""
+        assert (txn == 1 && value.eq(b"one")) || (txn == 2 && value.eq(b"next"))
+    }?
+}
+
+test "a file cut back to an older commit stays readable when growing it is interrupted" {
+    provide { std.sys.Host } {
+        with_dir { path =>
+            let options = Options { max_dbs: 1 }
+            let file = "$path/data.mdb"
+            let used: u64 = 0
+            with_env(path, options) { env =>
+                put_one(env, "a", "k", "one")?
+                used = (env.info()?.last_page + 1) * 4096
+                put_one(env, "a", "k", "z".repeat(20000))?
+            }?
+            let bytes = read_file(file)?
+            bytes.truncate(used)
+            std.sys.Fs.write(file, bytes)?
+            with_env(path, options) { env =>
+                assert env.info()?.last_txn == 1
+                provide { StopAfterGrowth } {
+                    let _: Result<(), Error> = try put_one(env, "a", "k", "next")
+                }
+            }?
+            with_env(path, options) { env => expect_whole_commit(env)? }?
+        }?
+    }
+}

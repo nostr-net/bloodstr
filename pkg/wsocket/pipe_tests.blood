@@ -56,3 +56,13 @@ test "the end of a piped connection is read after what was delivered" {
         pipe.release()
     }
 }
+
+test "a piped connection takes a Text message given in parts" {
+    provide { Sim } {
+        let (conn, pipe) = Conn.piped()
+        assert (try conn.queue_text(["he", "", "llo"])) is .Ok
+        assert pipe.take() == .Some(.Text("hello"))
+        conn.abort()
+        pipe.release()
+    }
+}

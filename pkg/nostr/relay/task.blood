@@ -22,6 +22,7 @@ priv linear struct Task {
     ready: Vec<u64>
     /// The same for pending ones.
     stirred: Vec<u64>
+    draining: Vec<Draining>
     listener: Option<std.os.Fd>
     /// The listener is left alone until then.
     accept_after: Option<u64>
@@ -32,14 +33,14 @@ priv linear struct Task {
 priv fn new_task(move poller: std.sys.Poller, index: u64, move home: std.sync.Shared<Hub>) -> Task {
     Task {
         poller, index, home, serial: 0, connections: Vec.new_linear(), free: [], pending: Vec.new_linear(),
-        free_pending: [], ready: [], stirred: [], listener: .None, accept_after: .None, quit: false, stopped: false,
+        free_pending: [], ready: [], stirred: [], draining: [], listener: .None, accept_after: .None, quit: false, stopped: false,
     }
 }
 
 priv fn close_task(move task: Task) needs { std.sys.Net, std.sys.Poll } {
     let Task {
         poller, index: _, home, serial: _, connections, free: _, pending, free_pending: _, ready: _, stirred: _,
-        listener, accept_after: _, quit: _, stopped: _,
+        draining: _, listener, accept_after: _, quit: _, stopped: _,
     } = move task
     connections.drain_with { move slot => match move slot { .None => (), .Some(c) => discard_connection(move c) } }
     pending.drain_with { move slot => match move slot { .None => (), .Some(entry) => discard_pending(move entry) } }
@@ -148,6 +149,7 @@ priv fn run_command(hub: Hub, mut task: Task, move command: Command)
             fan_out(hub, mut task, published)
             published.release()
         }
+        .Settled { connection, serial } => settled(mut task, connection, serial),
         .Handled { connection, serial, session, out, failure } =>
             resume(hub, mut task, connection, serial, move session, move out, move failure),
         .Shutdown => stop(hub, mut task),
@@ -186,10 +188,10 @@ priv fn run_commands(hub: Hub, mut task: Task, commands: std.sync.Channel<Comman
 priv fn expire(hub: Hub, mut task: Task) -> Option<u64>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
     let now = std.sys.Clock.now()
-    let next: Option<u64> = .None
+    let next: Option<u64> = expire_draining(hub, mut task, now)
     if task.accept_after is .Some(at) {
         if at > now {
-            next = .Some(at)
+            next = .Some(match next { .Some(n) => std.num.min(n, at), .None => at })
         } else {
             task.accept_after = .None
             if task.listener is .Some(listener) {

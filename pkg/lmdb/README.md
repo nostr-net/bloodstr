@@ -37,7 +37,7 @@ priv fn example(directory: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clo
 | item | meaning |
 |---|---|
 | `Env.open` / `share` / `close` | lifecycle; `Options`: `map_size`, `max_dbs`, `max_readers`, `access`, `durability`, `layout`, `locking` |
-| `Env.read` / `write` / `begin_read` / `begin_write` | transactions |
+| `Env.read` / `write` / `try_write` / `begin_read` / `begin_write` | transactions |
 | `Env.sync` / `stat` / `info` / `set_map_size` / `reload_map_size` | maintenance |
 | `ReadTxn.main_db` / `open_db` / `open_multi_db` | existing databases |
 | `ReadTxn.get` / `len` / `stat` / `cursor` / `id` / `close` | reads |
@@ -48,7 +48,7 @@ priv fn example(directory: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clo
 | `Cursor.next_key` / `prev_key` / `first_value` / `last_value` / `next_value` / `prev_value` / `seek_value` / `find_value` / `value_count` | multi-values |
 | `Cursor.delete` / `delete_key` / `close` | |
 
-Keys are 1 to 511 bytes (`MAX_KEY_LEN`), and so are the values of a `MultiDb`. Other values are at most 4 GiB minus one byte. `map_size` bounds the data file and `max_dbs` the named databases, both defaulting as in C.
+Keys are 1 to 511 bytes (`MAX_KEY_LEN`), and so are the values of a `MultiDb`. Other values are at most 4 GiB minus one byte. `map_size` bounds the data file and `max_dbs` the named databases, both defaulting as in C. The file grows in steps of at least 1 MiB, so it is longer than its pages by a hole that C LMDB ignores.
 
 ## Tests
 

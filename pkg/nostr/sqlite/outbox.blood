@@ -123,17 +123,17 @@ priv fn bit(source: nostr.Outbox.Source) -> i64 {
     match source { .Read => 1, .Write => 2, .PrivateMessages => 4, .Hint => 8, .Delivered => 16 }
 }
 
-priv fn key_id(mut db: bsqlite.Database, public_key: nostr.PublicKey) -> Option<i64> needs { std.sys.Fs } fails { Failure } {
+priv fn key_id(mut db: Session, public_key: nostr.PublicKey) -> Option<i64> needs { std.sys.Fs } fails { Failure } {
     first_int(mut db, "SELECT id FROM public_keys WHERE public_key = ?1", [bsqlite.OwnedVal.blob(public_key.bytes)])?
 }
 
-priv fn save_key(mut db: bsqlite.Database, public_key: nostr.PublicKey) -> i64 needs { std.sys.Fs } fails { Failure } {
+priv fn save_key(mut db: Session, public_key: nostr.PublicKey) -> i64 needs { std.sys.Fs } fails { Failure } {
     if key_id(mut db, public_key)? is .Some(id) { return id }
     let _ = change(mut db, "INSERT INTO public_keys (public_key) VALUES (?1) ON CONFLICT (public_key) DO NOTHING", [bsqlite.OwnedVal.blob(public_key.bytes)])?
     key_id(mut db, public_key)? ?? fail Failure.Corrupt("a public key was not stored")
 }
 
-priv fn save_relay(mut db: bsqlite.Database, url: nostr.RelayUrl) -> i64 needs { std.sys.Fs } fails { Failure } {
+priv fn save_relay(mut db: Session, url: nostr.RelayUrl) -> i64 needs { std.sys.Fs } fails { Failure } {
     // Only an empty path is equivalent to `/` (RFC 6455 section 3).
     let full: view str = url.as_url().as_str()
     let text = if url.as_url().path() == "/" && url.as_url().query() is .None && !full.contains("#") {
@@ -146,7 +146,7 @@ priv fn save_relay(mut db: bsqlite.Database, url: nostr.RelayUrl) -> i64 needs {
 }
 
 /// Takes over the list `event` is, unless a newer one is stored.
-priv fn replace_list(mut db: bsqlite.Database, event: nostr.Event, list: nostr.Outbox.List, listed: [(nostr.RelayUrl, nostr.Outbox.Source)])
+priv fn replace_list(mut db: Session, event: nostr.Event, list: nostr.Outbox.List, listed: [(nostr.RelayUrl, nostr.Outbox.Source)])
     needs { std.sys.Fs } fails { Failure }
 {
     let key = save_key(mut db, event.pubkey)?
@@ -166,8 +166,7 @@ priv fn replace_list(mut db: bsqlite.Database, event: nostr.Event, list: nostr.O
         .ReadWrite => bit(.Read) | bit(.Write)
         .PrivateMessages => bit(.PrivateMessages)
     }
-    // Integers are written into the text: the engine only seeks on literals here.
-    run(mut db, "UPDATE relays_per_user SET bitflags = (bitflags & ~$replaced) WHERE public_key_id = $key")?
+    change(mut db, "UPDATE relays_per_user SET bitflags = (bitflags & ~?1) WHERE public_key_id = ?2", [.Int(replaced), .Int(key)])?
     for (url, source) in listed {
         let relay = save_relay(mut db, url)?
         let _ = change(mut db, "INSERT INTO relays_per_user (public_key_id, relay_id, bitflags) VALUES (?1, ?2, ?3) ON CONFLICT (public_key_id, relay_id) DO UPDATE SET bitflags = bitflags | excluded.bitflags", [.Int(key), .Int(relay), .Int(bit(source))])?
@@ -175,7 +174,7 @@ priv fn replace_list(mut db: bsqlite.Database, event: nostr.Event, list: nostr.O
 }
 
 /// Counts an event for a relay of the key.
-priv fn sight(mut db: bsqlite.Database, public_key: nostr.PublicKey, url: nostr.RelayUrl, source: nostr.Outbox.Source, now: nostr.Timestamp)
+priv fn sight(mut db: Session, public_key: nostr.PublicKey, url: nostr.RelayUrl, source: nostr.Outbox.Source, now: nostr.Timestamp)
     needs { std.sys.Fs } fails { Failure }
 {
     let key = save_key(mut db, public_key)?
@@ -183,7 +182,7 @@ priv fn sight(mut db: bsqlite.Database, public_key: nostr.PublicKey, url: nostr.
     let _ = change(mut db, "INSERT INTO relays_per_user (public_key_id, relay_id, bitflags, received_events, last_received_event) VALUES (?1, ?2, ?3, 1, ?4) ON CONFLICT (public_key_id, relay_id) DO UPDATE SET bitflags = bitflags | excluded.bitflags, received_events = received_events + 1, last_received_event = excluded.last_received_event", [.Int(key), .Int(relay), .Int(bit(source)), .Int(as_sql(now.secs))])?
 }
 
-priv fn learn_facts(mut db: bsqlite.Database, event: nostr.Event, facts: nostr.Outbox.Facts, now: nostr.Timestamp)
+priv fn learn_facts(mut db: Session, event: nostr.Event, facts: nostr.Outbox.Facts, now: nostr.Timestamp)
     needs { std.sys.Fs } fails { Failure }
 {
     transaction(mut db) { mut tx =>
@@ -193,7 +192,7 @@ priv fn learn_facts(mut db: bsqlite.Database, event: nostr.Event, facts: nostr.O
     }?
 }
 
-priv fn freshness_of(mut db: bsqlite.Database, public_key: nostr.PublicKey, list: nostr.Outbox.List, stale_before: i64)
+priv fn freshness_of(mut db: Session, public_key: nostr.PublicKey, list: nostr.Outbox.List, stale_before: i64)
     -> nostr.Outbox.Freshness needs { std.sys.Fs } fails { Failure }
 {
     let .Some(key) = key_id(mut db, public_key)? else { return .Unchecked }
@@ -204,7 +203,7 @@ priv fn freshness_of(mut db: bsqlite.Database, public_key: nostr.PublicKey, list
     }
 }
 
-priv fn set_checked(mut db: bsqlite.Database, public_key: nostr.PublicKey, list: nostr.Outbox.List, now: nostr.Timestamp)
+priv fn set_checked(mut db: Session, public_key: nostr.PublicKey, list: nostr.Outbox.List, now: nostr.Timestamp)
     needs { std.sys.Fs } fails { Failure }
 {
     transaction(mut db) { mut tx =>
@@ -214,7 +213,7 @@ priv fn set_checked(mut db: bsqlite.Database, public_key: nostr.PublicKey, list:
     }?
 }
 
-priv fn stale_keys(mut db: bsqlite.Database, list: nostr.Outbox.List, limit: u64, stale_before: i64) -> Vec<nostr.PublicKey>
+priv fn stale_keys(mut db: Session, list: nostr.Outbox.List, limit: u64, stale_before: i64) -> Vec<nostr.PublicKey>
     needs { std.sys.Fs } fails { Failure }
 {
     let out: Vec<nostr.PublicKey> = []
@@ -230,7 +229,7 @@ priv fn stale_keys(mut db: bsqlite.Database, list: nostr.Outbox.List, limit: u64
 
 /// Appends the best `limit` allowed relays of a source that are not in `out` yet: the most events
 /// first, then the latest, then the first learned.
-priv fn pick(mut db: bsqlite.Database, key: i64, source: nostr.Outbox.Source, limit: u64, allowed: nostr.Outbox.Allowed, mut out: Vec<nostr.RelayUrl>)
+priv fn pick(mut db: Session, key: i64, source: nostr.Outbox.Source, limit: u64, allowed: nostr.Outbox.Allowed, mut out: Vec<nostr.RelayUrl>)
     needs { std.sys.Fs } fails { Failure }
 {
     if limit == 0 { return }
@@ -246,7 +245,7 @@ priv fn pick(mut db: bsqlite.Database, key: i64, source: nostr.Outbox.Source, li
     }?
 }
 
-priv fn best_relays(mut db: bsqlite.Database, public_key: nostr.PublicKey, selection: nostr.Outbox.Selection) -> Vec<nostr.RelayUrl>
+priv fn best_relays(mut db: Session, public_key: nostr.PublicKey, selection: nostr.Outbox.Selection) -> Vec<nostr.RelayUrl>
     needs { std.sys.Fs } fails { Failure }
 {
     let out: Vec<nostr.RelayUrl> = []

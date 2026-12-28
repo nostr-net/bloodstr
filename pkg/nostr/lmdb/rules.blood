@@ -157,6 +157,7 @@ priv fn save(mut w: lmdb.WriteTxn, store: State, event: nostr.Event, now: nostr.
 {
     let dbs = store.dbs
     let kind = event.kind
+    if kind.is_ephemeral() { return .Rejected(.Ephemeral) }
     if load(w.as_read(), dbs, event.id.bytes)?.is_some() { return .Rejected(.Duplicate) }
     if is_deleted(w.as_read(), dbs, event.id)? { return .Rejected(.Deleted) }
     // A request for an event that was not stored yet counts once its author is known to match.

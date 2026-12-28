@@ -1,0 +1,157 @@
+/// Events whose signatures are checked side by side are taken in the order the relay sent them.
+namespace nostr.client
+
+/// What an `EVENT` frame of the subscription `sub` with this note holds.
+priv fn note_of(keys: nostr.Keys, content: str) -> nostr.Event needs { std.sys.Clock, std.sys.Random } fails { nostr.Error } {
+    nostr.Draft { kind: .TextNote, content: content.clone() }.sign(keys)?
+}
+
+priv fn frame_of(event: nostr.Event) -> wsocket.Message {
+    .Text(std.json.encode(nostr.RelayMessage.Event { subscription_id: nostr.SubscriptionId.new("sub"), event: event.clone() }))
+}
+
+test "events checked side by side keep the relay's order, without the forged one, before EOSE" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let notes: Vec<nostr.Event> = []
+        for i in 0..100 { notes.push(note_of(keys, "note $i")?) }
+        // The signature of another event.
+        notes[37].sig = note_of(keys, "another")?.sig
+
+        let (hub, e, pipe) = piped(kind_filter(.TextNote))?
+        let wanted: Vec<str> = []
+        for i in 0..notes.len() {
+            pipe.deliver(frame_of(notes[i]))
+            if i == 37 { continue }
+            wanted.push(notes[i].content.clone())
+            // A copy in the same batch is checked against the first.
+            if i == 50 {
+                pipe.deliver(frame_of(notes[i]))
+                wanted.push(notes[i].content.clone())
+            }
+        }
+        pipe.deliver(.Text("[\"EOSE\",\"sub\"]"))
+        read_ahead(hub, mut e)
+
+        let got: Vec<str> = []
+        for answer in e.relay.replies {
+            match answer.1 {
+                .Event { event, .. } => got.push(event.content.clone())
+                .Eose { .. } => got.push("<eose>")
+                _ => got.push("<other>")
+            }
+        }
+        wanted.push("<eose>")
+        assert got == wanted
+        pipe.release()
+        drop_endpoint(move e)
+        close_hub(move hub)
+    }
+}
+
+/// A hub and a connected endpoint over a pipe that has the subscription `sub`.
+priv fn piped(filter: nostr.Filter) -> (Hub, Endpoint, wsocket.Pipe)
+    needs { std.Log } fails { nostr.Error } {
+    let at = url(A)?
+    let hub = open_hub(Config {}, false)
+    let (conn, pipe) = wsocket.Conn.piped()
+    let conns: Vec<wsocket.Conn> = Vec.new_linear()
+    conns.push_linear(move conn)
+    let relay = new_relay(1, at, settings_of(Config {}, false))
+    apply(mut relay, .Connect, 0)
+    let _ = dial_started(mut relay, 0)
+    connected(mut relay, 1, nostr.Timestamp.from_secs(1_700_000_000))
+    apply(mut relay, .Open { ticket: Ticket { id: 1 }, id: "sub", filters: [filter.clone()], mode: .Live }, 1)
+    let e = Endpoint { relay: move relay, conn: move conns }
+    e.epoch = e.relay.epoch
+    pipe.connected()
+    (move hub, move e, move pipe)
+}
+
+/// Lets ten seconds pass on the monotonic clock each time the wall clock is read, as a batch being
+/// checked does: the time of the check is read from the wall clock.
+priv layer std.sys.Clock.Dragging: std.sys.Clock needs { std.sys.Clock } {
+    let spent: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn now() -> u64 { std.sys.Clock.now() + spent.load(.Relaxed) }
+    fn wall() -> std.time.Timestamp {
+        let _ = spent.fetch_add(10_000_000_000, .Relaxed)
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+test "binary messages count against what is read ahead" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let after = note_of(keys, "after")?
+        let (hub, e, pipe) = piped(kind_filter(.TextNote))?
+        let block: Vec<u8> = [0 for _ in 0..131_072]
+        for _ in 0..8 { pipe.deliver(.Binary(block.clone())) }
+        pipe.deliver(frame_of(after))
+        read_ahead(hub, mut e)
+        assert e.relay.replies.is_empty()
+        read_ahead(hub, mut e)
+        assert e.relay.replies.len() == 1
+        pipe.release()
+        drop_endpoint(move e)
+        close_hub(move hub)
+    }
+}
+
+test "the time taken checking a batch is no part of a relay's latency" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let note = note_of(keys, "first")?
+        provide { std.sys.Clock.Dragging } {
+            let (hub, e, pipe) = piped(kind_filter(.TextNote))?
+            e.relay.ping = .Some(Ping { nonce: 7, at: std.sys.Clock.now(), answered: false })
+            pipe.deliver(.Pong([0, 0, 0, 0, 0, 0, 0, 7]))
+            pipe.deliver(frame_of(note))
+            read_ahead(hub, mut e)
+            assert e.relay.latency_count == 1
+            assert e.relay.latency_total < 5_000_000_000
+            pipe.release()
+            drop_endpoint(move e)
+            close_hub(move hub)
+        }
+    }
+}
+
+test "nothing is checked ahead for a window that is full" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let message = nostr.RelayMessage.Event { subscription_id: nostr.SubscriptionId.new("sub"), event: note_of(keys, "old")? }
+        let none_stored = nostr.Filter { kinds: .Some([.TextNote]), limit: .Some(0) }
+        let (hub, e, pipe) = piped(none_stored)?
+        let decoded: Vec<Decoded> = [Decoded.Message(message.clone())]
+        assert check_ahead(e.relay, decoded.view_of(), hub.checker)[0] is .None
+        pipe.release()
+        drop_endpoint(move e)
+        close_hub(move hub)
+    }
+}
+
+test "a pong behind what gets the relay banned measures nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Admission.All, nostr.Outbox.None, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let note = note_of(keys, "not asked for")?
+        let (hub, e, pipe) = piped(kind_filter(.Metadata))?
+        e.relay.settings.filter_check = .Ban
+        e.relay.latency_count = 2
+        e.relay.ping = .Some(Ping { nonce: 7, at: std.sys.Clock.now(), answered: false })
+        pipe.deliver(frame_of(note))
+        pipe.deliver(.Pong([0, 0, 0, 0, 0, 0, 0, 7]))
+        read_ahead(hub, mut e)
+        assert e.relay.status == .Banned
+        assert e.relay.latency_count == 2
+        pipe.release()
+        drop_endpoint(move e)
+        close_hub(move hub)
+    }
+}

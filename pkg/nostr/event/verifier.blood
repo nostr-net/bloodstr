@@ -1,0 +1,41 @@
+namespace nostr
+
+/// Checks events as [[Event.verify]] does and keeps the prepared key of the authors whose
+/// signatures it has seen, so that further events of an author cost less to check. Tasks may share
+/// one: no lock is held while a signature is checked.
+pub struct Verifier {
+    priv keys: std.sync.Mutex<cache.Lru<PublicKey, bip340.VerifyKey>>
+}
+
+/// The most authors a verifier remembers; each takes about 800 bytes once seen.
+pub const VERIFIER_MAX_AUTHORS: u64 = 1_048_576
+
+/// A verifier that remembers the latest `authors` authors, at least one and at most
+/// [[VERIFIER_MAX_AUTHORS]].
+pub fn Verifier.new(authors: u64 = 4096) -> Verifier {
+    let most = std.num.min(std.num.max(authors, 1), VERIFIER_MAX_AUTHORS)
+    let keys = cache.Lru.new<PublicKey, bip340.VerifyKey>(most) catch {
+        cache.Error.InvalidConfig => assert false
+    }
+    Verifier { keys: std.sync.Mutex.new(move keys) }
+}
+
+/// Checks that the ID is the hash of the fields and that the author signed it.
+pub fn Verifier.verify(v: Verifier, e: Event) fails { Error } {
+    if EventId.compute(e.pubkey, e.created_at, e.kind, e.tags, e.content) != e.id { fail .IdMismatch }
+    let known: Option<bip340.VerifyKey> = v.keys.with { mut c => c.get(e.pubkey) }
+    if known is .Some(key) {
+        if !key.verify(e.id.bytes, e.sig.bytes) { fail .BadSignature }
+        return
+    }
+    let .Some(key) = bip340.VerifyKey.parse(e.pubkey.bytes) else { fail .BadSignature }
+    if !key.verify(e.id.bytes, e.sig.bytes) { fail .BadSignature }
+    // Only keys that signed something enter, so that made-up authors cannot push out real ones.
+    v.keys.with { mut c => let _ = c.put(e.pubkey, key) }
+}
+
+/// Gives up the verifier.
+pub fn Verifier.release(move v: Verifier) {
+    let Verifier { keys } = move v
+    let _ = keys.into_inner()
+}

@@ -27,6 +27,9 @@ pub layer Open(path: str): nostr.Store needs { std.sys.Clock, std.sys.Fs, std.sy
     defer close(move store)
 
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(store, event)? }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        save_events(store, events)?
+    }
     fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
         stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
     }
@@ -56,6 +59,9 @@ pub layer OpenWith(path: str, options: Options): nostr.Store needs { std.sys.Clo
     defer close(move store)
 
     fn save(event: nostr.Event) -> nostr.Store.Outcome fails { nostr.Store.Error } { save_event(store, event)? }
+    fn save_all(events: [nostr.Event]) -> Vec<nostr.Store.Outcome> fails { nostr.Store.Error } {
+        save_events(store, events)?
+    }
     fn status(id: nostr.EventId) -> nostr.Store.Status fails { nostr.Store.Error } {
         stored(try store.env.read { t => status_of(t, store.dbs, id)? })?
     }
@@ -105,7 +111,14 @@ priv fn stored_events(store: State, filter: nostr.Filter) -> Vec<nostr.Event>
 
 priv fn stored_count(store: State, filter: nostr.Filter) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { nostr.Store.Error } {
     let now = nostr.Timestamp.now().secs
-    stored(try store.env.read { t => count_of(t, store.dbs, filter, now)? })?
+    let by_time = by_time_only(filter)
+    let trusted = false
+    let count: u64 = stored(try store.env.read { t =>
+        if by_time { trusted = list_trusted(t, store.dbs, store.checked)? }
+        count_of(t, store.dbs, filter, now, trusted)?
+    })?
+    if by_time && !trusted { relist(store) }
+    count
 }
 
 priv fn stored_ids(store: State, filter: nostr.Filter) -> Vec<(nostr.EventId, nostr.Timestamp)>
@@ -118,6 +131,9 @@ priv fn stored_ids(store: State, filter: nostr.Filter) -> Vec<(nostr.EventId, no
 priv struct State {
     env: lmdb.Env
     dbs: Dbs
+    /// The oldest snapshot whose list of expiring events this process knows to agree with them;
+    /// see [[list_trusted]].
+    checked: std.sync.Atomic<u64>
     options: Options
     queue: std.sync.Mutex<Queue>
 }
@@ -138,13 +154,14 @@ priv fn open(path: str, options: Options) -> State needs { std.sys.Clock, std.sy
     State {
         env
         dbs
+        checked: std.sync.Atomic.new(std.u64.MAX)
         options: Options { relay_url: options.relay_url.clone(), ..options }
         queue: std.sync.Mutex.new(Queue { busy: false, ops: [], replies: Vec.new_linear() })
     }
 }
 
 priv fn close(move store: State) needs { std.sys.Fs } {
-    let State { env, dbs: _, options: _, queue } = move store
+    let State { env, dbs: _, checked: _, options: _, queue } = move store
     drop_queue(std.sync.Mutex.into_inner(move queue))
     env.close()
 }

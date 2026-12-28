@@ -39,7 +39,8 @@ pub enum Error {
     /// An earlier failure left the transaction fit only for `abort`.
     TxnFailed
     ReadOnly
-    /// A process using C LMDB has the environment open, so writing is not safe.
+    /// A process using C LMDB has the environment open, so writing is not safe; from
+    /// [[Env.try_write]], also that another writer is at work.
     Busy
     /// The cursor is not on a pair, or was made by another transaction than the one given.
     Unpositioned

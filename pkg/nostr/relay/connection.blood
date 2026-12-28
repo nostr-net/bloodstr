@@ -2,7 +2,11 @@
 namespace nostr.relay
 
 /// Messages one connection gets to handle before the others have their turn.
-priv const MESSAGES_PER_TURN: u64 = 32
+priv const MESSAGES_PER_TURN: u64 = 64
+/// A batch takes no further message once it holds this much.
+priv const BATCH_BYTES: u64 = 262_144
+/// How long a connection that is to end for a failure may take to read the answers before it.
+priv const DRAIN_TIMEOUT_NS: u64 = 10_000_000_000
 /// Live events are written together, at the latest when this many bytes are queued.
 priv const WRITE_BATCH: u64 = 65_536
 
@@ -24,7 +28,7 @@ priv linear struct Connection {
     peer: std.sys.SocketAddr
     /// Tells apart the connections that used one slot of the task.
     serial: u64
-    /// `.None` while a worker handles a message with it; nothing else is read meanwhile.
+    /// `.None` while a worker handles messages with it; nothing else is read meanwhile.
     session: Option<Session>
     /// What the poller watches the socket for.
     watched: Watched
@@ -39,6 +43,11 @@ priv linear struct Connection {
     lagged: bool = false
     /// How many, when `lagged`.
     skipped: u64 = 0
+    /// A worker's answers were published and are on their way here: no further message is
+    /// handled until they have passed the subscriptions.
+    settling: bool = false
+    /// Why the connection ends, once the answers before that are out.
+    ending: Option<End> = .None
     /// Queued frames wait for the socket; nothing else happens until they are out.
     blocked: bool = false
     /// On the task's list of connections with work left.
@@ -75,7 +84,7 @@ priv fn websocket_config(limits: Limits) -> wsocket.Config {
 priv fn discard_connection(move c: Connection) needs { std.sys.Net, std.sys.Poll } {
     let Connection {
         conn, raw: _, peer: _, serial: _, session: _, watched: _, greet: _, listening: _, done, backlog, lagged: _, skipped: _,
-        blocked: _, scheduled: _, unsent: _,
+        settling: _, ending: _, blocked: _, scheduled: _, unsent: _,
     } = move c
     conn.abort()
     release_events(move backlog)
@@ -90,7 +99,7 @@ priv fn release_events(move events: Vec<std.sync.Shared<Published>>) {
 priv fn drop_connection(hub: Hub, mut task: Task, i: u64, move c: Connection, move end: End)
     needs { std.sys.Net, std.sys.Poll, std.Log } {
     let Connection {
-        conn, raw, peer, serial: _, session: _, watched, greet: _, listening: _, done, backlog, lagged: _, skipped: _, blocked: _,
+        conn, raw, peer, serial: _, session: _, watched, greet: _, listening: _, done, backlog, lagged: _, skipped: _, settling: _, ending: _, blocked: _,
         scheduled: _, unsent: _,
     } = move c
     if watched != .Nothing { unwatch(mut task.poller, raw) }
@@ -153,7 +162,12 @@ priv fn take(mut task: Task, i: u64) -> Option<Connection> {
 }
 
 priv fn queue_frame(mut c: Connection, move frame: str) -> Option<End> needs { std.sys.Random } {
-    match try c.conn.queue(.Text(frame)) {
+    queue_end(try c.conn.queue(.Text(frame)))
+}
+
+/// Whether what came of queueing a frame ends the connection.
+priv fn queue_end(move queued: Result<(), wsocket.Error>) -> Option<End> {
+    match move queued {
         .Ok(_) => .None,
         // The closing handshake has begun; nothing more can be said.
         .Err(.Closed) => .None,
@@ -203,21 +217,19 @@ priv fn flush(mut task: Task, mut c: Connection, i: u64) -> Option<End> needs { 
 /// Queues the event for every subscription it matches.
 priv fn deliver(mut c: Connection, published: Published) -> Option<End> needs { std.sys.Random, std.sys.Clock } {
     if published.expiration is .Some(at) && at <= nostr.Timestamp.now() { return .None }
-    let frames: Vec<str> = []
     if c.session is .Some(session) {
         for subscription in session.subscriptions {
             if published.number < subscription.from { continue }
             for matcher in subscription.matchers {
                 if matcher.matches(published.event) {
-                    frames.push(event_frame(subscription.prefix, published.json))
+                    // The `EVENT` frame, as [[event_frame]] builds it.
+                    c.unsent += subscription.prefix.len() + published.json.len() + 1
+                    let queued = try c.conn.queue_text([subscription.prefix, published.json, "]"])
+                    if queue_end(move queued) is .Some(end) { return .Some(end) }
                     break
                 }
             }
         }
-    }
-    for frame in move frames {
-        c.unsent += frame.len()
-        if queue_frame(mut c, move frame) is .Some(end) { return .Some(end) }
     }
     .None
 }
@@ -286,7 +298,9 @@ priv fn schedule(mut task: Task, mut c: Connection, i: u64) {
     task.ready.push(i)
 }
 
-/// Sends the events that waited, as far as the socket takes them.
+/// Sends the events that waited, as far as the socket takes them. Each is written before the next
+/// leaves the backlog: what the socket has not taken keeps counting against `max_backlog`, and
+/// may expire.
 priv fn send_backlog(mut task: Task, mut c: Connection, i: u64) -> Option<End>
     needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock } {
     if c.blocked || c.backlog.is_empty() { return .None }
@@ -323,6 +337,7 @@ priv fn serve(hub: Hub, mut task: Task, mut c: Connection, i: u64) -> Option<End
     }
     if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
     if c.blocked { return .None }
+    if std.mem.replace(mut c.ending, .None) is .Some(end) { return .Some(end) }
     if c.session is .None {
         // More arrived than will be read now.
         if c.watched == .Input {
@@ -338,33 +353,69 @@ priv fn serve(hub: Hub, mut task: Task, mut c: Connection, i: u64) -> Option<End
         if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
     }
     if send_backlog(mut task, mut c, i) is .Some(end) { return .Some(end) }
+    if c.settling { return .None }
+    // Messages for a worker, gathered from what has arrived.
+    let batch: Vec<Incoming> = []
+    let bytes: u64 = 0
     let handled: u64 = 0
     while !c.blocked && !c.lagged {
-        if handled == MESSAGES_PER_TURN {
+        if handled == MESSAGES_PER_TURN || bytes >= BATCH_BYTES {
             schedule(mut task, mut c, i)
             break
         }
         handled += 1
-        let message: wsocket.Message = match move try c.conn.poll() {
-            .Ok(next) => match move next {
-                .Some(message) => message,
-                .None => break,
-            },
-            // A read failure ends the session like a close does.
-            .Err(e) => {
-                if !(e is .Closed) && logs(.Debug) {
-                    log(.Debug, "WebSocket connection with ${c.peer.text()} failed: $e")
-                }
-                return .Some(.Closed)
-            }
+        if take_held(hub, mut c, mut batch) is .Some(length) {
+            bytes += length
+            continue
         }
-        if handle_frame(hub, task, mut c, i, move message) is .Some(end) { return .Some(end) }
-        if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
-        // A worker has the session now.
-        if c.session is .None { return .None }
+        // Once a message waits for a worker, only what cannot end the connection is read: a
+        // close or a failure is met when the answers before it are out.
+        let next: Option<wsocket.Message> = if batch.is_empty() {
+            match move try c.conn.poll() {
+                .Ok(next) => next,
+                // A read failure ends the session like a close does.
+                .Err(e) => {
+                    if !(e is .Closed) && logs(.Debug) {
+                        log(.Debug, "WebSocket connection with ${c.peer.text()} failed: $e")
+                    }
+                    return .Some(.Closed)
+                }
+            }
+        } else {
+            c.conn.poll_ahead()
+        }
+        let .Some(message) = move next else { break }
+        let length: u64 = match message {
+            .Text(text) => text.len(),
+            .Binary(data) | .Ping(data) | .Pong(data) => data.len(),
+            .Close(_) => 0,
+        }
+        bytes += length
+        if handle_frame(hub, mut c, move message, length, mut batch) is .Some(end) { return .Some(end) }
+        if batch.is_empty() {
+            if flush(mut task, mut c, i) is .Some(end) { return .Some(end) }
+        } else if batch[batch.len() - 1] is .Failed(_) || c.session is .Some(session) && session.held is .Some(_) {
+            break
+        }
+    }
+    if !batch.is_empty() {
+        submit_batch(hub, task, mut c, i, move batch)
+        return flush(mut task, mut c, i)
     }
     if c.lagged { schedule(mut task, mut c, i) }
     .None
+}
+
+/// Gives the session and `batch` to a worker.
+priv fn submit_batch(hub: Hub, task: Task, mut c: Connection, i: u64, move batch: Vec<Incoming>) {
+    let .Some(session) = std.mem.replace(mut c.session, .None) else { return }
+    c.listening = !session.subscriptions.is_empty()
+    for incoming in batch {
+        if incoming is .Message { message: .Req { .. }, .. } { c.listening = true }
+    }
+    submit(hub.jobs, .Batch {
+        hub: task.home.share(), task: task.index, connection: i, serial: c.serial, session, batch: move batch,
+    })
 }
 
 /// These ask the store or the policy, which may take long.
@@ -372,57 +423,111 @@ priv fn needs_worker(message: nostr.ClientMessage) -> bool {
     message is .Event(_) | .Req { .. } | .Count { .. } | .NegOpen { .. }
 }
 
-priv fn notice(mut c: Connection, text: str) -> Option<End> needs { std.sys.Random } {
-    let message: nostr.RelayMessage = .Notice(text.clone())
-    queue_frame(mut c, std.json.encode(message))
+priv fn notice(text: str) -> Incoming {
+    .Reply(reply_frame(.Notice(text.clone())))
 }
 
-/// Handles a frame, or gives it with the session to a worker.
-priv fn handle_frame(hub: Hub, task: Task, mut c: Connection, i: u64, move message: wsocket.Message) -> Option<End>
+/// Handles a frame of `length` bytes at once, or adds it to `batch`.
+priv fn handle_frame(hub: Hub, mut c: Connection, move message: wsocket.Message, length: u64, mut batch: Vec<Incoming>) -> Option<End>
     needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(taken) = std.mem.replace(mut c.session, .None) else { return .None }
     let session = taken
     // Every type of message counts, so that other traffic than text cannot pass the limit.
-    if !session.messages.allow(std.sys.Clock.now()) { return .Some(.Failed(.RateLimited)) }
-    match move message {
-        .Text(json) => {
-            if logs(.Trace) { log(.Trace, "Received $json") }
-            match move try decode_message(json, hub.rules.limits) {
-                .Ok((parsed, size)) => {
-                    if needs_worker(parsed) {
-                        c.listening = !session.subscriptions.is_empty() || parsed is .Req { .. }
-                        // Taken as the `REQ` arrives. What was numbered before is stored, and may
-                        // still be on its way here: it must not arrive again. What is numbered from
-                        // now on is delivered even while a worker reads the store, so that nothing
-                        // is lost, at the price of an event now and then arriving twice.
-                        if parsed is .Req { .. } { session.horizon = hub.published.load(.SeqCst) }
-                        submit(hub.jobs, .Message {
-                            hub: task.home.share(), task: task.index, connection: i, serial: c.serial, session,
-                            message: move parsed, size,
-                        })
-                        return .None
+    let incoming: Option<Incoming> = if !session.messages.allow(std.sys.Clock.now()) {
+        .Some(.Failed(.RateLimited))
+    } else {
+        match move message {
+            .Text(json) => {
+                if logs(.Trace) { log(.Trace, "Received $json") }
+                match move try decode_message(json, hub.rules.limits) {
+                    .Ok((parsed, size)) => .Some(.Message { message: move parsed, size }),
+                    .Err(e) => {
+                        if logs(.Debug) { log(.Debug, "Can't parse client message: $e") }
+                        .Some(notice("invalid client message"))
                     }
-                    let out: Vec<Output> = []
-                    handle_quick(hub.url, mut session, move parsed, mut out)
-                    c.session = .Some(session)
-                    apply(hub, mut c, move out, .None)
-                }
-                .Err(e) => {
-                    if logs(.Debug) { log(.Debug, "Can't parse client message: $e") }
-                    c.session = .Some(session)
-                    notice(mut c, "invalid client message")
                 }
             }
-        }
-        .Binary(_) => {
-            c.session = .Some(session)
-            notice(mut c, "binary messages are not processed by this relay")
-        }
-        .Ping(_) | .Pong(_) | .Close(_) => {
-            c.session = .Some(session)
-            .None
+            .Binary(_) => .Some(notice("binary messages are not processed by this relay")),
+            .Ping(_) | .Pong(_) | .Close(_) => .None,
         }
     }
+    let end: Option<End> = match move incoming {
+        .Some(incoming) => admit_message(hub, mut c, mut session, move incoming, mut batch),
+        .None => .None,
+    }
+    if session.held is .Some(_) { session.held_bytes = length }
+    c.session = .Some(session)
+    end
+}
+
+/// Takes up the message the last batch left, if there is one, and answers its length.
+priv fn take_held(hub: Hub, mut c: Connection, mut batch: Vec<Incoming>) -> Option<u64>
+    needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    let .Some(taken) = std.mem.replace(mut c.session, .None) else { return .None }
+    let session = taken
+    let .Some(incoming) = std.mem.replace(mut session.held, .None) else {
+        c.session = .Some(session)
+        return .None
+    }
+    let length = session.held_bytes
+    // A held message is one for a worker, so admitting it cannot end the connection.
+    let _ = admit_message(hub, mut c, mut session, move incoming, mut batch)
+    c.session = .Some(session)
+    .Some(length)
+}
+
+/// What needs no worker is answered here as long as nothing waits for one before it.
+priv fn admit_message(hub: Hub, mut c: Connection, mut session: Session, move incoming: Incoming, mut batch: Vec<Incoming>)
+    -> Option<End> needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.Log } {
+    if batch.is_empty() {
+        match move incoming {
+            .Reply(frame) => return queue_frame(mut c, move frame),
+            .Failed(e) => return .Some(.Failed(e)),
+            .Message { message, size } => {
+                if !needs_worker(message) {
+                    let out: Vec<Output> = []
+                    handle_quick(hub.url, hub.verifier, mut session, move message, mut out)
+                    return apply(hub, mut c, move out, .None)
+                }
+                mark_horizon(hub, mut session, message)
+                batch.push(.Message { message, size })
+            }
+            other => batch.push(other),
+        }
+        return .None
+    }
+    if starts_next_batch(batch.view_of(), incoming) {
+        session.held = .Some(incoming)
+        return .None
+    }
+    if incoming is .Message { message, .. } { mark_horizon(hub, mut session, message) }
+    batch.push(incoming)
+    .None
+}
+
+/// An event goes out to the subscriptions when its batch is answered: a `REQ` or `CLOSE` after
+/// it waits for the next batch, as does a second `REQ`, which needs a horizon of its own. An
+/// event after a message that may take long waits too, so that the limiter and the expiry check
+/// see the time at which its signature is checked.
+priv fn starts_next_batch(batch: [Incoming], incoming: Incoming) -> bool {
+    for earlier in batch {
+        let splits = match incoming {
+            .Message { message: .Req { .. }, .. } | .Message { message: .Close(_), .. } =>
+                earlier is .Message { message: .Event(_), .. } | .Message { message: .Req { .. }, .. },
+            .Message { message: .Event(_), .. } => earlier is .Message { message: .Req { .. }, .. }
+                | .Message { message: .Count { .. }, .. } | .Message { message: .NegOpen { .. }, .. },
+            _ => false,
+        }
+        if splits { return true }
+    }
+    false
+}
+
+/// Taken as a `REQ` arrives. What was numbered before is stored, and may still be on its way
+/// here: it must not arrive again. What is numbered from now on is delivered even while a worker
+/// reads the store, so that nothing is lost, at the price of an event now and then arriving twice.
+priv fn mark_horizon(hub: Hub, mut session: Session, message: nostr.ClientMessage) {
+    if message is .Req { .. } { session.horizon = hub.published.load(.SeqCst) }
 }
 
 /// Sends what handling a message led to. Events still go out when the connection cannot be
@@ -442,27 +547,105 @@ priv fn apply(hub: Hub, mut c: Connection, move out: Vec<Output>, move failure: 
     }
 }
 
-/// A worker is done with the message of connection `i`.
+/// A worker is done with the messages of connection `i`.
 priv fn resume(hub: Hub, mut task: Task, i: u64, serial: u64, move session: Session, move out: Vec<Output>, move failure: Option<Error>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Random, std.Log } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.Log } {
     let .Some(c) = take(mut task, i) else { return publish_only(hub, move out) }
     if c.serial != serial {
         put(mut task, i, move c)
         return publish_only(hub, move out)
     }
+    // An event answered before further messages reaches the subscriptions of its own connection
+    // before a later `CLOSE` or `REQ` changes them. Its publication is queued for the task ahead of
+    // the command posted after it.
+    let settle = !session.subscriptions.is_empty() && answered_after_publishing(out.view_of())
     c.session = .Some(session)
+    let failed = failure is .Some(_)
     let end: Option<End> = match move apply(hub, mut c, move out, move failure) {
+        .Some(end) if failed => {
+            // The answers to the messages before the failing one still go out.
+            match move flush(mut task, mut c, i) {
+                .Some(broken) => .Some(broken),
+                .None => if c.blocked {
+                    c.ending = .Some(end)
+                    let at = std.sys.Clock.now().saturating_add(DRAIN_TIMEOUT_NS)
+                    task.draining.push(Draining { connection: i, serial: c.serial, at })
+                    .None
+                } else {
+                    .Some(end)
+                },
+            }
+        }
         .Some(end) => .Some(end)
         .None => flush(mut task, mut c, i)
     }
     match move end {
         .Some(end) => drop_connection(hub, mut task, i, move c, move end),
         .None => {
-            // For the messages already read, the events kept back and a lag.
-            schedule(mut task, mut c, i)
+            if settle {
+                c.settling = true
+                post(hub, task.index, .Settled { connection: i, serial: c.serial })
+            } else {
+                // For the messages already read, the events kept back and a lag.
+                schedule(mut task, mut c, i)
+            }
             put(mut task, i, move c)
         }
     }
+}
+
+/// Whether more was answered after a publication than the `OK` of its event.
+priv fn answered_after_publishing(out: [Output]) -> bool {
+    let answers: u64 = 0
+    let published = false
+    for output in out {
+        match output {
+            .Publish(_) => published = true,
+            .Send(_) => if published { answers += 1 },
+        }
+    }
+    answers > 1
+}
+
+/// A connection whose [[Connection.ending]] waits for the socket, until `at`.
+@derive(Copy)
+priv struct Draining {
+    connection: u64
+    serial: u64
+    at: u64
+}
+
+/// Ends the connections whose time to drain is over, and answers when the next one's is.
+priv fn expire_draining(hub: Hub, mut task: Task, now: u64) -> Option<u64>
+    needs { std.sys.Net, std.sys.Poll, std.Log } {
+    let next: Option<u64> = .None
+    let waiting = std.mem.replace(mut task.draining, [])
+    for draining in waiting {
+        let .Some(c) = take(mut task, draining.connection) else { continue }
+        // The slot may serve another connection by now.
+        if c.serial != draining.serial || c.ending is .None {
+            put(mut task, draining.connection, move c)
+        } else if draining.at > now {
+            put(mut task, draining.connection, move c)
+            next = .Some(match next { .Some(n) => std.num.min(n, draining.at), .None => draining.at })
+            task.draining.push(draining)
+        } else if std.mem.replace(mut c.ending, .None) is .Some(end) {
+            drop_connection(hub, mut task, draining.connection, move c, move end)
+        } else {
+            put(mut task, draining.connection, move c)
+        }
+    }
+    next
+}
+
+/// The publications of a batch of connection `i` have been offered to it.
+priv fn settled(mut task: Task, i: u64, serial: u64) needs { std.sys.Net, std.sys.Poll } {
+    let .Some(c) = take(mut task, i) else { return }
+    if c.serial == serial {
+        c.settling = false
+        schedule(mut task, mut c, i)
+    }
+    put(mut task, i, move c)
 }
 
 /// What the connection is gone for still happened.

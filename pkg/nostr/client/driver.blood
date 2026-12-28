@@ -9,6 +9,10 @@ priv const CLOSE_TIMEOUT: std.time.Duration = std.time.seconds(1)
 priv const USER_AGENT: str = "bloodstr/0.1.0"
 /// Messages read before the commands and timers get a turn.
 priv const READ_BATCH: u64 = 64
+/// The same where the signatures of a batch are checked side by side, and the bytes after which
+/// such a batch is closed: what a relay sends faster than it is checked stays in its socket.
+priv const AHEAD_BATCH: u64 = 256
+priv const AHEAD_BYTES: u64 = 1_048_576
 
 priv linear struct Endpoint {
     relay: Relay
@@ -131,7 +135,7 @@ priv fn on_frame(client: Hub, mut e: Endpoint, move message: wsocket.Message)
     needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random } {
     let now = std.sys.Clock.now()
     match move message {
-        .Text(text) => received(mut e.relay, text, now, nostr.Timestamp.now(), client.verified)
+        .Text(text) => received(mut e.relay, text, now, nostr.Timestamp.now(), client.checker)
         .Pong(payload) => pong(mut e.relay, payload.view_of(), now)
         .Close(_) => lost(mut e.relay, "the relay closed the connection", now, entropy())
         .Binary(_) => log_relay(.Warn, e.relay.url, "Binary messages are not supported.")
@@ -160,6 +164,84 @@ priv fn read_frames(client: Hub, mut e: Endpoint) -> bool
         }
     }
     any
+}
+
+/// [[read_frames]] where there are threads: what has arrived is decoded and its signatures are
+/// checked on the pool, then taken one message after another in the order the relay sent it.
+priv fn read_ahead(client: Hub, mut e: Endpoint)
+    needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.sys.Net, std.tasks.Tasks } {
+    if !has_connection(e) || e.relay.status != .Connected { return }
+    let batch: Vec<wsocket.Message> = []
+    // When each pong of the batch came in: what measures the latency is that, not when its turn is.
+    let pongs: Vec<u64> = []
+    let bytes: u64 = 0
+    let broken: Option<str> = .None
+    for _ in 0..AHEAD_BATCH {
+        if bytes >= AHEAD_BYTES { break }
+        let got: Result<Option<wsocket.Message>, wsocket.Error> = try e.conn[0].poll()
+        match move got {
+            .Ok(message) => {
+                let .Some(m) = move message else { break }
+                if m is .Pong(_) { pongs.push(std.sys.Clock.now()) }
+                if m is .Text(text) { bytes += text.len() }
+                if m is .Binary(data) { bytes += data.len() }
+                batch.push(move m)
+            }
+            .Err(why) => {
+                broken = .Some("$why")
+                break
+            }
+        }
+    }
+    take_batch_of(client, mut e, move batch, pongs.view_of())
+    if broken is .Some(why) && has_connection(e) { lost(mut e.relay, why, std.sys.Clock.now(), entropy()) }
+}
+
+/// Takes a batch of messages, with the work that needs no order done on the pool first.
+priv fn take_batch_of(client: Hub, mut e: Endpoint, move batch: Vec<wsocket.Message>, pongs: [u64])
+    needs { Admission, nostr.Outbox, std.Log, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let max_bytes = e.relay.settings.limits.max_message_bytes
+    let decoded: Vec<Decoded> = std.tasks.par_map(batch.view_of()) { message =>
+        if message is .Text(text) { decode(text, max_bytes) } else { Decoded.Other }
+    }
+    let checked = check_ahead(e.relay, decoded.view_of(), client.checker)
+    let i: u64 = 0
+    let pong_at: u64 = 0
+    for message in move batch {
+        if e.relay.status != .Connected || !has_connection(e) { break }
+        let found = std.mem.replace(mut decoded[i], .Other)
+        match move message {
+            .Text(text) => take(mut e.relay, text, move found, checked[i], std.sys.Clock.now(), nostr.Timestamp.now(), client.checker)
+            .Pong(payload) => {
+                pong(mut e.relay, payload.view_of(), pongs[pong_at])
+                pong_at += 1
+            }
+            other => on_frame(client, mut e, move other)
+        }
+        i += 1
+    }
+}
+
+/// For each message, the answer of [[is_authentic]] where it is worth asking ahead.
+priv fn check_ahead(r: Relay, decoded: [Decoded], checker: Checker) -> Vec<Option<bool>>
+    needs { std.sys.Clock, std.tasks.Tasks } {
+    let at = nostr.Timestamp.now()
+    let wanted: Vec<u64> = []
+    // A copy within the batch is left out: the first one puts the ID into the cache.
+    let seen: std.BTreeMap<nostr.EventId, nostr.Signature> = std.BTreeMap.new()
+    for i in 0..decoded.len() {
+        if decoded[i] is .Message(.Event { subscription_id, event }) && wants_check(r, subscription_id.as_str(), event, at)
+            && seen.get_view(event.id) != .Some(event.sig) {
+            seen.insert(event.id, event.sig)
+            wanted.push(i)
+        }
+    }
+    let verdicts: Vec<bool> = std.tasks.par_map_dynamic(wanted.view_of(), 4) { i =>
+        if decoded[i] is .Message(.Event { event, .. }) { is_authentic(checker, event) } else { false }
+    }
+    let out: Vec<Option<bool>> = [.None for _ in 0..decoded.len()]
+    for j in 0..wanted.len() { out[wanted[j]] = .Some(verdicts[j]) }
+    out
 }
 
 /// Writes the pending frames as far as the socket takes them.
@@ -463,7 +545,8 @@ priv fn drive(client: Hub, link: Link, mut e: Endpoint, mut waiter: std.sync.IoS
 
 /// Sleeps until a command, a message or a timer, and reads what came. `false` once the task is
 /// cancelled.
-priv fn wait_for_news(client: Hub, mut e: Endpoint, mut waiter: std.sync.IoSlot, inbox: std.sync.WaitSource) -> bool needs { Services } {
+priv fn wait_for_news(client: Hub, mut e: Endpoint, mut waiter: std.sync.IoSlot, inbox: std.sync.WaitSource) -> bool
+    needs { Services, std.tasks.Tasks } {
     let now = std.sys.Clock.now()
     let due: u64 = next_deadline(e.relay, now) ?? std.u64.MAX
     let until = std.num.min(due, e.writing ?? std.u64.MAX)
@@ -475,9 +558,7 @@ priv fn wait_for_news(client: Hub, mut e: Endpoint, mut waiter: std.sync.IoSlot,
     if has_connection(e) && e.relay.status == .Connected {
         let woke: Result<wsocket.Wake, wsocket.Error> = try e.conn[0].wait(mut waiter, [inbox], deadline)
         match woke {
-            .Ok(.Socket) => {
-                let _ = read_frames(client, mut e)
-            }
+            .Ok(.Socket) => read_ahead(client, mut e)
             .Ok(_) => {}
             .Err(why) => {
                 if why == .Cancelled { return false }

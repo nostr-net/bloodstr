@@ -224,19 +224,21 @@ priv fn readmit(lock: LockFile) needs { std.sys.Fs } {
 }
 
 /// Excludes the writers of other tasks and Blood processes, unless the environment takes no locks.
-priv fn lock_writers(inner: Inner) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
+priv fn lock_writers(inner: Inner, wait: bool) -> Option<std.os.Fd> needs { std.sys.Fs } fails { Error } {
     if inner.lock.len() == 0 { return .None }
     let fd: std.os.Fd = io_open(inner.lock_path, .ReadWrite)?
-    io_lock(fd, .Exclusive) catch {
-        e => {
-            std.sys.Fs.close_quiet(move fd)
-            fail e
-        },
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if wait {
+        io_lock(fd, .Exclusive)?
+    } else if !try_byte_lock(fd, .ExclusiveNonBlocking)? {
+        fail .Busy
     }
     .Some(fd)
 }
 
-priv fn begin_write(inner: Inner) -> (std.ReadMap, Option<std.os.Fd>, State) needs { std.sys.Fs } fails { Error } {
+priv fn begin_write(inner: Inner, wait: bool) -> (std.ReadMap, Option<std.os.Fd>, State)
+    needs { std.sys.Fs } fails { Error }
+{
     if inner.options.access is .ReadOnly { fail .ReadOnly }
     let handle: std.SharedRwHandle = std.SharedRwHandle.empty()
     let max_readers: u64 = 0
@@ -244,7 +246,7 @@ priv fn begin_write(inner: Inner) -> (std.ReadMap, Option<std.os.Fd>, State) nee
         handle = inner.lock[0].handle
         max_readers = inner.lock[0].max_readers
     }
-    let wlock: Option<std.os.Fd> = lock_writers(inner)?
+    let wlock: Option<std.os.Fd> = lock_writers(inner, wait)?
     errdefer close_opt(move wlock)
     if inner.lock.len() > 0 {
         if exclude_c(inner, inner.lock[0])? { readmit(inner.lock[0]) }
@@ -293,10 +295,13 @@ pub fn Env.begin_read(env: Env) -> ReadTxn needs { std.sys.Fs } fails { Error } 
 
 /// The write transaction. It waits for the writer of any task or Blood process to finish, and
 /// fails `Busy` while a C LMDB process has the environment open (see `Locking`).
-pub fn Env.begin_write(env: Env) -> WriteTxn needs { std.sys.Fs } fails { Error } {
+pub fn Env.begin_write(env: Env) -> WriteTxn needs { std.sys.Fs } fails { Error } { start_write(env, true)? }
+
+/// The write transaction, failing `Busy` rather than waiting for another writer unless `wait`.
+priv fn start_write(env: Env, wait: bool) -> WriteTxn needs { std.sys.Fs } fails { Error } {
     let h: std.sync.Shared<Inner> = env.h.share()
     let began: Result<(std.ReadMap, Option<std.os.Fd>, State), Error> = std.sync.Shared.with(h) { inner =>
-        try { begin_write(inner)? }
+        try { begin_write(inner, wait)? }
     }
     match move began {
         .Ok((map, wlock, st)) => {
@@ -341,6 +346,9 @@ pub fn ReadTxn.id(txn: ReadTxn) -> u64 { txn.st.txnid }
 
 /// The snapshot with the writer's changes, for reads.
 pub fn WriteTxn.as_read(txn: WriteTxn) -> view ReadTxn { txn.read }
+
+/// Whether [[WriteTxn.commit]] has anything to write, and so makes a new transaction ID.
+pub fn WriteTxn.changed(txn: WriteTxn) -> bool { txn.read.st.changed }
 
 /// Discards the transaction and whatever it wrote.
 pub fn WriteTxn.abort(move txn: WriteTxn) needs { std.sys.Fs } {
@@ -408,6 +416,22 @@ priv fn publish_excluding_c(inner: Inner, lock: LockFile, t: ReadTxn) needs { st
     done?
 }
 
+/// Lengthens the file past `need` bytes, in steps, once the commit fills it, so that the mappings of
+/// later transactions stay usable for many commits: mapping the file anew faults every page in
+/// again. The extra length is a hole, and C LMDB reads no further than its last page.
+///
+/// It runs after the meta page is written: a meta page left over from before the file was cut back
+/// is rejected by the length of the file, and by then this commit has overwritten it. Failing to
+/// lengthen loses nothing.
+priv fn reserve_file(inner: Inner, need: u64) needs { std.sys.Fs } {
+    let .Ok(size) = try std.sys.Fs.size(inner.data) else { return }
+    if size > need { return }
+    let step: u64 = std.num.max(1048576, (need / 8) & ~1048575u64)
+    let longer: u64 = std.num.min((need / step + 1) * step, inner.map_size.load(.Acquire))
+    if longer <= size { return }
+    if (try std.sys.Fs.truncate(inner.data, longer)) is .Err(_) { return }
+}
+
 priv fn write_out(inner: Inner, t: ReadTxn) needs { std.sys.Fs } fails { Error } {
     let psize: u64 = t.st.psize
     let order: Vec<u64> = []
@@ -456,6 +480,7 @@ priv fn write_out(inner: Inner, t: ReadTxn) needs { std.sys.Fs } fails { Error }
         },
     }
     if inner.lock.len() > 0 { lock_store64(inner.lock[0].handle, LOCK_TXNID, t.st.txnid) }
+    reserve_file(inner, t.st.next_pgno * psize)
 }
 
 priv fn check_live(t: ReadTxn) fails { Error } {

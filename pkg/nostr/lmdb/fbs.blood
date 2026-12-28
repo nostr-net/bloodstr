@@ -388,11 +388,14 @@ priv fn first_value_of(e: EventView, name: [u8]) -> Option<[u8]> from { e } {
 }
 
 /// Whether the first `expiration` tag holds a time before `now` (NIP-40).
-priv fn expired_at(e: EventView, now: u64) -> bool {
-    let .Some(value) = first_value_of(e, b"expiration") else { return false }
-    let .Ok(text) = try std.text.from_utf8_slice(value) else { return false }
-    let .Ok(at) = try nostr.Timestamp.parse(text) else { return false }
-    at.secs <= now
+priv fn expired_at(e: EventView, now: u64) -> bool { expiry_of(e) is .Some(at) && at <= now }
+
+/// The second the first `expiration` tag names, if it holds a time.
+priv fn expiry_of(e: EventView) -> Option<u64> {
+    let .Some(value) = first_value_of(e, b"expiration") else { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(value) else { return .None }
+    let .Ok(at) = try nostr.Timestamp.parse(text) else { return .None }
+    .Some(at.secs)
 }
 
 priv fn text_of(bytes: [u8]) -> str fails { lmdb.Error } {

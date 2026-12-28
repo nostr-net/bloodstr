@@ -532,6 +532,44 @@ priv fn vanish_request(keys: nostr.Keys, target: str) -> nostr.Event
     sign(keys, nostr.Draft { kind: .RequestToVanish, tags: nostr.Tags.from_rows([["relay", target.clone()]])? })?
 }
 
+/// `save_all` answers as `save` would for each event of the batch in order.
+pub fn check_save_all() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
+    fails { nostr.Error, nostr.Store.Error }
+{
+    let author = keys()?
+    defer author.wipe()
+    std.test.assert_msg(nostr.Store.save_all([])?.is_empty(), "an empty batch stores nothing")
+
+    let kept = note(author, "kept", 1000)?
+    let early = note(author, "deleted first", 1001)?
+    let late = note(author, "deleted after", 1002)?
+    let request = deletion(author, [early.id], 2000)?
+    let withdrawal = deletion(author, [late.id], 2001)?
+    let old = sign(author, nostr.Draft { kind: .Metadata, content: "old", created_at: .Some(nostr.Timestamp.from_secs(3000)) })?
+    let new = sign(author, nostr.Draft { kind: .Metadata, content: "new", created_at: .Some(nostr.Timestamp.from_secs(3001)) })?
+    let passing = sign(author, nostr.Draft { kind: .Custom(20001) })?
+    let batch = [
+        kept.clone(), kept.clone(), passing, request.clone(), early.clone(), late.clone(), withdrawal.clone(), new.clone(), old,
+    ]
+    let expected: [nostr.Store.Outcome; 9] = [
+        .Stored,
+        .Rejected(.Duplicate),
+        .Rejected(.Ephemeral),
+        .Stored,
+        .Rejected(.Deleted),
+        .Stored,
+        .Stored,
+        .Stored,
+        .Rejected(.Superseded),
+    ]
+    let outcomes = nostr.Store.save_all(batch)?
+    std.test.assert_eq("a batch has one outcome for each event", outcomes.len(), 9)
+    for i in 0..9 { std.test.assert_msg(outcomes[i] == expected[i], "event $i of a batch answers as when saved alone") }
+    std.test.assert_msg(are(query(by_author(author))?.view_of(), [new.id, withdrawal.id, request.id, kept.id]),
+        "a batch stores what `save` would")
+    std.test.assert_msg(nostr.Store.status(late.id)? == .Deleted, "a batch can delete what it saved")
+}
+
 /// Many tasks save and read at once: every event arrives, and one replaceable event survives.
 pub fn check_concurrent_store()
     needs { nostr.Store, std.sys.Clock, std.sys.Random, std.tasks.Tasks, std.test.Asserts }

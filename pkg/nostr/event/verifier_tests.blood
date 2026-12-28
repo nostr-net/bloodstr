@@ -1,0 +1,61 @@
+namespace nostr
+
+test "a verifier accepts what Event.verify accepts, also once the author is known" {
+    provide { std.sys.Host } {
+        let keys = Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+        defer Keys.wipe(move keys)
+        let verifier = Verifier.new(2)
+        defer Verifier.release(move verifier)
+        for i in 0..3 {
+            let event = Draft { kind: .TextNote, content: "note $i", created_at: .Some(Timestamp.from_secs(7 + i)) }.sign(keys)?
+            verifier.verify(event)?
+        }
+    }
+}
+
+test "a verifier refuses a changed event before and after it knows the author" {
+    provide { std.sys.Host } {
+        let keys = Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+        defer Keys.wipe(move keys)
+        let verifier = Verifier.new()
+        defer Verifier.release(move verifier)
+        let event = Draft { kind: .TextNote, content: "hello", created_at: .Some(Timestamp.from_secs(7)) }.sign(keys)?
+        for round in 0..2 {
+            let other = event.clone()
+            other.content = "changed"
+            assert (try verifier.verify(other)) is .Err(.IdMismatch)
+            other.id = EventId.compute(other.pubkey, other.created_at, other.kind, other.tags, other.content)
+            assert (try verifier.verify(other)) is .Err(.BadSignature)
+            // The first round ends with the author known.
+            if round == 0 { verifier.verify(event)? }
+        }
+    }
+}
+
+test "a verifier of any asked size checks events" {
+    provide { std.sys.Host } {
+        let keys = Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+        defer Keys.wipe(move keys)
+        let event = Draft { kind: .TextNote, content: "hello", created_at: .Some(Timestamp.from_secs(7)) }.sign(keys)?
+        for authors in [0u64, 1, VERIFIER_MAX_AUTHORS + 1, std.u64.MAX] {
+            let verifier = Verifier.new(authors)
+            defer Verifier.release(move verifier)
+            verifier.verify(event)?
+            verifier.verify(event)?
+        }
+    }
+}
+
+test "a verifier refuses an author that is not a public key" {
+    provide { std.sys.Host } {
+        let keys = Keys.parse("6b911fd37cdf5c81d4c0adb1ab7fa822ed253ab0ad9aa18d77257c88b29b718e")?
+        defer Keys.wipe(move keys)
+        let verifier = Verifier.new()
+        defer Verifier.release(move verifier)
+        let event = Draft { kind: .TextNote, content: "hello", created_at: .Some(Timestamp.from_secs(7)) }.sign(keys)?
+        // All ones is above the field prime, so it is no x coordinate.
+        event.pubkey = PublicKey { bytes: [255; 32] }
+        event.id = EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content)
+        assert (try verifier.verify(event)) is .Err(.BadSignature)
+    }
+}

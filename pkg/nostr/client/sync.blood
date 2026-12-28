@@ -181,7 +181,9 @@ priv fn start_work(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTre
     mut report: SyncReport)
     needs { nostr.Store, std.sys.Clock }
     fails { Error } {
-    while take_upload(mut peer.side) is .Some(id) {
+    // Once the sync is cancelled nothing more is taken up.
+    while !std.tasks.scope_cancelled() {
+        let .Some(id) = take_upload(mut peer.side) else { break }
         // An event that is gone meanwhile is not uploaded.
         let found: Option<nostr.Event> = nostr.Store.event(id) catch { e => fail Error.Store { cause: e } }
         let .Some(event) = move found else { continue }
@@ -192,7 +194,7 @@ priv fn start_work(c: Hub, ticket: Ticket, mut peer: Peer, mut fetches: std.BTre
         }
         upload_queued(mut peer.side, id, std.sys.Clock.now())
     }
-    if take_batch(mut peer.side, mut fetches, std.sys.Clock.now()) is .Some(ids) {
+    if !std.tasks.scope_cancelled() && take_batch(mut peer.side, mut fetches, std.sys.Clock.now()) is .Some(ids) {
         // Each batch has its own ID: a late `CLOSED` of the previous one must not end the next.
         peer.download = request_id(c)
         let filter = nostr.Filter { ids: .Some(ids.clone()) }
@@ -250,10 +252,22 @@ priv fn tell_progress(options: SyncOptions, progress: SyncProgress) {
 priv fn reconcile(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, options: SyncOptions, mut report: SyncReport)
     needs { Services, nostr.Store }
     fails { Error } {
-    let seen = Reported {}
-    let fetches: std.BTreeMap<nostr.EventId, Fetch> = std.BTreeMap.new()
     let progress = SyncProgress {}
     let told = progress
+    let outcome: Result<(), Error> = try exchange(c, ticket, mut peers, options, mut report, mut progress, mut told)
+    // However the sync ends, what got done is told.
+    if progress != told { tell_progress(options, progress) }
+    outcome?
+}
+
+/// Takes the relays' answers and does what they ask for, until every relay is through or the sync
+/// is cancelled. `told` is the progress last published.
+priv fn exchange(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, options: SyncOptions, mut report: SyncReport,
+    mut progress: SyncProgress, mut told: SyncProgress)
+    needs { Services, nostr.Store }
+    fails { Error } {
+    let seen = Reported {}
+    let fetches: std.BTreeMap<nostr.EventId, Fetch> = std.BTreeMap.new()
     loop {
         if std.tasks.scope_cancelled() {
             for i in 0..peers.len() {
@@ -273,8 +287,14 @@ priv fn reconcile(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, options: SyncOpt
         if over { return }
         // Nothing expected of anybody: a relay that failed just now left work to the others.
         let .Some(due) = next_due(peers.view_of()) else { continue }
+        // Cancelled during the work above: no answer is taken any more.
+        if std.tasks.scope_cancelled() { continue }
         if move await_reply(c, ticket, .Some(due)) is .Some(answer) {
-            take_answer(c, ticket, mut peers, move answer, mut fetches, mut seen, mut progress, mut report)?
+            if answer is .Event { .. } {
+                take_events(c, ticket, mut peers, move answer, mut fetches, mut progress, mut report)?
+            } else {
+                take_answer(c, ticket, mut peers, move answer, mut fetches, mut seen, mut progress, mut report)
+            }
         }
         // Checked whether or not something came: a relay that keeps talking is silent all the same
         // when nothing it says gets the sync further.
@@ -288,10 +308,39 @@ priv fn reconcile(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, options: SyncOpt
     }
 }
 
-priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: Reply,
-    mut fetches: std.BTreeMap<nostr.EventId, Fetch>, mut seen: Reported, mut progress: SyncProgress, mut report: SyncReport)
+/// Downloaded events saved in one go at most, before the relays' deadlines are looked at again.
+priv const SAVE_BATCH: u64 = 512
+
+/// Takes the downloaded event `first` and the events queued right behind it, and saves them
+/// together. Any other answer stays queued: it is answered by itself, after the checks of the loop.
+/// The time the store takes is not the relays' silence.
+priv fn take_events(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move first: Reply,
+    mut fetches: std.BTreeMap<nostr.EventId, Fetch>, mut progress: SyncProgress, mut report: SyncReport)
     needs { nostr.Store, std.sys.Clock }
     fails { Error } {
+    let fetched: Vec<nostr.Event> = []
+    let next: Option<Reply> = .Some(move first)
+    while move std.mem.replace(mut next, .None) is .Some(.Event { from, event }) {
+        if peer_of(peers.view_of(), from) is .Some(i)
+            && take_fetched(mut peers[i].side, event, mut fetches, std.sys.Clock.now()) {
+            fetched.push(event.clone())
+        }
+        // What a cancelled sync took already is still saved.
+        if fetched.len() < SAVE_BATCH && !std.tasks.scope_cancelled() { next = take_queued_event(c, ticket) }
+    }
+    if fetched.is_empty() { return }
+    let start = std.sys.Clock.now()
+    let _ = nostr.Store.save_all(fetched.view_of()) catch { e => fail Error.Store { cause: e } }
+    let spent = std.sys.Clock.now().saturating_sub(start)
+    for i in 0..peers.len() { peers[i].side.deadline = peers[i].side.deadline.saturating_add(spent) }
+    for event in fetched { report.received.push(event.id) }
+    progress.done += fetched.len()
+}
+
+priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: Reply,
+    mut fetches: std.BTreeMap<nostr.EventId, Fetch>, mut seen: Reported, mut progress: SyncProgress,
+    mut report: SyncReport)
+    needs { std.sys.Clock } {
     match move answer {
         .Negentropy { from, message } => {
             let .Some(i) = peer_of(peers.view_of(), from) else { return }
@@ -324,14 +373,6 @@ priv fn take_answer(c: Hub, ticket: Ticket, mut peers: Vec<Peer>, move answer: R
                 // Sends `NEG-CLOSE`.
                 .None => { let _ = send_to(c, peers[i].target.key, .Close { id: peers[i].id.clone() }) }
             }
-        }
-        .Event { from, event } => {
-            let .Some(i) = peer_of(peers.view_of(), from) else { return }
-            if !take_fetched(mut peers[i].side, event, mut fetches, std.sys.Clock.now()) { return }
-            let id = event.id
-            let _ = nostr.Store.save(event) catch { e => fail Error.Store { cause: e } }
-            report.received.push(id)
-            progress.done += 1
         }
         .Ok { from, event_id, refusal } => {
             let .Some(i) = peer_of(peers.view_of(), from) else { return }

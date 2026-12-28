@@ -395,7 +395,7 @@ test "the inclusive since boundary includes the largest event id" {
                 }?
                 reading(store) { t =>
                     let exact = nostr.Filter { since: .Some(event.created_at), until: .Some(event.created_at) }
-                    assert count_of(t, store.dbs, exact, 0)? == 1
+                    assert count_of(t, store.dbs, exact, 0, true)? == 1
                     assert events_of(t, store.dbs, exact, 0)? == [event.clone()]
                 }?
             }?
@@ -676,4 +676,8 @@ test "conformance: repeated values" {
 
 test "conformance: a wide filter" {
     provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_wide_filter()? } }? }
+}
+
+test "conformance: batches" {
+    provide { std.sys.Host } { with_dir { path => provide { nostr.lmdb.Open(path) } { nostr.testing.check_save_all()? } }? }
 }

@@ -21,6 +21,8 @@ pub linear struct Conn {
     priv ready: Option<Message> = .None,
     /// A failure that has not been reported yet.
     priv failed: Option<Error> = .None,
+    /// A read failure [[Conn.poll_ahead]] met, which the next read may not meet again.
+    priv read_failed: Option<Error> = .None,
     /// The last wake of `wait` was the socket, so ready sources go first.
     priv socket_turn_used: bool = false,
 }
@@ -148,6 +150,7 @@ priv fn advance(mut c: Conn) -> Progress needs { std.sys.Net, std.sys.Random } f
     }
     decode_buffered(mut c)
     if has_news(c) { return .News }
+    if std.mem.replace(mut c.read_failed, .None) is .Some(e) { fail e }
     proto_compact(mut c.proto)
     match link_read(mut c.link, mut c.proto.rx)? {
         .Data => .More,
@@ -330,6 +333,18 @@ pub fn Conn.queue(mut c: Conn, message: Message) needs { std.sys.Random } fails 
     proto_send(mut c.proto, message)?
 }
 
+/// [[Conn.queue]] of one Text message given in parts, which are joined in the output buffer
+/// without building the message first.
+pub fn Conn.queue_text(mut c: Conn, parts: [view str]) needs { std.sys.Random } fails { Error } {
+    if !link_is_open(c.link) || c.failed is .Some { fail .Closed }
+    if c.link is .Piped {
+        let text = str.with_capacity(0)
+        for part in parts { text.push(part) }
+        return c.queue(.Text(text))?
+    }
+    proto_send_text(mut c.proto, parts)?
+}
+
 /// Writes queued frames as far as the socket takes them and answers whether all are out.
 pub fn Conn.flush(mut c: Conn) -> bool needs { std.sys.Net, std.sys.Random } fails { Error } {
     match move try conn_flush(mut c) {
@@ -358,6 +373,38 @@ pub fn Conn.poll(mut c: Conn) -> Option<Message> needs { std.sys.Net, std.sys.Ra
                     decode_buffered(mut c)
                     if !has_news(c) { return .None }
                 }
+            }
+        }
+    }
+}
+
+/// The next Text or Binary message if it is here as one frame: taking it sends nothing and cannot
+/// end the connection. Everything else, and a broken frame, stays for [[Conn.poll]], so that an
+/// owner can finish what it has taken before it learns of the end.
+pub fn Conn.poll_ahead(mut c: Conn) -> Option<Message> needs { std.sys.Net, std.sys.Random } {
+    if c.ready is .Some(message) && !(message is .Text(_) | .Binary(_)) { return .None }
+    if c.ready is .Some { return std.mem.replace(mut c.ready, .None) }
+    if c.failed is .Some || c.read_failed is .Some || !link_is_open(c.link) || c.link is .Piped { return .None }
+    let reads: u64 = 0
+    loop {
+        if proto_data_next(c.proto) is .Some(false) { return .None }
+        let mark = c.proto.rx_at
+        match move try proto_decode(mut c.proto) {
+            .Ok(decoded) => if decoded is .Some { return decoded },
+            // Left in place, to fail the next [[Conn.poll]] the same way.
+            .Err(_) => {
+                c.proto.rx_at = mark
+                return .None
+            }
+        }
+        if reads >= MAX_POLL_READS { return .None }
+        reads += 1
+        proto_compact(mut c.proto)
+        match move try link_read(mut c.link, mut c.proto.rx) {
+            .Ok(read) => if !(read is .Data) { return .None },
+            .Err(e) => {
+                c.read_failed = .Some(e)
+                return .None
             }
         }
     }
@@ -395,7 +442,7 @@ pub fn Conn.abort(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
 }
 
 priv fn release(move c: Conn) needs { std.sys.Net, std.sys.Poll } {
-    let Conn { link, slot, proto, ready, failed, socket_turn_used } = move c
+    let Conn { link, slot, proto, ready, failed, read_failed: _, socket_turn_used } = move c
     link_release(move link, false)
     close_slot(move slot)
 }

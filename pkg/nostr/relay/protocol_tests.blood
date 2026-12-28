@@ -827,3 +827,31 @@ test "a value a filter repeats counts once" {
         assert say(r, mut s, "[\"NEG-OPEN\",\"neg\",$filter,\"6100000200\"]")?[0].starts_with("[\"NEG-MSG\",\"neg\",")
     }
 }
+
+test "signatures checked on several cores answer in message order" {
+    provide { std.sys.Host, std.tasks.PoolTasks, nostr.Store.Memory, Policy.Open, std.Log.Null } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        let r = rules()
+        let s = connection_of(r)
+        let verifier = nostr.Verifier.new()
+        defer verifier.release()
+        let events: Vec<nostr.Event> = []
+        for i in 0..8 { events.push(note(keys, "$i")?) }
+        events[3].sig = events[4].sig
+        let batch: Vec<Incoming> = []
+        for event in events {
+            let (message, size) = decode_message(publish_frame(event), r.limits)?
+            batch.push(.Message { message: move message, size })
+        }
+        let url = nostr.RelayUrl.parse(RELAY_URL)?
+        let checked = verify_batch(verifier, check_batch(r, url, mut s, move batch))
+        let out: Vec<Output> = []
+        handle_batch(r, url, verifier, mut s, move checked, mut out)?
+        let answers = [sent.clone() for output in out if output is .Send(sent)]
+        assert answers.len() == 8
+        for i in 0..8 {
+            assert answers[i] == if i == 3 { ok(events[i], false, "invalid: invalid event signature") } else { ok(events[i], true, "") }
+        }
+    }
+}

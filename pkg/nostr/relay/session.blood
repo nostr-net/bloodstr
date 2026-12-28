@@ -15,6 +15,10 @@ priv struct Session {
     syncs: Vec<Sync> = []
     /// The first publication that a subscription of the `REQ` now handled gets live.
     horizon: u64 = 0
+    /// A message read but left for the next batch.
+    held: Option<Incoming> = .None
+    /// Length of the frame of `held`, which the batch that takes it is charged.
+    held_bytes: u64 = 0
     messages: ratelimit.Limiter
     events: ratelimit.Limiter
     queries: ratelimit.Limiter
@@ -61,7 +65,7 @@ priv fn challenge_for(mut s: Session) -> str needs { std.sys.Random } fails { Er
 }
 
 /// Authenticates the author when `event` answers this connection's challenge.
-priv fn authenticate(mut s: Session, event: nostr.Event, url: nostr.RelayUrl) -> Option<str>
+priv fn authenticate(mut s: Session, verifier: nostr.Verifier, event: nostr.Event, url: nostr.RelayUrl) -> Option<str>
     needs { std.sys.Clock } {
     if event.kind != .Authentication { return .Some("invalid authentication event kind") }
     let .Some(challenge) = event.tags.value("challenge") else { return .Some("challenge not found") }
@@ -71,7 +75,7 @@ priv fn authenticate(mut s: Session, event: nostr.Event, url: nostr.RelayUrl) ->
     let created = event.created_at.secs
     let age = if now > created { now - created } else { created - now }
     if age > AUTH_WINDOW_SECS { return .Some("challenge is too old (max allowed 2 min)") }
-    if (try event.verify()) is .Err(e) { return .Some("$e") }
+    if (try verifier.verify(event)) is .Err(e) { return .Some("$e") }
     if !nostr.nip42.answers(event, url, expected) { return .Some("invalid authentication event") }
     if s.context.public_key is .Some(previous) && previous != event.pubkey {
         if s.context.other_keys.len() + 1 >= MAX_IDENTITIES && !s.context.other_keys.contains(event.pubkey) {

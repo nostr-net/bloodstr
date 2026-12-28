@@ -71,6 +71,9 @@ test "greet publishes one note" {
 
 `blood run hello.main` talks to a real relay, `blood test` to none.
 
+Build a program that has to be fast with `blood build --release --lto full`: link-time optimisation takes about
+30 % off the time to parse an event and 20 % off the time to serialise one.
+
 [`examples/`](examples) holds one program per topic; in a clone of this repository, `blood run examples.keys.main` runs
 one.
 
@@ -119,8 +122,8 @@ Usable on their own:
 - **LMDB files** can be read beside a C writer. By default writes fail with `Busy` while a C process has the
   environment open. The `lmdb` package also has `Locking.ForeignReaders` for use beside C readers.
 - **SQLite deletions** can scan events of the same kind, or the whole table for a large batch.
-- **LMDB counts** read every event in the time range when the filter names no author, kind, ID or tag, because
-  expired events are left out.
+- **LMDB counts** by time alone read every event the first time a process asks, and once again after another
+  program has written the files; over a time range they read events while expired ones are stored.
 - **In browsers** the client needs JavaScript Promise Integration, and has no proxies.
 - **Without an operating system** `nostr` builds for `wasm32-unknown-unknown`; Blood 0.0.25 has no thumbv7 target.
 

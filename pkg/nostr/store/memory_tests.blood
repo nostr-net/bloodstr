@@ -142,3 +142,83 @@ test "the deletion and vanish rules can be turned off" {
         }
     }
 }
+
+test "a count over authors leaves out what expired, was deleted or lies outside the range" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let other = Keys.generate()?
+        defer other.wipe()
+        let passing = Draft { kind: .TextNote, created_at: .Some(Timestamp.from_secs(2)), tags: Tags.from_rows([["expiration", "50"]])? }.sign(keys)?
+        let gone = signed_note(keys, "gone", 3)?
+        let kept = [signed_note(keys, "a", 1)?, signed_note(keys, "b", 4)?, signed_note(keys, "c", 5)?]
+        assert Store.save(passing)? is .Stored && Store.save(gone)? is .Stored
+        for note in kept { assert Store.save(note)? is .Stored }
+        assert Store.save(signed_note(other, "other", 4)?)? is .Stored
+
+        let author = keys.public_key()
+        assert Store.count(Filter { authors: .Some([author]) })? == 5
+        std.time.sleep(std.time.seconds(100))
+        let tags = Tags.new()
+        tags.push(gone.id)
+        assert Store.save(Draft { kind: .Deletion, tags: move tags, created_at: .Some(Timestamp.from_secs(6)) }.sign(keys)?)? is .Stored
+
+        assert Store.count(Filter { authors: .Some([author]) })? == 4
+        assert Store.count(Filter { authors: .Some([author, author, other.public_key()]) })? == 5
+        assert Store.count(Filter { authors: .Some([author]), since: .Some(Timestamp.from_secs(2)), until: .Some(Timestamp.from_secs(4)) })? == 1
+        assert Store.count(Filter { authors: .Some([author]), since: .Some(Timestamp.from_secs(5)), until: .Some(Timestamp.from_secs(4)) })? == 0
+        assert Store.count(Filter { authors: .Some([author]), limit: .Some(2) })? == 2
+        assert Store.count(Filter { authors: .Some([author]), limit: .Some(0) })? == 0
+        assert Store.count(Filter { since: .Some(Timestamp.from_secs(2)), until: .Some(Timestamp.from_secs(4)) })? == 2
+        assert Store.count(Filter {})? == 5
+        assert Store.query(Filter { authors: .Some([author]), until: .Some(Timestamp.from_secs(5)), limit: .Some(2) })? == [kept[2].clone(), kept[1].clone()]
+    }
+}
+
+test "a count by authors and kinds takes only those kinds" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        assert Store.save(signed_note(keys, "note", 1)?)? is .Stored
+        let first = Draft { kind: .Metadata, content: "{}", created_at: .Some(Timestamp.from_secs(2)) }.sign(keys)?
+        let second = Draft { kind: .Metadata, content: "{ }", created_at: .Some(Timestamp.from_secs(3)) }.sign(keys)?
+        assert Store.save(first)? is .Stored && Store.save(second)? is .Stored
+
+        let authors: std.Vec<PublicKey> = [keys.public_key()]
+        assert Store.count(Filter { authors: .Some(authors.clone()) })? == 2
+        assert Store.count(Filter { authors: .Some(authors.clone()), kinds: .Some([.Metadata]) })? == 1
+        assert Store.count(Filter { authors: .Some(authors.clone()), kinds: .Some([.Metadata, .Metadata, .TextNote]) })? == 2
+        assert Store.count(Filter { authors: .Some(authors.clone()), kinds: .Some([]) })? == 0
+        // More kinds than events: the author's events are walked once and their kinds tested.
+        let many: std.Vec<Kind> = [.Metadata, .Reaction, .Deletion]
+        assert Store.count(Filter { authors: .Some(authors.clone()), kinds: .Some(many.clone()) })? == 1
+        assert Store.query(Filter { authors: .Some(authors), kinds: .Some(many) })? == [second]
+    }
+}
+
+test "a count by a tag tests each event" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let tagged = Draft { kind: .TextNote, tags: Tags.from_rows([["t", "blood"]])? }.sign(keys)?
+        assert Store.save(tagged)? is .Stored
+        assert Store.save(signed_note(keys, "plain", 1)?)? is .Stored
+        let filter = Filter { authors: .Some([keys.public_key()]), tags: Filter.tag_queries([(TagLetter.T, "blood")]) }
+        assert Store.count(filter)? == 1
+    }
+}
+
+test "a slot freed by a deleted event is used again" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, Store.Memory } {
+        let keys = Keys.generate()?
+        defer keys.wipe()
+        let first = signed_note(keys, "first", 1)?
+        let second = signed_note(keys, "second", 2)?
+        let third = signed_note(keys, "third", 3)?
+        assert Store.save(first)? is .Stored && Store.save(second)? is .Stored
+        assert Store.delete(Filter { ids: .Some([first.id]) })? == 1
+        assert Store.event(first.id)? is .None
+        assert Store.save(third)? is .Stored
+        assert Store.query(Filter {})? == [third, second]
+    }
+}

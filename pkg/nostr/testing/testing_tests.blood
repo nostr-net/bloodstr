@@ -54,6 +54,10 @@ test "Store.Memory: requests to vanish" {
     }
 }
 
+test "Store.Memory: batches" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, nostr.Store.Memory } { check_save_all()? }
+}
+
 test "Store.Memory: concurrent saves" {
     provide { std.sys.Host, std.tasks.PoolTasks } { provide { nostr.Store.Memory } { check_concurrent_store()? } }
 }

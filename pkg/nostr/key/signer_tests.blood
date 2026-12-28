@@ -1,0 +1,235 @@
+namespace nostr
+
+priv fn secret(i: u64) -> Keys fails { Error } {
+    let bytes = std.crypto.sha256("signer peer $i")
+    Keys.from_secret(mut bytes)?
+}
+
+priv fn public_of(i: u64) -> PublicKey fails { Error } {
+    let keys = secret(i)?
+    let public_key = keys.public_key()
+    keys.wipe()
+    public_key
+}
+
+/// The signer of user 0.
+priv fn signing() -> Keys { let assert .Ok(keys) = try secret(0); keys }
+
+test "payloads under a kept conversation key are those of the peer's own keys" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let peer = secret(1)?
+        defer peer.wipe()
+        provide { Signer.Local(signing()) } {
+            for text in ["first", "second", "third"] {
+                let sealed = Signer.encrypt(peer.public_key(), text, .Nip44)?
+                assert nostr.nip44.decrypt(peer, me, sealed)? == text
+                let answer = nostr.nip44.encrypt(peer, me, text)?
+                assert Signer.decrypt(peer.public_key(), answer, .Nip44)? == text
+            }
+        }
+    }
+}
+
+test "a conversation that starts with a received payload answers under the same key" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let peer = secret(1)?
+        defer peer.wipe()
+        let question = nostr.nip44.encrypt(peer, me, "question")?
+        provide { Signer.Local(signing()) } {
+            assert Signer.decrypt(peer.public_key(), question, .Nip44)? == "question"
+            let answer = Signer.encrypt(peer.public_key(), "answer", .Nip44)?
+            assert nostr.nip44.decrypt(peer, me, answer)? == "answer"
+        }
+    }
+}
+
+test "more peers than are kept are all answered under their own key" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let count = KEPT_PEERS + 3
+        let peers: Vec<PublicKey> = [public_of(i)? for i in 1..=count]
+        provide { Signer.Local(signing()) } {
+            // Twice around: every key has left once when its peer comes back. Then backwards,
+            // so that the latest are still kept.
+            let order: Vec<u64> = [i for i in 0..count]
+            for i in 0..count { order.push(i) }
+            for i in 0..count { order.push(count - 1 - i) }
+            let sealed: Vec<str> = []
+            for i in order { sealed.push(Signer.encrypt(peers[i], "to $i", .Nip44)?) }
+            for at in 0..order.len() {
+                let i = order[at]
+                let keys = secret(i + 1)?
+                let opened = try nostr.nip44.decrypt(keys, me, sealed[at])
+                keys.wipe()
+                assert opened? == "to $i"
+            }
+        }
+    }
+}
+
+test "a key that is not on the curve fails the same way every time" {
+    provide { std.sys.Host } {
+        let off_curve = PublicKey { bytes: [0xff; 32] }
+        let peer = secret(1)?
+        defer peer.wipe()
+        let payload = nostr.nip44.encrypt(peer, public_of(0)?, "text")?
+        let invalid: Signer.Error = .Nip44 { cause: .InvalidPublicKey }
+        provide { Signer.Local(signing()) } {
+            for _ in 0..2 {
+                assert (try Signer.encrypt(off_curve, "text", .Nip44)) == .Err(invalid.clone())
+                assert (try Signer.encrypt(off_curve, "", .Nip44)) == .Err(invalid.clone())
+                assert (try Signer.decrypt(off_curve, payload, .Nip44)) == .Err(invalid.clone())
+                // What is wrong with a payload is told first.
+                assert (try Signer.decrypt(off_curve, "#future", .Nip44))
+                    == .Err(.Nip44 { cause: .UnknownVersion { version: '#' } })
+            }
+        }
+    }
+}
+
+test "an altered payload is refused whether the peer is known or not" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let peer = secret(1)?
+        defer peer.wipe()
+        let other = secret(2)?
+        defer other.wipe()
+        let good = nostr.nip44.encrypt(peer, me, "text")?
+        let bad = nostr.nip44.encrypt(other, me, "text")?
+        let refused: Signer.Error = .Nip44 { cause: .BadMac }
+        provide { Signer.Local(signing()) } {
+            assert (try Signer.decrypt(peer.public_key(), bad, .Nip44)) == .Err(refused.clone())
+            assert Signer.decrypt(peer.public_key(), good, .Nip44)? == "text"
+            assert (try Signer.decrypt(peer.public_key(), bad, .Nip44)) == .Err(refused.clone())
+        }
+    }
+}
+
+test "tasks that write to a new peer at once both get valid payloads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let me = public_of(0)?
+        let peer = secret(1)?
+        defer peer.wipe()
+        provide { Signer.Local(signing()) } {
+            let recipient = peer.public_key()
+            let texts: Vec<str> = ["one", "two"]
+            let sealed = std.tasks.par_map(texts.view_of()) { text => try Signer.encrypt(recipient, text, .Nip44) }
+            for i in 0..2 {
+                let .Ok(payload) = sealed[i].clone() else { assert false }
+                assert nostr.nip44.decrypt(peer, me, payload)? == texts[i]
+            }
+        }
+    }
+}
+
+/// Whether the key of `peer` is kept.
+priv fn keeps(peers: std.sync.Mutex<Peers>, peer: PublicKey) -> bool {
+    peers.with { p =>
+        let found = false
+        for i in 0..p.kept.len() { if p.kept[i].peer == peer { found = true } }
+        found
+    }
+}
+
+test "a sender is kept from the second payload that opens, and then costs no key agreement" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let friend = secret(1)?
+        defer friend.wipe()
+        let sender = friend.public_key()
+        let first = nostr.nip44.encrypt(friend, me, "first")?
+        let second = nostr.nip44.encrypt(friend, me, "second")?
+        let third = nostr.nip44.encrypt(friend, me, "third")?
+        let mine: std.sync.Mutex<Keys> = std.sync.Mutex.new(signing())
+        defer wipe_locked(move mine)
+        // Keys that cannot open these payloads: whatever opens with them used a kept key.
+        let others: std.sync.Mutex<Keys> = std.sync.Mutex.new(secret(2)?)
+        defer wipe_locked(move others)
+        let peers: std.sync.Mutex<Peers> = std.sync.Mutex.new(new_peers())
+        defer wipe_peers(move peers)
+
+        assert decrypt_nip44(mine, peers, sender, first)? == "first"
+        // Several relays deliver the same event.
+        assert decrypt_nip44(mine, peers, sender, first)? == "first"
+        assert !keeps(peers, sender)
+        assert decrypt_nip44(mine, peers, sender, second)? == "second"
+        assert keeps(peers, sender)
+        assert decrypt_nip44(others, peers, sender, third)? == "third"
+    }
+}
+
+test "the one-off keys of gift wraps take no place among the kept peers" {
+    provide { std.sys.Host } {
+        let me = public_of(0)?
+        let mine: std.sync.Mutex<Keys> = std.sync.Mutex.new(signing())
+        defer wipe_locked(move mine)
+        let peers: std.sync.Mutex<Peers> = std.sync.Mutex.new(new_peers())
+        defer wipe_peers(move peers)
+        let friend = public_of(1)?
+        let _ = encrypt_nip44(mine, peers, friend, "hello")?
+        for i in 0..300 {
+            let one_off = secret(100 + i)?
+            let sender = one_off.public_key()
+            let wrap = try nostr.nip44.encrypt(one_off, me, "seal $i")
+            one_off.wipe()
+            let payload = wrap?
+            assert decrypt_nip44(mine, peers, sender, payload)? == "seal $i"
+        }
+        assert keeps(peers, friend)
+        assert peers.with { p => p.kept.len() } == 1
+    }
+}
+
+/// A random source that gives no bytes.
+priv layer NoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+test "a failing random source is told before anything about the recipient or the plaintext" {
+    provide { std.sys.Host } {
+        let off_curve = PublicKey { bytes: [0xff; 32] }
+        let friend = secret(1)?
+        defer friend.wipe()
+        let known = friend.public_key()
+        let received = nostr.nip44.encrypt(friend, public_of(0)?, "text")?
+        let again = nostr.nip44.encrypt(friend, public_of(0)?, "text")?
+        let failed: nostr.nip44.Error = .Random { errno: std.os.Errno { code: 5 } }
+        let mine = signing()
+        defer mine.wipe()
+        provide { NoRandom } {
+            assert (try nostr.nip44.encrypt(mine, off_curve, "text")) == .Err(failed)
+            assert (try nostr.nip44.encrypt(mine, known, "")) == .Err(failed)
+            provide { Signer.Local(signing()) } {
+                let told: Signer.Error = .Nip44 { cause: failed }
+                assert (try Signer.encrypt(off_curve, "text", .Nip44)) == .Err(told.clone())
+                assert (try Signer.encrypt(known, "", .Nip44)) == .Err(told.clone())
+                // With the peer's key kept, too.
+                assert Signer.decrypt(known, received, .Nip44)? == "text"
+                assert Signer.decrypt(known, again, .Nip44)? == "text"
+                assert (try Signer.encrypt(known, "text", .Nip44)) == .Err(told.clone())
+            }
+        }
+    }
+}
+
+test "a malformed payload is told before a sender that is not on the curve" {
+    provide { std.sys.Host } {
+        let off_curve = PublicKey { bytes: [0xff; 32] }
+        let mine = signing()
+        defer mine.wipe()
+        let cases: Vec<(str, nostr.nip44.Error)> = [
+            ("#future", .UnknownVersion { version: '#' }),
+            ("AgAA", .TooShort { len: 4 }),
+            ("*".repeat(132), .InvalidBase64),
+            ("A".repeat(132), .UnknownVersion { version: 0 }),
+        ]
+        provide { Signer.Local(signing()) } {
+            for (payload, error) in cases {
+                assert (try nostr.nip44.decrypt(mine, off_curve, payload)) == .Err(error)
+                assert (try Signer.decrypt(off_curve, payload, .Nip44)) == .Err(.Nip44 { cause: error })
+            }
+        }
+    }
+}

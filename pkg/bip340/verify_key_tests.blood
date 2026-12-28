@@ -1,0 +1,57 @@
+// A prepared key against the answers of `verify`.
+namespace bip340
+
+priv fn flipped(a: [u8; 32], bit: u64) -> [u8; 32] {
+    let out = a
+    out[bit / 8] ^= 1u8 << (bit % 8).to_u8()
+    out
+}
+
+// Whether preparing `public` and verifying with it, twice over, answers as `verify` does, and
+// that answer is `want`.
+priv fn answers(public: [u8; 32], msg: [u8], sig: [u8; 64], want: bool) -> bool {
+    let prepared = match VerifyKey.parse(public) {
+        .Some(key) => {
+            let first = key.verify(msg, sig)
+            first == key.verify(msg, sig) && first == want
+        }
+        .None => !want
+    }
+    prepared && verify(public, msg, sig) == want
+}
+
+test "a prepared key answers every BIP-340 vector as verify does" {
+    for line in BIP340_VECTORS.lines() {
+        if line.is_empty() { continue }
+        let f = line.split(",")
+        assert answers(hex32(f[2])?, unhex(f[4])?, array64(unhex(f[5])?), f[6] == "true")
+    }
+}
+
+test "only the x coordinate of a curve point is prepared" {
+    for i in 0..64 {
+        let x = derive("x", i)
+        assert VerifyKey.parse(x).is_some() == (REFERENCE_ON_CURVE.byte(i) == '1')
+    }
+    assert VerifyKey.parse([0xffu8; 32]) is .None
+    assert VerifyKey.parse([0u8; 32]) is .None
+}
+
+test "a prepared key accepts its signatures and no changed key, message, r or s" {
+    for i in 0..300 {
+        let keys = keys_of(derive("prepared key", i))?
+        let public = keys.public_key()
+        let msg = derive("prepared message", i)
+        let sig = keys.sign(msg, derive("prepared aux", i))
+        keys.wipe()
+        assert answers(public, msg, sig, true)
+        let bit = (i * 7) % 256
+        assert answers(flipped(public, bit), msg, sig, false)
+        assert answers(public, flipped(msg, bit), sig, false)
+        for half in [0u64, 256] {
+            let changed = sig
+            changed[(half + bit) / 8] ^= 1u8 << (bit % 8).to_u8()
+            assert answers(public, msg, changed, false)
+        }
+    }
+}

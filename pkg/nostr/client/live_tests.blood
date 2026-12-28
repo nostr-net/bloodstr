@@ -335,3 +335,27 @@ test "a client with a signer syncs with a relay that requires authentication to 
         }?
     }
 }
+
+@tag("live")
+test "a client that gives up or leaves while signatures are being checked leaves nothing behind" {
+    provide { Sockets } {
+        let keys = nostr.Keys.generate()?
+        defer keys.wipe()
+        nostr.relay.run { relay =>
+            for i in 0..400 { let _ = relay.publish(note(keys, "stored $i")?)? }
+            run(relays: ["${relay.url()}"]) { client =>
+                provide { nostr.client.Live(client) } {
+                    let _gave_up = false
+                    with_timeout(std.time.millis(2)) { let _ = try nostr.Relays.fetch([kind_filter(.TextNote)]) } catch {
+                        std.tasks.Timeout => { _gave_up = true }
+                    }
+                    assert nostr.Relays.fetch([kind_filter(.TextNote)])?.len() == 400
+                    let sub = nostr.Relays.subscribe([kind_filter(.TextNote)])?
+                    defer sub.close()
+                    // Left with most of the stored events still to be checked.
+                    assert sub.next(soon())? is .Some(.Event { .. })
+                }
+            }?
+        }?
+    }
+}

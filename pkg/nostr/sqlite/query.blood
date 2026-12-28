@@ -4,11 +4,11 @@
 /// statement per id, author, kind or tag value, and the results are merged.
 namespace nostr.sqlite
 
-priv fn is_deleted(mut db: bsqlite.Database, id: nostr.EventId) -> bool needs { std.sys.Fs } fails { Failure } {
+priv fn is_deleted(mut db: Session, id: nostr.EventId) -> bool needs { std.sys.Fs } fails { Failure } {
     exists(mut db, "SELECT 1 FROM deleted_ids WHERE event_id = ?1", [bsqlite.OwnedVal.blob(id.bytes)])?
 }
 
-priv fn status_of(mut db: bsqlite.Database, id: nostr.EventId) -> nostr.Store.Status needs { std.sys.Fs } fails { Failure } {
+priv fn status_of(mut db: Session, id: nostr.EventId) -> nostr.Store.Status needs { std.sys.Fs } fails { Failure } {
     if is_deleted(mut db, id)? { return .Deleted }
     if exists(mut db, "SELECT 1 FROM events WHERE id = ?1", [bsqlite.OwnedVal.blob(id.bytes)])? { return .Stored }
     .Unknown
@@ -35,7 +35,7 @@ priv fn read_event(st: bsqlite.Statement) -> nostr.Event fails { Failure } {
     }
 }
 
-priv fn by_id(mut db: bsqlite.Database, id: [u8; 32]) -> Option<nostr.Event> needs { std.sys.Fs } fails { Failure } {
+priv fn by_id(mut db: Session, id: [u8; 32]) -> Option<nostr.Event> needs { std.sys.Fs } fails { Failure } {
     let found: Option<nostr.Event> = .None
     each(mut db, "SELECT * FROM events WHERE id = ?1", [bsqlite.OwnedVal.blob(id)]) { st =>
         try {
@@ -118,31 +118,52 @@ priv fn Plan.passes(plan: Plan, event: nostr.Event) -> bool {
     true
 }
 
-/// The `created_at` conditions on `column`.
-priv fn time_range(column: str, since: Option<i64>, until: Option<i64>) -> str {
-    let out = ""
-    if since is .Some(at) { out.push(" AND $column >= $at") }
-    if until is .Some(at) { out.push(" AND $column <= $at") }
-    out
+/// Conditions joined by `AND`, and the values their parameters bind. The text depends only on which
+/// conditions there are, so that a few statements serve every filter.
+priv struct Conditions {
+    text: str = ""
+    params: Vec<bsqlite.OwnedVal> = []
 }
 
-/// Appends at most `plan.limit` events of the rows matching `condition`, newest first. `exact`
-/// says the condition, `since` and expiry are the whole filter, so the statement can stop by itself
-/// unless it meets an expired event.
-priv fn walk(mut db: bsqlite.Database, condition: str, exact: bool, plan: Plan, since: Option<i64>, mut out: Vec<nostr.Event>)
+/// Adds `condition`, which ends where its value belongs.
+priv fn Conditions.add(mut c: Conditions, condition: str, move value: bsqlite.OwnedVal) {
+    c.params.push(move value)
+    c.text.push(" AND $condition?${c.params.len()}")
+}
+
+/// The `created_at` conditions on `column`.
+priv fn Conditions.add_times(mut c: Conditions, column: str, since: Option<i64>, until: Option<i64>) {
+    if since is .Some(at) { c.add("$column >= ", .Int(at)) }
+    if until is .Some(at) { c.add("$column <= ", .Int(at)) }
+}
+
+priv fn Conditions.of(author: Option<nostr.PublicKey>, kind: Option<u16>, since: Option<i64>, until: Option<i64>) -> Conditions {
+    let c = Conditions {}
+    if author is .Some(key) { c.add("pubkey = ", bsqlite.OwnedVal.blob(key.bytes)) }
+    if kind is .Some(number) { c.add("kind = ", .Int(number.to_i64())) }
+    c.add_times("created_at", since, until)
+    c
+}
+
+/// `select` with the conditions in its `WHERE` clause.
+priv fn where_clause(select: str, c: Conditions) -> str {
+    if c.text.is_empty() { select.clone() } else { "$select WHERE ${c.text[5..]}" }
+}
+
+/// Appends at most `plan.limit` events of the rows matching `conditions`, newest first. `exact`
+/// says they and expiry are the whole filter, so the statement can stop by itself unless it meets
+/// an expired event.
+priv fn walk(mut db: Session, move conditions: Conditions, exact: bool, plan: Plan, mut out: Vec<nostr.Event>)
     needs { std.sys.Fs } fails { Failure }
 {
-    let where_clause = "$condition${time_range("created_at", since, plan.until)}"
-    let sql = "SELECT * FROM events"
-    if !where_clause.is_empty() {
-        sql.push(" WHERE ")
-        sql.push(where_clause[5..])
-    }
+    let sql = where_clause("SELECT * FROM events", conditions)
     sql.push(" ORDER BY created_at DESC")
     if exact && plan.limit <= std.i64.MAX.to_u64() {
         let start = out.len()
         let rows: u64 = 0
-        each(mut db, "$sql LIMIT ${plan.limit}", []) { st =>
+        let bounded = [value.clone() for value in conditions.params]
+        bounded.push(.Int(plan.limit.to_i64()))
+        each(mut db, "$sql LIMIT ?${bounded.len()}", bounded.view_of()) { st =>
             try {
                 rows += 1
                 let event = read_event(st)?
@@ -155,7 +176,7 @@ priv fn walk(mut db: bsqlite.Database, condition: str, exact: bool, plan: Plan, 
         out.truncate(start)
     }
     let taken: u64 = 0
-    each(mut db, sql, []) { st =>
+    each(mut db, sql, conditions.params.view_of()) { st =>
         try {
             let event = read_event(st)?
             if plan.passes(event) {
@@ -184,13 +205,17 @@ priv struct Candidate {
 }
 
 /// Appends the newest events that carry one of the values of a tag and pass the filter.
-priv fn walk_tag(mut db: bsqlite.Database, letter: nostr.TagLetter, values: [str], plan: Plan, mut out: Vec<nostr.Event>)
+priv fn walk_tag(mut db: Session, letter: nostr.TagLetter, values: [str], plan: Plan, mut out: Vec<nostr.Event>)
     needs { std.sys.Fs } fails { Failure }
 {
-    let sql = "SELECT e.created_at, e.id FROM event_tags t CROSS JOIN events e ON e.id = t.event_id WHERE t.tag_name = ?1 AND t.tag_value = ?2${time_range("e.created_at", plan.since, plan.until)}"
     let candidates: Vec<Candidate> = []
     for value in values {
-        each(mut db, sql, [bsqlite.OwnedVal.text("$letter"), bsqlite.OwnedVal.text(value)]) { st =>
+        let conditions = Conditions {}
+        conditions.add("t.tag_name = ", bsqlite.OwnedVal.text("$letter"))
+        conditions.add("t.tag_value = ", bsqlite.OwnedVal.text(value))
+        conditions.add_times("e.created_at", plan.since, plan.until)
+        let sql = where_clause("SELECT e.created_at, e.id FROM event_tags t CROSS JOIN events e ON e.id = t.event_id", conditions)
+        each(mut db, sql, conditions.params.view_of()) { st =>
             try {
                 candidates.push(Candidate { created_at: int_column(st, 0)?, id: id_column(st, 1)? })
                 true
@@ -216,7 +241,7 @@ priv fn narrowest_tag(filter: nostr.Filter) -> Option<(nostr.TagLetter, Vec<str>
 }
 
 /// The events the filter selects, newest first, then by ID, without duplicates, at most its limit.
-priv fn select(mut db: bsqlite.Database, filter: nostr.Filter, now: Option<nostr.Timestamp> = .None) -> Vec<nostr.Event>
+priv fn select(mut db: Session, filter: nostr.Filter, now: Option<nostr.Timestamp> = .None) -> Vec<nostr.Event>
     needs { std.sys.Fs } fails { Failure }
 {
     let out: Vec<nostr.Event> = []
@@ -233,7 +258,7 @@ priv fn select(mut db: bsqlite.Database, filter: nostr.Filter, now: Option<nostr
         else if plan.kinds is .Some(kinds) { kinds.len() }
         else { 1 }
     if walks > MAX_PAIRS && !holds_events(mut db, walks)? {
-        walk(mut db, "", false, plan, since, mut out)?
+        walk(mut db, Conditions.of(.None, .None, since, plan.until), false, plan, mut out)?
         let _ = settle(mut out, plan.limit, .None)
         return out
     }
@@ -251,14 +276,13 @@ priv fn select(mut db: bsqlite.Database, filter: nostr.Filter, now: Option<nostr
         let per_kind = plan.kinds is .Some(_) && pairs <= MAX_PAIRS
         let exact = plain && (plan.kinds is .None || per_kind)
         for author in authors {
-            let condition = " AND pubkey = ${blob(author.bytes)}"
             if per_kind && plan.kinds is .Some(kinds) {
                 for kind in kinds {
-                    walk(mut db, "$condition AND kind = $kind", exact, plan, since, mut out)?
+                    walk(mut db, Conditions.of(.Some(author), .Some(kind), since, plan.until), exact, plan, mut out)?
                     since = settle(mut out, plan.limit, since)
                 }
             } else {
-                walk(mut db, condition, exact, plan, since, mut out)?
+                walk(mut db, Conditions.of(.Some(author), .None, since, plan.until), exact, plan, mut out)?
                 since = settle(mut out, plan.limit, since)
             }
         }
@@ -272,19 +296,19 @@ priv fn select(mut db: bsqlite.Database, filter: nostr.Filter, now: Option<nostr
 
     if plan.kinds is .Some(kinds) {
         for kind in kinds {
-            walk(mut db, " AND kind = $kind", plain, plan, since, mut out)?
+            walk(mut db, Conditions.of(.None, .Some(kind), since, plan.until), plain, plan, mut out)?
             since = settle(mut out, plan.limit, since)
         }
         return out
     }
 
-    walk(mut db, "", plain, plan, since, mut out)?
+    walk(mut db, Conditions.of(.None, .None, since, plan.until), plain, plan, mut out)?
     let _ = settle(mut out, plan.limit, .None)
     out
 }
 
 /// Whether at least `wanted` events are stored, reading no further.
-priv fn holds_events(mut db: bsqlite.Database, wanted: u64) -> bool needs { std.sys.Fs } fails { Failure } {
+priv fn holds_events(mut db: Session, wanted: u64) -> bool needs { std.sys.Fs } fails { Failure } {
     let seen: u64 = 0
     each(mut db, "SELECT id FROM events", []) { _ =>
         seen += 1
@@ -293,21 +317,20 @@ priv fn holds_events(mut db: bsqlite.Database, wanted: u64) -> bool needs { std.
     seen >= wanted
 }
 
-priv fn count_where(mut db: bsqlite.Database, condition: str) -> u64 needs { std.sys.Fs } fails { Failure } {
-    let sql = "SELECT COUNT(*) FROM events"
-    if !condition.is_empty() {
-        sql.push(" WHERE ")
-        sql.push(condition[5..])
-    }
-    (first_int(mut db, sql, [])? ?? 0).to_u64()
+priv fn count_where(mut db: Session, conditions: Conditions) -> u64 needs { std.sys.Fs } fails { Failure } {
+    let sql = where_clause("SELECT COUNT(*) FROM events", conditions)
+    (first_int(mut db, sql, conditions.params.view_of())? ?? 0).to_u64()
 }
 
-/// How many of the rows matching `condition` are expired at `now`.
-priv fn count_expired(mut db: bsqlite.Database, condition: str, now: nostr.Timestamp) -> u64 needs { std.sys.Fs } fails { Failure } {
-    // The condition is that of the index, word for word: only rows that mention an expiration are read.
-    let sql = "SELECT tags FROM events INDEXED BY idx_events_expiring WHERE instr(tags, '\"expiration\"') > 0$condition"
+/// Selects `columns` of the rows that mention an expiration. The condition is that of the index, word for word.
+priv fn expiring(columns: str) -> str {
+    "SELECT $columns FROM events INDEXED BY idx_events_expiring WHERE instr(tags, '\"expiration\"') > 0"
+}
+
+/// How many of the rows matching `conditions` are expired at `now`.
+priv fn count_expired(mut db: Session, conditions: Conditions, now: nostr.Timestamp) -> u64 needs { std.sys.Fs } fails { Failure } {
     let expired: u64 = 0
-    each(mut db, sql, []) { st =>
+    each(mut db, "${expiring("tags")}${conditions.text}", conditions.params.view_of()) { st =>
         try {
             let text = text_column(st, 0)?
             let tags = std.json.decode<nostr.Tags>(text) catch { e => fail Failure.Corrupt("$e") }
@@ -319,28 +342,39 @@ priv fn count_expired(mut db: bsqlite.Database, condition: str, now: nostr.Times
 }
 
 /// How many events `select` returns at `now`.
-priv fn count_matching(mut db: bsqlite.Database, filter: nostr.Filter, now: nostr.Timestamp) -> u64 needs { std.sys.Fs } fails { Failure } {
+priv fn count_matching(mut db: Session, filter: nostr.Filter, now: nostr.Timestamp) -> u64 needs { std.sys.Fs } fails { Failure } {
     if selects_nothing(filter) { return 0 }
+    // One snapshot for all the statements: a row another process commits between two is seen by neither.
+    change(mut db, "BEGIN", [])?
+    let counted = try count_in(mut db, filter, now)
+    // Nothing was written: this only gives the snapshot up.
+    change(mut db, "ROLLBACK", [])?
+    counted?
+}
+
+/// `count_matching`, inside its transaction.
+priv fn count_in(mut db: Session, filter: nostr.Filter, now: nostr.Timestamp) -> u64 needs { std.sys.Fs } fails { Failure } {
     let limit = filter.limit ?? std.u64.MAX
     if filter.ids is .Some(_) || filter.search is .Some(_) || !filter.tags.is_empty() {
         return select(mut db, filter, .Some(now))?.len()
     }
     let plan = Plan.from_filter(filter.deduped())
-    let kinds: Vec<str> = match plan.kinds { .Some(kinds) => [" AND kind = $kind" for kind in kinds], .None => [""] }
-    let authors: Vec<str> = match plan.authors { .Some(keys) => [" AND pubkey = ${blob(key.bytes)}" for key in keys], .None => [""] }
+    let kinds: Vec<Option<u16>> = match plan.kinds { .Some(kinds) => [.Some(kind) for kind in kinds], .None => [.None] }
+    let authors: Vec<Option<nostr.PublicKey>> = match plan.authors { .Some(keys) => [.Some(key) for key in keys], .None => [.None] }
     if authors.len() * kinds.len() > MAX_PAIRS { return select(mut db, filter, .Some(now))?.len() }
-    let times = time_range("created_at", plan.since, plan.until)
+    // Asked each time: another process may write the file.
+    let some_expire = exists(mut db, expiring("1"), [])?
     let total: u64 = 0
     for author in authors {
         for kind in kinds {
-            let condition = "$author$kind$times"
-            total += count_where(mut db, condition)? - count_expired(mut db, condition, now)?
+            total += count_where(mut db, Conditions.of(author, kind, plan.since, plan.until))?
+            if some_expire { total -= count_expired(mut db, Conditions.of(author, kind, plan.since, plan.until), now)? }
         }
     }
     std.num.min(total, limit)
 }
 
-priv fn ids_of(mut db: bsqlite.Database, filter: nostr.Filter, now: nostr.Timestamp) -> Vec<(nostr.EventId, nostr.Timestamp)>
+priv fn ids_of(mut db: Session, filter: nostr.Filter, now: nostr.Timestamp) -> Vec<(nostr.EventId, nostr.Timestamp)>
     needs { std.sys.Fs } fails { Failure }
 {
     [(event.id, event.created_at) for event in select(mut db, filter, .Some(now))?]

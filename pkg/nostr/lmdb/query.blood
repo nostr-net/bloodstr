@@ -213,17 +213,21 @@ priv fn all_replaceable(kinds: [u16]) -> bool {
     true
 }
 
-/// Whether the record of the event `id` is expired at `now`. Only one that holds the name of the
-/// tag is decoded.
-priv fn expired_record(record: [u8], id: [u8], now: u64) -> bool fails { lmdb.Error } {
+/// Whether the record holds the name of the expiration tag anywhere.
+priv fn names_expiration(record: [u8]) -> bool {
     let at: u64 = 1
     loop {
         at = std.bytes.find_byte(record, at, record.len(), 'x')
         if at + 9 > record.len() { return false }
-        if std.bytes.eq(record[at - 1..at + 9], b"expiration") { break }
+        if std.bytes.eq(record[at - 1..at + 9], b"expiration") { return true }
         at += 1
     }
-    expired_at(decode_record(record, id)?, now)
+}
+
+/// Whether the record of the event `id` is expired at `now`. Only one that names the tag is
+/// decoded.
+priv fn expired_record(record: [u8], id: [u8], now: u64) -> bool fails { lmdb.Error } {
+    names_expiration(record) && expired_at(decode_record(record, id)?, now)
 }
 
 /// How many stored events are expired at `now`.
@@ -238,21 +242,32 @@ priv fn expired_total(t: lmdb.ReadTxn, dbs: Dbs, now: u64) -> u64 fails { lmdb.E
     count
 }
 
-priv fn count_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64) -> u64 fails { lmdb.Error } {
-    let by_time_only = filter.ids is .None && filter.authors is .None && filter.kinds is .None
-        && filter.search is .None && filter.tags.is_empty()
-    if !by_time_only { return select(t, dbs, filter, now)?.len() }
+priv fn by_time_only(filter: nostr.Filter) -> bool {
+    filter.ids is .None && filter.authors is .None && filter.kinds is .None && filter.search is .None
+        && filter.tags.is_empty()
+}
+
+/// `listed` says whether the list of expiring events is good for this snapshot (see
+/// [[list_trusted]]).
+priv fn count_of(t: lmdb.ReadTxn, dbs: Dbs, filter: nostr.Filter, now: u64, listed: bool) -> u64 fails { lmdb.Error } {
+    if !by_time_only(filter) { return select(t, dbs, filter, now)?.len() }
     let limit = filter.limit ?? std.u64.MAX
     // With no bound at all it is the size of the index less the expired events.
     if filter.since is .None && filter.until is .None {
-        return std.num.min(t.len(dbs.ci)? - expired_total(t, dbs, now)?, limit)
+        let expired = if listed { expiry_keys(t, dbs, now)?.len() } else { expired_total(t, dbs, now)? }
+        return std.num.min(t.len(dbs.ci)? - expired, limit)
     }
     let query = compile(filter)
+    let none_expired = listed && expiry_keys(t, dbs, now)?.is_empty()
     let count: u64 = 0
     if limit > 0 && query.since <= query.until {
         walk(t, dbs.ci, .Time, query.since, query.until) { id =>
-            let .Some(record) = t.get(dbs.events, id)? else { fail lmdb.Error.Corrupted }
-            if !expired_record(record, id, now)? { count += 1 }
+            if none_expired {
+                count += 1
+            } else {
+                let .Some(record) = t.get(dbs.events, id)? else { fail lmdb.Error.Corrupted }
+                if !expired_record(record, id, now)? { count += 1 }
+            }
             count < limit
         }?
     }

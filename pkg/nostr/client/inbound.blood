@@ -5,22 +5,34 @@ namespace nostr.client
 /// checked once.
 priv const VERIFIED_EVENTS: u64 = 128_000
 
-priv fn new_verified() -> std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>> {
+/// What checks the events of every relay; the relay tasks and their workers share it.
+priv struct Checker {
+    verifier: nostr.Verifier
+    verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>
+}
+
+priv fn new_checker() -> Checker {
     let verified = cache.Lru.new<nostr.EventId, nostr.Signature>(VERIFIED_EVENTS) catch {
         cache.Error.InvalidConfig => assert false
     }
-    std.sync.Mutex.new(move verified)
+    Checker { verifier: nostr.Verifier.new(), verified: std.sync.Mutex.new(move verified) }
+}
+
+priv fn drop_checker(move checker: Checker) {
+    let Checker { verifier, verified } = move checker
+    verifier.release()
+    let _ = verified.into_inner()
 }
 
 /// Whether the ID and the signature of `event` are right. Only checked events enter the cache.
-priv fn is_authentic(verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>, event: nostr.Event) -> bool {
+priv fn is_authentic(checker: Checker, event: nostr.Event) -> bool {
     // The ID does not cover the signature, so both have to match.
-    let known: Option<nostr.Signature> = verified.with { mut c => c.get(event.id) }
+    let known: Option<nostr.Signature> = checker.verified.with { mut c => c.get(event.id) }
     if known == .Some(event.sig) {
         return nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content) == event.id
     }
-    if (try event.verify()) is .Err(_) { return false }
-    verified.with { mut c => let _ = c.put(event.id, event.sig) }
+    if (try checker.verifier.verify(event)) is .Err(_) { return false }
+    checker.verified.with { mut c => let _ = c.put(event.id, event.sig) }
     true
 }
 
@@ -30,25 +42,62 @@ priv fn active_request(r: Relay, id: str) -> Option<u64> {
     if r.requests[i].sent { .Some(i) } else { .None }
 }
 
+/// What one text message of a relay holds.
+priv enum Decoded {
+    TooLarge
+    Unreadable(str)
+    Message(nostr.RelayMessage)
+    /// Not a text message.
+    Other
+}
+
+priv fn decode(text: str, max_bytes: u64) -> Decoded {
+    if text.len() > max_bytes { return .TooLarge }
+    match move try std.json.decode<nostr.RelayMessage>(text.trim()) {
+        .Ok(message) => .Message(move message)
+        .Err(e) => .Unreadable("$e")
+    }
+}
+
+/// Whether [[take]] is going to ask for the signature of this event, as far as can be told before
+/// the messages ahead of it are taken.
+priv fn wants_check(r: Relay, id: str, event: nostr.Event, at: nostr.Timestamp) -> bool {
+    let .Some(i) = active_request(r, id) else { return false }
+    if !(r.requests[i].mode is .Live | .Stored { .. }) { return false }
+    if too_large(r.settings.limits, event) || event.is_expired(at) { return false }
+    if r.requests[i].mode is .Stored { .. } && r.requests[i].accepted.contains(event.id) { return false }
+    if r.settings.filter_check == .Trust { return true }
+    !(place_of(r.requests[i], event) is .Refused)
+}
+
 /// One text message of the relay.
-priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>)
+priv fn received(mut r: Relay, text: str, now: u64, at: nostr.Timestamp, checker: Checker)
+    needs { Admission, nostr.Outbox, std.Log } {
+    let decoded = decode(text, r.settings.limits.max_message_bytes)
+    take(mut r, text, move decoded, .None, now, at, checker)
+}
+
+/// What a decoded message does. `checked` is the answer of [[is_authentic]] for its event, when
+/// it was asked for ahead.
+priv fn take(mut r: Relay, text: str, move decoded: Decoded, checked: Option<bool>, now: u64, at: nostr.Timestamp, checker: Checker)
     needs { Admission, nostr.Outbox, std.Log } {
     r.stats.bytes_received += text.len()
     r.changed = true
-    if text.len() > r.settings.limits.max_message_bytes {
+    if decoded is .TooLarge {
         log_relay(.Error, r.url, "Dropped a message that is too large.")
         return
     }
     if std.Log.enabled(.Debug, LOG) { log_relay(.Debug, r.url, "Received a message.", text) }
-    let message: nostr.RelayMessage = match move try std.json.decode<nostr.RelayMessage>(text.trim()) {
-        .Ok(message) => message
-        .Err(e) => {
-            if std.Log.enabled(.Error, LOG) { log_relay(.Error, r.url, "Dropped a message that cannot be read.", "$e") }
+    let message: nostr.RelayMessage = match move decoded {
+        .Message(message) => message
+        .Unreadable(why) => {
+            if std.Log.enabled(.Error, LOG) { log_relay(.Error, r.url, "Dropped a message that cannot be read.", why) }
             return
         }
+        .TooLarge | .Other => return
     }
     match move message {
-        .Event { subscription_id, event } => on_event(mut r, subscription_id.as_str(), move event, at, verified)
+        .Event { subscription_id, event } => on_event(mut r, subscription_id.as_str(), move event, checked, at, checker)
         .Eose { subscription_id, .. } => on_eose(mut r, subscription_id.as_str())
         .Ok { event_id, accepted, message } => on_ok(mut r, event_id, accepted, message, now)
         .Closed { subscription_id, message } => on_closed(mut r, subscription_id.as_str(), message, now)
@@ -114,11 +163,16 @@ priv fn too_large(limits: Limits, event: nostr.Event) -> bool {
     false
 }
 
-/// Whether the event answers the request: it matches a filter and, until `EOSE`, can belong to
-/// the stored results, which are the union of each filter's newest `limit` matches. An event that
-/// several filters match may be in the window of any of them, and relays send it in any order: it
-/// is refused only when those windows together cannot hold what only they can hold.
-priv fn fits(mut q: Request, event: nostr.Event) -> bool {
+/// Whether an event passes the filters of a request and the stored window has room for it.
+@derive(Copy)
+priv enum Place {
+    Refused
+    Free
+    /// Counts toward the windows of these filters, a bit each.
+    Window(u64)
+}
+
+priv fn place_of(q: Request, event: nostr.Event) -> Place {
     // The filters that match and can hold a stored event, a bit each.
     let within: u64 = 0
     let room: u64 = 0
@@ -135,27 +189,40 @@ priv fn fits(mut q: Request, event: nostr.Event) -> bool {
             }
         }
     }
-    if !matched { return false }
+    if !matched { return .Refused }
     // With more filters than bits the limits are left to the relay.
-    if q.eose || unlimited || q.matchers.len() > 64 { return true }
-    if within == 0 { return false }
+    if q.eose || unlimited || q.matchers.len() > 64 { return .Free }
+    if within == 0 { return .Refused }
     let held: u64 = 0
-    let same: Option<u64> = .None
     for i in 0..q.windows.len() {
         let (filters, count) = q.windows[i]
         if filters & within == filters { held += count }
-        if filters == within { same = .Some(i) }
     }
-    if held >= room { return false }
-    match same {
-        .Some(i) => q.windows[i] = (within, q.windows[i].1 + 1)
-        .None => q.windows.push((within, 1))
+    if held >= room { .Refused } else { .Window(within) }
+}
+
+/// Whether the event answers the request: it matches a filter and, until `EOSE`, can belong to
+/// the stored results, which are the union of each filter's newest `limit` matches. An event that
+/// several filters match may be in the window of any of them, and relays send it in any order: it
+/// is refused only when those windows together cannot hold what only they can hold.
+priv fn fits(mut q: Request, event: nostr.Event) -> bool {
+    let within = match place_of(q, event) {
+        .Refused => return false
+        .Free => return true
+        .Window(within) => within
     }
+    for i in 0..q.windows.len() {
+        if q.windows[i].0 == within {
+            q.windows[i] = (within, q.windows[i].1 + 1)
+            return true
+        }
+    }
+    q.windows.push((within, 1))
     true
 }
 
-priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Timestamp,
-    verified: std.sync.Mutex<cache.Lru<nostr.EventId, nostr.Signature>>) needs { Admission, nostr.Outbox, std.Log } {
+priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, checked: Option<bool>, at: nostr.Timestamp,
+    checker: Checker) needs { Admission, nostr.Outbox, std.Log } {
     let .Some(i) = active_request(r, id) else { return }
     // A count or a reconciliation is no subscription: nothing was asked for that could answer it.
     if !(r.requests[i].mode is .Live | .Stored { .. }) { return }
@@ -171,7 +238,7 @@ priv fn on_event(mut r: Relay, id: str, move event: nostr.Event, at: nostr.Times
             return
         }
     }
-    if event.is_expired(at) || !is_authentic(verified, event) {
+    if event.is_expired(at) || !(checked ?? is_authentic(checker, event)) {
         log_relay(.Warn, r.url, "Dropped an expired or forged event.")
         return
     }

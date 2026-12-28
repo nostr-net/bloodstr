@@ -47,37 +47,133 @@ priv fn decode_message(json: str, limits: Limits) -> (nostr.ClientMessage, u64) 
     (message, size)
 }
 
+/// A frame of a connection, as far as it has got.
+priv enum Incoming {
+    /// `size` is what [[decode_message]] charged.
+    Message { message: nostr.ClientMessage, size: u64 }
+    /// An event that passed the checks that come before its signature, which `signed` answers
+    /// once it has been checked.
+    Event { event: nostr.Event, vanish: bool, signed: Option<bool> }
+    /// The answer to a message that needs nothing else.
+    Reply(str)
+    /// Ends the connection, after the messages before it.
+    Failed(Error)
+}
+
+/// The frame that refuses the event `id`, or tells a client what it sent could not be read.
+priv fn reply_frame(message: nostr.RelayMessage) -> str { std.json.encode(message) }
+
+/// Makes the checks that come before a signature, in message order: a refused event has its
+/// answer after this, and the others can have their signatures checked together.
+priv fn check_batch(rules: Rules, url: nostr.RelayUrl, mut session: Session, move batch: Vec<Incoming>) -> Vec<Incoming>
+    needs { std.sys.Clock } {
+    let checked: Vec<Incoming> = []
+    for incoming in move batch { checked.push(check_incoming(rules, url, mut session, move incoming)) }
+    checked
+}
+
+priv fn check_incoming(rules: Rules, url: nostr.RelayUrl, mut session: Session, move incoming: Incoming) -> Incoming
+    needs { std.sys.Clock } {
+    match move incoming {
+        .Message { message, size } => match move message {
+            .Event(event) => {
+                let id = event.id
+                match check_event(rules, url, mut session, event, size) {
+                    .Ok(vanish) => .Event { event: move event, vanish, signed: .None },
+                    .Err(why) => .Reply(reply_frame(.Ok { event_id: id, accepted: false, message: why })),
+                }
+            }
+            other => .Message { message: move other, size },
+        }
+        other => other,
+    }
+}
+
+/// Checks the signatures of the events of `batch` on several cores.
+priv fn verify_batch(verifier: nostr.Verifier, move batch: Vec<Incoming>) -> Vec<Incoming> needs { std.tasks.Tasks } {
+    let events: Vec<nostr.Event> = []
+    for incoming in batch {
+        if incoming is .Event { event, .. } { events.push(event.clone()) }
+    }
+    if events.len() < 2 { return batch }
+    // Shares of up to eight events, so that a full batch occupies about eight cores.
+    let share = std.num.clamp(events.len() / 8, 1, 8)
+    let verdicts = std.tasks.par_map_dynamic(events.view_of(), share) { event => (try verifier.verify(event)).is_ok() }
+    let checked: Vec<Incoming> = []
+    let next: u64 = 0
+    for incoming in move batch {
+        match move incoming {
+            .Event { event, vanish, signed: _ } => {
+                checked.push(.Event { event, vanish, signed: .Some(verdicts[next]) })
+                next += 1
+            }
+            other => checked.push(other),
+        }
+    }
+    checked
+}
+
+/// Answers the messages of `batch` in order. A failure ends the connection.
+priv fn handle_batch(
+    rules: Rules,
+    url: nostr.RelayUrl,
+    verifier: nostr.Verifier,
+    mut session: Session,
+    move batch: Vec<Incoming>,
+    mut out: Vec<Output>,
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
+    for incoming in move check_batch(rules, url, mut session, move batch) {
+        match move incoming {
+            .Message { message, size } =>
+                handle_message(rules, url, verifier, mut session, move message, size, mut out)?,
+            .Event { event, vanish, signed } => {
+                let signed = signed ?? (try verifier.verify(event)).is_ok()
+                accept_event(rules, mut session, move event, vanish, signed, mut out)?
+            }
+            .Reply(frame) => out.push(.Send(frame)),
+            .Failed(e) => fail e,
+        }
+    }
+}
+
 /// Handles `message` with the size charged by [[decode_message]], appending answers to `out`. A
 /// failure ends the connection.
 priv fn handle_message(
     rules: Rules,
     url: nostr.RelayUrl,
+    verifier: nostr.Verifier,
     mut session: Session,
     move message: nostr.ClientMessage,
     size: u64,
     mut out: Vec<Output>,
 ) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
     match move message {
-        .Event(event) => handle_event(rules, url, mut session, move event, size, mut out)?,
+        .Event(event) => handle_event(rules, url, verifier, mut session, move event, size, mut out)?,
         .Req { subscription_id, filters } =>
             handle_req(rules, mut session, subscription_id, move filters, size, mut out)?,
         .Count { subscription_id, filters } => handle_count(rules, mut session, subscription_id, move filters, mut out)?,
         .NegOpen { subscription_id, filter, initial_message } =>
             handle_neg_open(rules, mut session, subscription_id, move filter, initial_message, mut out)?,
-        .Close(subscription_id) => handle_quick(url, mut session, .Close(subscription_id), mut out),
-        .Auth(event) => handle_quick(url, mut session, .Auth(event), mut out),
+        .Close(subscription_id) => handle_quick(url, verifier, mut session, .Close(subscription_id), mut out),
+        .Auth(event) => handle_quick(url, verifier, mut session, .Auth(event), mut out),
         .NegMsg { subscription_id, message: payload } =>
-            handle_quick(url, mut session, .NegMsg { subscription_id, message: payload }, mut out),
-        .NegClose(subscription_id) => handle_quick(url, mut session, .NegClose(subscription_id), mut out),
+            handle_quick(url, verifier, mut session, .NegMsg { subscription_id, message: payload }, mut out),
+        .NegClose(subscription_id) => handle_quick(url, verifier, mut session, .NegClose(subscription_id), mut out),
     }
 }
 
 /// The messages that ask neither the store nor the policy, handled on the connection's task.
-priv fn handle_quick(url: nostr.RelayUrl, mut session: Session, move message: nostr.ClientMessage, mut out: Vec<Output>)
+priv fn handle_quick(
+    url: nostr.RelayUrl,
+    verifier: nostr.Verifier,
+    mut session: Session,
+    move message: nostr.ClientMessage,
+    mut out: Vec<Output>,
+)
     needs { std.sys.Clock, std.Log } {
     match move message {
         .Close(subscription_id) => unsubscribe(mut session, subscription_id),
-        .Auth(event) => handle_auth(url, mut session, event, mut out),
+        .Auth(event) => handle_auth(url, verifier, mut session, event, mut out),
         .NegMsg { subscription_id, message: payload } => handle_neg_msg(mut session, subscription_id, payload, mut out),
         .NegClose(subscription_id) => end_sync(mut session, subscription_id),
         // These go to a worker.
@@ -111,42 +207,70 @@ priv fn kind_is_blocked(rules: Rules, kind: nostr.Kind) -> bool {
 priv fn handle_event(
     rules: Rules,
     url: nostr.RelayUrl,
+    verifier: nostr.Verifier,
     mut session: Session,
     move event: nostr.Event,
     size: u64,
     mut out: Vec<Output>,
 ) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
-    let id = event.id
-    if !session.events.allow(std.sys.Clock.now()) { return send_ok(mut out, id, false, "rate-limited: slow down") }
+    let vanish: bool = match check_event(rules, url, mut session, event, size) {
+        .Ok(vanish) => vanish,
+        .Err(why) => return send_ok(mut out, event.id, false, why),
+    }
+    let signed = (try verifier.verify(event)).is_ok()
+    accept_event(rules, mut session, move event, vanish, signed, mut out)?
+}
+
+/// The checks that cost less than a signature. Answers whether the event is a request to vanish
+/// from this relay, or why it is refused.
+priv fn check_event(rules: Rules, url: nostr.RelayUrl, mut session: Session, event: nostr.Event, size: u64) -> Result<bool, str>
+    needs { std.sys.Clock } {
+    if !session.events.allow(std.sys.Clock.now()) { return .Err("rate-limited: slow down") }
     let max = rules.limits.max_event_bytes
     if size > max {
-        return send_ok(mut out, id, false, "blocked: event size ($size bytes) exceeds maximum allowed size ($max bytes)")
+        return .Err("blocked: event size ($size bytes) exceeds maximum allowed size ($max bytes)")
     }
     // NIP-62 applies to the author even when they may no longer post here.
     let vanish = if event.kind == .RequestToVanish {
         let .Ok(request) = try nostr.nip62.Request.parse(event) else {
-            return send_ok(mut out, id, false, "invalid: missing relay for request to vanish")
+            return .Err("invalid: missing relay for request to vanish")
         }
         match request.target { .AllRelays => true, .Relays(relays) => relays.contains(url) }
     } else { false }
     if !vanish && kind_is_blocked(rules, event.kind) {
-        return send_ok(mut out, id, false, "blocked: kind `${event.kind.to_u16()}` is not accepted by this relay")
+        return .Err("blocked: kind `${event.kind.to_u16()}` is not accepted by this relay")
     }
-    if nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content) != id {
-        return send_ok(mut out, id, false, "invalid: invalid event ID")
+    if nostr.EventId.compute(event.pubkey, event.created_at, event.kind, event.tags, event.content) != event.id {
+        return .Err("invalid: invalid event ID")
     }
     if !vanish && rules.min_difficulty is .Some(minimum) && (try nostr.nip13.check(event, minimum)).is_err() {
-        return send_ok(mut out, id, false, "pow: required a difficulty >= $minimum")
+        return .Err("pow: required a difficulty >= $minimum")
     }
-    if event.is_expired(nostr.Timestamp.now()) { return send_ok(mut out, id, false, "blocked: event is expired") }
+    if event.is_expired(nostr.Timestamp.now()) { return .Err("blocked: event is expired") }
     if (event.kind == .Repost || event.kind == .GenericRepost)
         && (try std.json.decode<nostr.Event>(event.content)) is .Ok(inner) && inner.is_protected() {
-        return send_ok(mut out, id, false, "blocked: repost of a protected event")
+        return .Err("blocked: repost of a protected event")
     }
     if event.kind.is_gift_wrap() && event.tags.public_keys().len() != 1 {
-        return send_ok(mut out, id, false, "blocked: GiftWrap must contain exactly one recipient public key")
+        return .Err("blocked: GiftWrap must contain exactly one recipient public key")
     }
-    if (try event.verify()).is_err() { return send_ok(mut out, id, false, "invalid: invalid event signature") }
+    .Ok(vanish)
+}
+
+/// What follows the signature check, up to the answer.
+priv fn accept_event(
+    rules: Rules,
+    mut session: Session,
+    move event: nostr.Event,
+    vanish: bool,
+    signed: bool,
+    mut out: Vec<Output>,
+) needs { nostr.Store, Policy, std.sys.Clock, std.sys.Random, std.Log } fails { Error } {
+    let id = event.id
+    // Once more: earlier messages of the batch may have taken long, and an ephemeral event does not
+    // reach the store, which checks too.
+    if event.is_expired(nostr.Timestamp.now()) { return send_ok(mut out, id, false, "blocked: event is expired") }
+    if !signed { return send_ok(mut out, id, false, "invalid: invalid event signature") }
 
     let protected = event.is_protected()
     if ((!vanish && covers_writes(rules.auth)) || protected) && session.context.public_key is .None {
@@ -191,13 +315,13 @@ priv fn handle_event(
     send_ok(mut out, id, true, "")
 }
 
-priv fn handle_auth(url: nostr.RelayUrl, mut session: Session, event: nostr.Event, mut out: Vec<Output>)
+priv fn handle_auth(url: nostr.RelayUrl, verifier: nostr.Verifier, mut session: Session, event: nostr.Event, mut out: Vec<Output>)
     needs { std.sys.Clock } {
     // Counted before the signature is checked, so that malformed attempts count too.
     if !session.auth.allow(std.sys.Clock.now()) {
         return send_ok(mut out, event.id, false, "rate-limited: too many authentication attempts")
     }
-    match authenticate(mut session, event, url) {
+    match authenticate(mut session, verifier, event, url) {
         .None => send_ok(mut out, event.id, true, ""),
         .Some(why) => send_ok(mut out, event.id, false, "auth-required: $why"),
     }

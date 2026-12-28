@@ -112,6 +112,108 @@ priv fn backfill_deletions(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } 
     }
 }
 
+// ---------------------------------------------------------------- the expiry index
+//
+// Counting leaves expired events out, so the metadata database lists the events that carry an
+// expiration, keyed by that time. rust-nostr writes the same files without keeping the list, so it
+// is stamped with the transaction that left it complete and trusted by no other snapshot.
+
+priv const EXPIRES: [u8; 8] = b"expires:"
+/// The key of the stamp: the transaction ID and the number of events it left.
+priv const EXPIRY_STAMP: [u8; 12] = b"expiry-index"
+
+priv fn expiry_key(mut key: std.bytes.Bytes, at: u64, id: [u8]) {
+    key.clear()
+    key.push_bytes(EXPIRES)
+    key.push_u64_be(at)
+    key.push_bytes(id)
+}
+
+/// Whether the list is complete for the snapshot that transaction `txn` left.
+priv fn expiry_listed(t: lmdb.ReadTxn, dbs: Dbs, txn: u64) -> bool fails { lmdb.Error } {
+    let .Some(stamp) = t.get(dbs.metadata, EXPIRY_STAMP)? else { return false }
+    stamp.len() == 16 && std.bytes.load_u64_le(stamp, 0) == txn
+        && std.bytes.load_u64_le(stamp, 8) == t.len(dbs.ci)?
+}
+
+/// Declares the list complete as the writer leaves it.
+priv fn stamp_expiry(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
+    let value = std.bytes.Bytes.with_capacity(16)
+    value.push_u64_le(w.as_read().id())
+    value.push_u64_le(w.as_read().len(dbs.ci)?)
+    w.put(dbs.metadata, EXPIRY_STAMP, value.view_of())?
+}
+
+/// The keys of the list for the events expired at `now`, or for all of them.
+priv fn expiry_keys(t: lmdb.ReadTxn, dbs: Dbs, now: u64) -> Vec<Vec<u8>> fails { lmdb.Error } {
+    let from: Vec<u8> = EXPIRES.to_vec()
+    let to = std.bytes.Bytes.with_capacity(16)
+    to.push_bytes(EXPIRES)
+    to.push_u64_be(now)
+    // The bound is exclusive and every key of `now` is longer than it.
+    to.resize(to.len() + 33, 0xff)
+    let cursor = t.cursor(dbs.metadata, from: .Some(move from), to: .Some(to.into_vec()))
+    defer cursor.close()
+    let out: Vec<Vec<u8>> = []
+    while cursor.next(t)? is .Some(entry) { out.push(entry.key.to_vec()) }
+    out
+}
+
+/// The keys the list has to hold, in its order, from the stored events.
+priv fn expiring_keys(t: lmdb.ReadTxn, dbs: Dbs) -> Vec<Vec<u8>> fails { lmdb.Error } {
+    let out: Vec<Vec<u8>> = []
+    let key = std.bytes.Bytes.new()
+    let cursor = t.cursor(dbs.events)
+    defer cursor.close()
+    while cursor.next(t)? is .Some(entry) {
+        // The other keys of the main database are the names of the named ones.
+        if entry.key.len() != 32 || !names_expiration(entry.value) { continue }
+        let e = decode_record(entry.value, entry.key)?
+        if expiry_of(e) is .Some(at) {
+            expiry_key(mut key, at, entry.key)
+            out.push(key.view_of().to_vec())
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn write_expiry(mut w: lmdb.WriteTxn, dbs: Dbs, keys: [Vec<u8>]) fails { lmdb.Error } {
+    for old in expiry_keys(w.as_read(), dbs, std.u64.MAX)? { let _ = w.delete(dbs.metadata, old.view_of())? }
+    for key in keys { w.put(dbs.metadata, key.view_of(), "")? }
+}
+
+/// Makes the list complete before a writer changes anything, reading every event when another
+/// writer got in between. True when it had to.
+priv fn list_expiry(mut w: lmdb.WriteTxn, dbs: Dbs) -> bool fails { lmdb.Error } {
+    if expiry_listed(w.as_read(), dbs, w.as_read().id() - 1)? { return false }
+    let keys = expiring_keys(w.as_read(), dbs)?
+    write_expiry(mut w, dbs, keys.view_of())?
+    true
+}
+
+/// Rewrites a list that differs from what the events say it has to hold.
+priv fn mend_expiry(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
+    let keys = expiring_keys(w.as_read(), dbs)?
+    if expiry_keys(w.as_read(), dbs, std.u64.MAX)? != keys { write_expiry(mut w, dbs, keys.view_of())? }
+}
+
+/// Whether counting in `t` may use the list. A compacting copy numbers transactions anew, and a
+/// stamp can then match by chance, so a matching stamp is believed only from the snapshot on that
+/// this process has compared with the events: `checked` is its transaction ID, `u64.MAX` for none.
+/// An older snapshot compares for itself.
+priv fn list_trusted(t: lmdb.ReadTxn, dbs: Dbs, checked: std.sync.Atomic<u64>) -> bool fails { lmdb.Error } {
+    if !expiry_listed(t, dbs, t.id())? {
+        checked.store(std.u64.MAX, .Release)
+        return false
+    }
+    let from = checked.load(.Acquire)
+    if t.id() >= from { return true }
+    let same = expiry_keys(t, dbs, std.u64.MAX)? == expiring_keys(t, dbs)?
+    if same { checked.store(t.id(), .Release) }
+    same
+}
+
 /// Removes every event, index entry and record.
 priv fn clear_all(mut w: lmdb.WriteTxn, dbs: Dbs) fails { lmdb.Error } {
     // Clearing the main database removes every named one with it.
@@ -146,6 +248,10 @@ priv fn index_event(mut w: lmdb.WriteTxn, dbs: Dbs, e: EventView, mut key: std.b
     set_index(mut w, dbs.akc, .AuthorKind(pubkey_of(e), e.kind), e, mut key, remove)?
     set_index(mut w, dbs.ac, .Author(pubkey_of(e)), e, mut key, remove)?
     set_index(mut w, dbs.kc, .Kind(e.kind), e, mut key, remove)?
+    if expiry_of(e) is .Some(at) {
+        expiry_key(mut key, at, id_of(e))
+        set_entry(mut w, dbs.metadata, key.view_of(), "", remove)?
+    }
     for i in 0..tag_count(e) {
         let .Some(f) = tag_at(e, i) else { continue }
         if f.len < 2 { continue }

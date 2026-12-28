@@ -50,7 +50,7 @@ More programs are in [`examples/`](../../examples); in a clone, `blood run examp
 
 ## What is in it
 
-- `nostr.Event`, `nostr.Draft`, `nostr.Keys`, `nostr.Tags`, `nostr.Filter`, `nostr.ClientMessage` and `nostr.RelayMessage`: the protocol of NIP-01. Parsing does not verify: call `Event.verify`.
+- `nostr.Event`, `nostr.Draft`, `nostr.Keys`, `nostr.Tags`, `nostr.Filter`, `nostr.ClientMessage` and `nostr.RelayMessage`: the protocol of NIP-01. Parsing does not verify: call `Event.verify`, or keep a `nostr.Verifier` when many events come in, which remembers each author's prepared key.
 - `nostr.tokenize` splits the text of a note into links, `nostr:` URIs, hashtags and text.
 - Most NIPs have a `nostr.nipNN` namespace, for instance `nostr.nip19.Profile`, `nostr.nip19.Event` and `nostr.nip19.Address`. Some extend the core types directly, such as NIP-50's `nostr.Filter.search`.
 - JSON is `std.json.encode` and `std.json.decode`.

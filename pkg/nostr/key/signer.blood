@@ -49,11 +49,152 @@ impl Show for Signer.Error {
 
 priv fn wipe_locked(move keys: std.sync.Mutex<Keys>) { keys.into_inner().wipe() }
 
-/// Signs with keys in memory, which are wiped when the `provide` is left.
+/// How many peers [[Signer.Local]] keeps the NIP-44 conversation key of.
+priv const KEPT_PEERS: u64 = 256
+/// How many received payloads it remembers, to tell a sender who writes again from the one-off key of
+/// a gift wrap.
+priv const SEEN_SENDERS: u64 = 1024
+
+priv struct KeptKey { peer: PublicKey, key: [u8; 32], used: u64 }
+
+/// A sender whose key is not kept, and the hash of the payload that showed them.
+@derive(Copy)
+priv struct Sighting { sender: PublicKey, payload: u64 }
+
+/// The conversation keys of the peers last talked to. A linear value fits in no `cache.Lru`, so
+/// the bytes are kept here, where each can be overwritten in place.
+priv struct Peers {
+    /// Never grows past its first allocation, which would leave copies of keys behind.
+    kept: Vec<KeptKey>
+    /// Counts the uses, to tell which key was used longest ago.
+    uses: u64
+    /// The latest senders without a kept key, filled round and round. Public values only.
+    seen: Vec<Sighting>
+    /// The place in `seen` to overwrite next, once it is full.
+    next: u64
+}
+
+priv fn new_peers() -> Peers { Peers { kept: Vec.with_capacity(KEPT_PEERS), uses: 0, seen: [], next: 0 } }
+
+/// A copy of the key of `peer`, for use outside the lock.
+priv fn Peers.get(mut p: Peers, peer: PublicKey) -> Option<nostr.nip44.ConversationKey> {
+    for i in 0..p.kept.len() {
+        if p.kept[i].peer != peer { continue }
+        p.uses += 1
+        p.kept[i].used = p.uses
+        let copy = p.kept[i].key
+        let key = nostr.nip44.ConversationKey.from_bytes(mut copy) catch {
+            // The only failure is a length other than 32.
+            _ => assert false
+        }
+        return .Some(move key)
+    }
+    .None
+}
+
+/// Keeps the key of `peer`, unless it is there already, in place of the one used longest ago.
+priv fn Peers.put(mut p: Peers, peer: PublicKey, key: nostr.nip44.ConversationKey) {
+    let oldest: u64 = 0
+    for i in 0..p.kept.len() {
+        if p.kept[i].peer == peer { return }
+        if p.kept[i].used < p.kept[oldest].used { oldest = i }
+    }
+    p.uses += 1
+    let slot = KeptKey { peer, key: [0; 32], used: p.uses }
+    let at = if p.kept.len() < KEPT_PEERS {
+        p.kept.push(slot)
+        p.kept.len() - 1
+    } else {
+        std.mem.volatile_zero(mut p.kept[oldest].key)
+        p.kept[oldest] = slot
+        oldest
+    }
+    let _ = std.slice.copy_bytes(mut p.kept[at].key, key.expose_bytes())
+}
+
+/// Notes a payload of `sender` that opened under `key`, and keeps the key if another one opened
+/// before: the same payload again, as several relays deliver it, does not count.
+priv fn Peers.received(mut p: Peers, sender: PublicKey, payload: u64, key: nostr.nip44.ConversationKey) {
+    for i in 0..p.seen.len() {
+        if p.seen[i].sender != sender { continue }
+        if p.seen[i].payload != payload { p.put(sender, key) }
+        return
+    }
+    let sighting = Sighting { sender, payload }
+    if p.seen.len() < SEEN_SENDERS {
+        p.seen.push(sighting)
+    } else {
+        p.seen[p.next] = sighting
+        p.next = (p.next + 1) % SEEN_SENDERS
+    }
+}
+
+priv fn Peers.wipe(mut p: Peers) {
+    for i in 0..p.kept.len() { std.mem.volatile_zero(mut p.kept[i].key) }
+    p.kept.clear()
+}
+
+priv fn wipe_peers(move peers: std.sync.Mutex<Peers>) {
+    let p = peers.into_inner()
+    p.wipe()
+}
+
+priv fn encrypt_nip44(
+    keys: std.sync.Mutex<Keys>,
+    peers: std.sync.Mutex<Peers>,
+    recipient: PublicKey,
+    plaintext: str,
+) -> str needs { std.sys.Random } fails { nostr.nip44.Error } {
+    let nonce = nostr.nip44.random_nonce()?
+    let kept = peers.with { mut p => p.get(recipient) }
+    let key = match move kept {
+        .Some(key) => move key
+        .None => {
+            let derived = keys.with { k => nostr.nip44.ConversationKey.derive(k, recipient)? }
+            peers.with { mut p => p.put(recipient, derived) }
+            move derived
+        }
+    }
+    let payload = try key.encrypt(plaintext, nonce)
+    key.wipe()
+    payload?
+}
+
+/// A sender is kept once a second payload of theirs has opened, so that neither made-up senders nor
+/// the one-off keys of gift wraps push out real peers.
+priv fn decrypt_nip44(
+    keys: std.sync.Mutex<Keys>,
+    peers: std.sync.Mutex<Peers>,
+    sender: PublicKey,
+    payload: str,
+) -> str fails { nostr.nip44.Error } {
+    let kept = peers.with { mut p => p.get(sender) }
+    if move kept is .Some(key) {
+        let text = try key.decrypt(payload)
+        key.wipe()
+        return text?
+    }
+    let derived = try { keys.with { k => nostr.nip44.ConversationKey.derive(k, sender)? } }
+    // A payload that is wrong in itself is reported before a key that is, as NIP-44 does it.
+    let .Ok(key) = move derived else { return keys.with { k => nostr.nip44.decrypt(k, sender, payload)? } }
+    let text = try key.decrypt(payload)
+    if text is .Ok(_) {
+        let fingerprint = Hash.hash(payload)
+        peers.with { mut p => p.received(sender, fingerprint, key) }
+    }
+    key.wipe()
+    text?
+}
+
+/// Signs with keys in memory. It keeps the NIP-44 conversation keys of the peers it last wrote to
+/// or heard from more than once, so that they cost no further key agreement. All are wiped when
+/// the `provide` is left.
 pub layer Signer.Local(move keys: Keys): Signer needs { std.sys.Clock, std.sys.Random } {
     // A linear value is not shareable between workers by itself.
     let locked: std.sync.Mutex<Keys> = std.sync.Mutex.new(move keys)
     defer wipe_locked(move locked)
+    let peers: std.sync.Mutex<Peers> = std.sync.Mutex.new(new_peers())
+    defer wipe_peers(move peers)
 
     fn public_key() -> PublicKey { locked.with { k => k.public_key() } }
 
@@ -66,14 +207,14 @@ pub layer Signer.Local(move keys: Keys): Signer needs { std.sys.Clock, std.sys.R
     fn encrypt(recipient: PublicKey, plaintext: str, cipher: Cipher) -> str fails { Signer.Error } {
         match cipher {
             .Nip04 => try { locked.with { k => nostr.nip04.encrypt(k, recipient, plaintext)? } } catch { e => fail Signer.Error.Nip04 { cause: e } }
-            .Nip44 => try { locked.with { k => nostr.nip44.encrypt(k, recipient, plaintext)? } } catch { e => fail Signer.Error.Nip44 { cause: e } }
+            .Nip44 => try { encrypt_nip44(locked, peers, recipient, plaintext)? } catch { e => fail Signer.Error.Nip44 { cause: e } }
         }
     }
 
     fn decrypt(sender: PublicKey, payload: str, cipher: Cipher) -> str fails { Signer.Error } {
         match cipher {
             .Nip04 => try { locked.with { k => nostr.nip04.decrypt(k, sender, payload)? } } catch { e => fail Signer.Error.Nip04 { cause: e } }
-            .Nip44 => try { locked.with { k => nostr.nip44.decrypt(k, sender, payload)? } } catch { e => fail Signer.Error.Nip44 { cause: e } }
+            .Nip44 => try { decrypt_nip44(locked, peers, sender, payload)? } catch { e => fail Signer.Error.Nip44 { cause: e } }
         }
     }
 }

@@ -166,7 +166,7 @@ priv fn one_too_big(store: State) needs { std.sys.Clock, std.sys.Fs, std.sys.Ran
     assert saved(done[0])
     assert done[1] is .Failed(_)
     assert saved(done[2])
-    assert store.env.read { t => count_of(t, store.dbs, nostr.Filter {}, 0)? }? == 2
+    assert store.env.read { t => count_of(t, store.dbs, nostr.Filter {}, 0, false)? }? == 2
 }
 
 test "an operation that cannot be written fails alone in its group" {
