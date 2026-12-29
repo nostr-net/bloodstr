@@ -1,0 +1,37 @@
+namespace nostr.nip27
+
+priv const PROFILE: str = "nprofile1qqszclxx9f5haga8sfjjrulaxncvkfekj097t6f3pu65f86rvg49ehqj6f9dh"
+priv const AUTHOR: str = "2c7cc62a697ea3a7826521f3fd34f0cb273693cbe5e9310f35449f43622a5cdc"
+
+test "the NIP-27 profile mention is read from the content" {
+    let content = "hello nostr:$PROFILE"
+    let found = mentions(content)
+    assert found.len() == 1
+    let .Profile(profile) = found[0] else { assert false }
+    assert profile.pubkey.to_hex() == AUTHOR
+}
+
+test "mentions become p and q tags" {
+    let note = nostr.EventId.from_hex("d94a3f4dd87b9a3b0bed183b32e916fa29c8020107845d1752d72697fe5309a5")?
+    let content = "see nostr:${note.to_bech32()} and nostr:npub14f8usejl26twx0dhuxjh9cas7keav9vr0v8nvtwtrjqx3vycc76qqh9nsy"
+    let written = tags(content)
+    assert written.len() == 2
+    assert written.at(0).name() == "q"
+    assert written.at(0).value() == .Some(note.to_hex())
+    assert written.at(1).name() == "p"
+    assert written.at(1).value() == .Some("aa4fc8665f5696e33db7e1a572e3b0f5b3d615837b0f362dcb1c8068b098c7b4")
+}
+
+test "a broken mention is skipped" {
+    assert mentions("hello nostr:npub1notavalidentity").is_empty()
+    assert mentions("plain text").is_empty()
+}
+
+test "tagging a draft keeps the tags it already has" {
+    let draft = nostr.Draft { kind: .TextNote, content: "hello nostr:$PROFILE", tags: nostr.Tags.from_rows([["t", "blood"]])? }
+    tag(mut draft)
+    assert draft.tags.len() == 2
+    assert draft.tags.at(0).name() == "t"
+    assert draft.tags.at(1).name() == "p"
+    assert draft.tags.at(1).value() == .Some(AUTHOR)
+}

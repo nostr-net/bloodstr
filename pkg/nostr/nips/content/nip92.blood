@@ -1,0 +1,111 @@
+/// NIP-92: media attachments metadata (`imeta`).
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/92.md>
+namespace nostr.nip92
+
+/// One media URL and the fields of its `imeta` tag.
+@derive(Eq, Show)
+pub struct Attachment {
+    pub url: nostr.Url
+    /// The MIME type, in lowercase when it parses.
+    pub mime_type: Option<str> = .None
+    pub hash: Option<nostr.Sha256Hash> = .None
+    pub original_hash: Option<nostr.Sha256Hash> = .None
+    pub size: Option<u64> = .None
+    pub dimensions: Option<nostr.image.Dimensions> = .None
+    pub blurhash: Option<str> = .None
+    pub alt: Option<str> = .None
+    pub summary: Option<str> = .None
+    pub fallbacks: Vec<nostr.Url> = []
+    /// Fields this library does not name, in the order they were read.
+    pub extra: Vec<(str, str)> = []
+}
+
+/// Reads one `imeta` tag. The tag needs a `url` and at least one other field.
+pub fn Attachment.parse(tag: nostr.Tag) -> Attachment fails { nostr.Error } {
+    if tag.name() != "imeta" { fail nostr.Error.UnknownTag { name: tag.name().to_owned() } }
+    if tag.len() < 3 { fail nostr.Error.InvalidTag { name: "imeta" } }
+    let fields = read_fields(tag)?
+    let .Some(address) = field(fields.view_of(), "url") else { fail nostr.Error.MissingTag { name: "url" } }
+    let url = nostr.Url.parse(address) catch { _ => fail nostr.Error.InvalidTag { name: "url" } }
+    let attachment = Attachment { url }
+    let extras: Vec<(str, str)> = []
+    for (name, value) in fields {
+        match name {
+            "url" => {}
+            "m" => attachment.mime_type = .Some(normalized_mime(value))
+            "x" => attachment.hash = (try nostr.Sha256Hash.from_hex(value)).ok()
+            "ox" => attachment.original_hash = (try nostr.Sha256Hash.from_hex(value)).ok()
+            "size" => attachment.size = (try std.num.parse_u64(value)).ok()
+            "dim" => attachment.dimensions = (try nostr.image.Dimensions.parse(value)).ok()
+            "blurhash" => attachment.blurhash = .Some(value.clone())
+            "alt" => attachment.alt = .Some(value.clone())
+            "summary" => attachment.summary = .Some(value.clone())
+            "fallback" => {
+                if (try nostr.Url.parse(value)) is .Ok(fallback) { attachment.fallbacks.push(fallback) }
+            }
+            _ => extras.push((name.clone(), value.clone()))
+        }
+    }
+    attachment.extra = move extras
+    attachment
+}
+
+impl nostr.ToTag for Attachment {
+    fn write_tag(x: Attachment, mut w: nostr.Tag.Writer) {
+        w.push("imeta")
+        w.push("url ${x.url.as_str()}")
+        if x.mime_type is .Some(mime) { w.push("m $mime") }
+        if x.hash is .Some(hash) { w.push("x ${hash.to_hex()}") }
+        if x.original_hash is .Some(hash) { w.push("ox ${hash.to_hex()}") }
+        if x.size is .Some(size) { w.push("size $size") }
+        if x.dimensions is .Some(dimensions) { w.push("dim $dimensions") }
+        if x.blurhash is .Some(blurhash) { w.push("blurhash $blurhash") }
+        if x.alt is .Some(alt) { w.push("alt $alt") }
+        if x.summary is .Some(summary) { w.push("summary $summary") }
+        for fallback in x.fallbacks { w.push("fallback ${fallback.as_str()}") }
+        for (name, value) in x.extra { w.push("$name $value") }
+    }
+}
+
+/// The valid `imeta` tags of `event`. A tag whose URL is not in the content is kept: a reader
+/// may still use it, as NIP-92 allows a client to ignore it.
+pub fn attachments(event: nostr.Event) -> Vec<Attachment> {
+    let found: Vec<Attachment> = []
+    for i in 0..event.tags.len() {
+        let parsed = try Attachment.parse(event.tags.at(i))
+        if move parsed is .Ok(attachment) { found.push(attachment) }
+    }
+    found
+}
+
+/// The attachment whose URL equals `url`.
+pub fn attachment_of(event: nostr.Event, url: str) -> Option<Attachment> {
+    for attachment in attachments(event) { if attachment.url.as_str() == url { return .Some(attachment.clone()) } }
+    .None
+}
+
+priv fn read_fields(tag: nostr.Tag) -> Vec<(str, str)> fails { nostr.Error } {
+    let fields: Vec<(str, str)> = []
+    for i in 1..tag.len() {
+        let text = tag.field(i)?
+        let space = text.find(" ") catch { _ => fail nostr.Error.InvalidTag { name: "imeta" } }
+        if space == 0 || space + 1 == text.len() { fail nostr.Error.InvalidTag { name: "imeta" } }
+        fields.push((text[..space].clone(), text[space + 1..].clone()))
+    }
+    fields
+}
+
+priv fn field(fields: [(str, str)], name: str) -> Option<str> {
+    for (key, value) in fields { if key == name { return .Some(value.clone()) } }
+    .None
+}
+
+priv fn normalized_mime(text: str) -> str {
+    if (try text.find("/")) is .Err(_) { return text.clone() }
+    let end = text.find(";") ?? text.len()
+    let normalized = ""
+    for i in 0..end { normalized.push_byte(std.text.ascii_lower(text.byte(i)) & 127) }
+    normalized.push(text[end..])
+    normalized
+}

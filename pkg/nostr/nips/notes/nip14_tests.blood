@@ -1,0 +1,21 @@
+namespace nostr.nip14
+
+test "a subject is read, written and kept on a reply" {
+    let draft = nostr.Draft { kind: .TextNote, content: "hello" }
+    set(mut draft, "A beautiful subject")
+    let event = nostr.internal.event_of(draft)
+    assert subject(event) == .Some("A beautiful subject")
+    assert reply("A beautiful subject") == "Re: A beautiful subject"
+    assert reply("Re: A beautiful subject") == "Re: A beautiful subject"
+}
+
+test "an empty subject is absent" {
+    let tags = nostr.Tags.from_rows([["subject", ""]])?
+    assert subject(nostr.internal.event_of(nostr.Draft { kind: .TextNote, tags })).is_none()
+}
+
+test "setting a subject replaces the earlier one" {
+    let draft = nostr.Draft { kind: .TextNote, tags: nostr.Tags.from_rows([["t", "blood"], ["subject", "old"]])? }
+    set(mut draft, "new")
+    assert draft.tags == nostr.Tags.from_rows([["subject", "new"], ["t", "blood"]])?
+}

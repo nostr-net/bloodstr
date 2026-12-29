@@ -15,6 +15,13 @@ priv fn sample_rows() -> Vec<Vec<str>> {
     ]
 }
 
+test "append copies a tag" {
+    let tags = Tags.from_rows([["t", "blood"]])?
+    let copy = Tags.new()
+    copy.append(tags.at(0))
+    assert copy == tags
+}
+
 test "tags round trip through rows" {
     let rows = sample_rows()
     let tags = Tags.from_rows(rows.view_of())?

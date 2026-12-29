@@ -1,0 +1,25 @@
+/// NIP-36: sensitive content and content warnings.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/36.md>
+namespace nostr.nip36
+
+/// Whether the event asks readers to approve its content before it is shown.
+pub fn is_sensitive(event: nostr.Event) -> bool { event.tags.find("content-warning").is_some() }
+
+/// The reason of the first `content-warning` tag. An empty reason is still a warning: the tag
+/// without a value yields `.Some("")`.
+pub fn warning(event: nostr.Event) -> Option<str> {
+    let tag = event.tags.find("content-warning")?
+    .Some((tag.value() ?? "").to_owned())
+}
+
+/// Marks `draft` as sensitive. An empty `reason` writes the tag without a value.
+pub fn set(mut draft: nostr.Draft, reason: str = "") {
+    let tags = nostr.Tags.new()
+    if reason.is_empty() { tags.push_row(["content-warning"]) } else { tags.push_row(["content-warning", reason]) }
+    for i in 0..draft.tags.len() {
+        let tag = draft.tags.at(i)
+        if tag.name() != "content-warning" { tags.append(tag) }
+    }
+    draft.tags = move tags
+}

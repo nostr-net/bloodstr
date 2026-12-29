@@ -1,0 +1,34 @@
+namespace nostr.nip84
+
+priv const AUTHOR: str = "00000001505e7e48927046e9bbaa728b1f3b511227e2200c578d6e6bb0c77eb9"
+priv const ID: str = "a3ce0a22c5c25e5a41a17004d38ed2aa8f815dda918c92400c6b611c41acbc78"
+
+test "a highlight writes its source, authors and context" {
+    let highlight = Highlight {
+        content: "the highlighted sentence",
+        events: [nostr.nip19.Event { id: nostr.EventId.from_hex(ID)? }],
+        people: [Person { pubkey: nostr.PublicKey.from_hex(AUTHOR)?, role: .Some(.Author) }],
+        context: .Some("the surrounding paragraph"),
+        comment: .Some("worth keeping"),
+    }
+    let draft = highlight.to_draft()
+    assert draft.kind == .Highlight
+    assert draft.content == "the highlighted sentence"
+    assert draft.tags == nostr.Tags.from_rows([
+        ["e", ID],
+        ["p", AUTHOR, "", "author"],
+        ["context", "the surrounding paragraph"],
+        ["comment", "worth keeping"],
+    ])?
+    assert Highlight.parse(nostr.internal.event_of(draft))? == highlight
+}
+
+test "a role in the relay field is still a role" {
+    let tags = nostr.Tags.from_rows([["p", AUTHOR, "editor"]])?
+    let highlight = Highlight.parse(nostr.internal.event_of(nostr.Draft { kind: .Highlight, content: "x", tags }))?
+    assert highlight.people == [Person { pubkey: nostr.PublicKey.from_hex(AUTHOR)?, role: .Some(.Editor) }]
+}
+
+test "the wrong kind is refused" {
+    assert (try Highlight.parse(nostr.internal.event_of(nostr.Draft { kind: .TextNote }))) is .Err(.WrongKind { .. })
+}

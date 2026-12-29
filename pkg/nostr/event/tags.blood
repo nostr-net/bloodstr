@@ -91,6 +91,12 @@ pub fn Tags.push_row(mut t: Tags, fields: [view str]) {
     end_row(mut t)
 }
 
+/// Appends a copy of `tag`.
+pub fn Tags.append(mut t: Tags, tag: Tag) {
+    for i in 0..tag.len() { t.fields.push(tag.get(i) ?? "") }
+    end_row(mut t)
+}
+
 /// Removes the last tag, if any.
 pub fn Tags.pop(mut t: Tags) {
     if t.rows.is_empty() { return }
