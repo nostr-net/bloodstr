@@ -1,6 +1,6 @@
 # Contributing
 
-You need Blood 0.0.25 (`BLOOD_VERSION` in [ci.yml](.github/workflows/ci.yml)); run `blood pkg fetch` once after cloning.
+You need Blood 0.0.25; run `blood pkg fetch` once after cloning.
 
 ## Checks
 
