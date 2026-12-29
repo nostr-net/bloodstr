@@ -1,0 +1,72 @@
+namespace nostr.nip92
+
+priv const URL: str = "https://nostr.build/i/my-image.jpg"
+priv const HASH: str = "1aea8e98e0e5d969b7124f553b88dfae47d1f00472ea8c0dbf4ac4577d39ef02"
+
+test "the NIP-92 example tag is read" {
+    let tags = nostr.Tags.from_rows([[
+        "imeta",
+        "url $URL",
+        "m image/jpeg",
+        "blurhash eVF$^OI:|M{o#*0-nNFxakD-?xVM}WEWB%iNKxvR-oetmo#R-aen$",
+        "dim 3024x4032",
+        "alt A scenic photo overlooking the coast of Costa Rica",
+        "x $HASH",
+        "fallback https://nostrcheck.me/alt1.jpg",
+        "fallback https://void.cat/alt1.jpg",
+    ]])?
+    let attachment = Attachment.parse(tags.at(0))?
+    assert attachment.url.as_str() == URL
+    assert attachment.mime_type == .Some("image/jpeg")
+    assert attachment.dimensions == .Some(nostr.image.Dimensions { width: 3024, height: 4032 })
+    assert attachment.alt == .Some("A scenic photo overlooking the coast of Costa Rica")
+    assert attachment.hash == .Some(nostr.Sha256Hash.from_hex(HASH)?)
+    assert attachment.fallbacks.len() == 2
+}
+
+test "an attachment writes the fields it holds" {
+    let attachment = Attachment {
+        url: nostr.Url.parse(URL)?,
+        mime_type: .Some("image/jpeg"),
+        dimensions: .Some(nostr.image.Dimensions { width: 3024, height: 4032 }),
+        alt: .Some("coast"),
+    }
+    let tags = nostr.Tags.new()
+    tags.push(attachment.clone())
+    assert tags.at(0).to_vec() == ["imeta", "url $URL", "m image/jpeg", "dim 3024x4032", "alt coast"]
+    assert Attachment.parse(tags.at(0))? == attachment
+}
+
+test "a tag without a url or a second field is refused" {
+    let missing = nostr.Tags.from_rows([["imeta", "m image/jpeg", "alt x"]])?
+    assert (try Attachment.parse(missing.at(0))) is .Err(.MissingTag { .. })
+    let bare = nostr.Tags.from_rows([["imeta", "url $URL"]])?
+    assert (try Attachment.parse(bare.at(0))) is .Err(.InvalidTag { .. })
+}
+
+test "attachments of an event keep the valid tags" {
+    let event = nostr.internal.event_of(nostr.Draft {
+        kind: .TextNote,
+        content: "see $URL",
+        tags: nostr.Tags.from_rows([
+            ["imeta", "url $URL", "m IMAGE/JPEG"],
+            ["imeta", "url"],
+            ["t", "photo"],
+        ])?,
+    })
+    let found = attachments(event)
+    assert found.len() == 1
+    assert found[0].mime_type == .Some("image/jpeg")
+    assert attachment_of(event, URL) is .Some(_)
+}
+
+test "profile imeta matches the picture URL" {
+    let picture = "https://blossom.example/1f2e.jpg"
+    let event = nostr.internal.event_of(nostr.Draft {
+        kind: .Metadata,
+        content: "{\"name\":\"luna\",\"picture\":\"$picture\"}",
+        tags: nostr.Tags.from_rows([["imeta", "url $picture", "m image/jpeg", "dim 400x400"]])?,
+    })
+    let found = attachment_of(event, picture)
+    assert found is .Some(attachment) && attachment.dimensions == .Some(nostr.image.Dimensions { width: 400, height: 400 })
+}

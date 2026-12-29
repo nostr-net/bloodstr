@@ -147,6 +147,24 @@ priv fn tags_match(queries: [TagQuery], tags: Tags) -> bool {
     false
 }
 
+/// Whether `text` holds `needle`, ignoring case. An empty needle matches nothing.
+priv fn folded_contains(text: str, needle: str) -> bool {
+    if needle.is_empty() { return false }
+    (try std.text.find_fold_from(text, needle, 0)) is .Ok(_)
+}
+
+/// NIP-50: the content, else the value of a `title`, `description`, `subject` or `name` tag.
+priv fn search_matches(event: Event, needle: str) -> bool {
+    if folded_contains(event.content, needle) { return true }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        let name = tag.name()
+        if name != "title" && name != "description" && name != "subject" && name != "name" { continue }
+        if tag.value() is .Some(value) && folded_contains(value, needle) { return true }
+    }
+    false
+}
+
 /// Whether the event passes the filter.
 pub fn Filter.Matcher.matches(m: Filter.Matcher, event: Event) -> bool {
     if m.ids is .Some(ids) && !ids.contains(event.id.bytes) { return false }
@@ -155,6 +173,6 @@ pub fn Filter.Matcher.matches(m: Filter.Matcher, event: Event) -> bool {
     if m.since is .Some(since) && event.created_at < since { return false }
     if m.until is .Some(until) && event.created_at > until { return false }
     if !tags_match(m.tags.view_of(), event.tags) { return false }
-    if m.search is .Some(text) { return (try std.text.find_fold_from(event.content, text, 0)) is .Ok(_) }
+    if m.search is .Some(text) { return search_matches(event, text) }
     true
 }

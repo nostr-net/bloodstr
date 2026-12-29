@@ -416,7 +416,8 @@ pub fn check_wide_filter() needs { nostr.Store, std.sys.Clock, std.sys.Random, s
     std.test.assert_msg(std.sys.Clock.now() - start < 1_000_000_000, "thousands of authors and kinds answer within a second")
 }
 
-/// NIP-50 as far as every searching store agrees: a substring of the content, ignoring case.
+/// NIP-50 as far as every searching store agrees: a substring of the content or of a `title`,
+/// `description`, `subject` or `name` tag, ignoring case. An empty search matches nothing.
 pub fn check_search() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.test.Asserts }
     fails { nostr.Error, nostr.Store.Error }
 {
@@ -424,12 +425,13 @@ pub fn check_search() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.te
     defer a.wipe()
     let b = keys()?
     defer b.wipe()
+    let titled = nostr.Tags.from_rows([["d", "my-id-a"], ["title", "Hidden Title"], ["summary", "not searched"]])?
     let events = [
         note(a, "Text Note A", 1000)?,
         note(b, "Text Note B", 1001)?,
         sign(a, nostr.Draft { kind: .Metadata, content: "{\"name\":\"account-a\",\"display_name\":\"Account A\"}" })?,
         sign(b, nostr.Draft { kind: .Metadata, content: "{\"name\":\"account-b\",\"display_name\":\"Account B\"}" })?,
-        addressed(a, .Custom(33333), "my-id-a", "", 1002)?,
+        sign(a, nostr.Draft { kind: .Custom(33333), content: "", tags: titled, created_at: .Some(nostr.Timestamp.from_secs(1002)) })?,
     ]
     for event in events { std.test.assert_msg(save(event)? is .Stored, "events are stored") }
     std.test.assert_eq("search finds a phrase", count(nostr.Filter { search: .Some("Account A") })?, 1)
@@ -437,6 +439,9 @@ pub fn check_search() needs { nostr.Store, std.sys.Clock, std.sys.Random, std.te
     std.test.assert_eq("search finds every match", count(nostr.Filter { search: .Some("text note") })?, 2)
     std.test.assert_eq("search does not stem words", count(nostr.Filter { search: .Some("notes") })?, 0)
     std.test.assert_eq("search misses what is not there", count(nostr.Filter { search: .Some("hola") })?, 0)
+    std.test.assert_eq("search finds a title tag", count(nostr.Filter { search: .Some("hidden title") })?, 1)
+    std.test.assert_eq("search leaves other tags alone", count(nostr.Filter { search: .Some("not searched") })?, 0)
+    std.test.assert_eq("an empty search matches nothing", count(nostr.Filter { search: .Some("") })?, 0)
 }
 
 /// NIP-62. The store's configured relay URL must be `relay_url`.

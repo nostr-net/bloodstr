@@ -1,0 +1,41 @@
+/// NIP-27: inline references of profiles and events in readable content.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/27.md>
+namespace nostr.nip27
+
+/// The NIP-19 entities named by `nostr:` URIs in `content`, in the order they appear. A URI that
+/// does not decode is skipped, as a reader skips a broken mention.
+pub fn mentions(content: str) -> Vec<nostr.nip19.Entity> {
+    let found: Vec<nostr.nip19.Entity> = []
+    let tokens = nostr.tokenize(content)
+    while tokens.next() is .Some(token) {
+        if token is .Nostr(entity) { found.push(entity.clone()) }
+    }
+    found
+}
+
+/// The `p` and `q` tags of the mentions in `content`. Profile mentions become `p` tags so that
+/// the mentioned user can be notified; event and address mentions become NIP-18 `q` tags.
+pub fn tags(content: str) -> nostr.Tags {
+    let tags = nostr.Tags.new()
+    for entity in mentions(content) { push_mention(mut tags, entity) }
+    tags
+}
+
+/// Appends the mention tags of `content` to `draft`, leaving tags that are already there.
+pub fn tag(mut draft: nostr.Draft) {
+    let mentions = tags(draft.content)
+    for i in 0..mentions.len() { draft.tags.append(mentions.at(i)) }
+}
+
+priv fn push_mention(mut tags: nostr.Tags, entity: nostr.nip19.Entity) {
+    match entity {
+        .PublicKey(pubkey) => tags.push(pubkey)
+        .Profile(profile) => {
+            tags.push(nostr.nip01.Tag.PublicKey { pubkey: profile.pubkey, relay: nostr.internal.first_relay(profile.relays) })
+        }
+        .EventId(id) => tags.push(nostr.nip18.Quote.Event(nostr.nip19.Event { id }))
+        .Event(event) => tags.push(nostr.nip18.Quote.Event(event.clone()))
+        .Address(address) => tags.push(nostr.nip18.Quote.Address(address.clone()))
+    }
+}

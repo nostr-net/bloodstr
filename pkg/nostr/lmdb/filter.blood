@@ -15,8 +15,8 @@ priv struct Query {
     tags: Vec<TagValues>
     since: u64
     until: u64
-    /// The NIP-50 text in ASCII lowercase.
-    search: Option<Vec<u8>>
+    /// The NIP-50 text as the client wrote it.
+    search: Option<str>
     limit: u64
 }
 
@@ -43,7 +43,7 @@ priv fn compile(filter: nostr.Filter) -> Query {
         since: match filter.since { .Some(t) => t.secs, .None => 0 }
         until: match filter.until { .Some(t) => t.secs, .None => std.u64.MAX }
         search: match filter.search {
-            .Some(text) => .Some([std.text.ascii_lower(text.byte(i)) for i in 0..text.len()])
+            .Some(text) => .Some(text.clone())
             .None => .None
         }
         limit: filter.limit ?? std.u64.MAX
@@ -97,22 +97,26 @@ priv fn tags_match(tags: [TagValues], e: EventView) -> bool {
     false
 }
 
-/// Whether `content` contains the ASCII-lowercase `query`, ignoring ASCII case. Nothing contains
-/// the empty query.
-priv fn contains_folded(content: [u8], query: [u8]) -> bool {
-    if query.is_empty() || query.len() > content.len() { return false }
-    let first: u8 = query[0]
-    for at in 0..content.len() - query.len() + 1 {
+/// Whether `content` contains `query`, ignoring case. Nothing contains the empty query.
+priv fn contains_folded(content: [u8], query: str) -> bool {
+    if query.is_empty() { return false }
+    let text = try std.text.from_utf8_slice(content)
+    if move text is .Ok(decoded) { return (try std.text.find_fold_from(decoded, query, 0)) is .Ok(_) }
+    // Stored bytes that are not UTF-8 still match ASCII letters without regard to case.
+    if query.len() > content.len() { return false }
+    let needle = [std.text.ascii_lower(query.byte(i)) for i in 0..query.len()]
+    let first: u8 = needle[0]
+    for at in 0..content.len() - needle.len() + 1 {
         if std.text.ascii_lower(content[at]) != first { continue }
         let n: u64 = 1
-        while n < query.len() && std.text.ascii_lower(content[at + n]) == query[n] { n += 1 }
-        if n == query.len() { return true }
+        while n < needle.len() && std.text.ascii_lower(content[at + n]) == needle[n] { n += 1 }
+        if n == needle.len() { return true }
     }
     false
 }
 
 /// NIP-50: the content, else the value of a `title`, `description`, `subject` or `name` tag.
-priv fn search_match(e: EventView, query: [u8]) -> bool {
+priv fn search_match(e: EventView, query: str) -> bool {
     if contains_folded(content_of(e), query) { return true }
     for i in 0..tag_count(e) {
         let .Some(f) = tag_at(e, i) else { continue }
@@ -139,6 +143,6 @@ priv fn matches(q: Query, e: EventView) -> bool {
     if !wanted(q.kinds, e.kind) { return false }
     if e.created_at < q.since || e.created_at > q.until { return false }
     if !tags_match(q.tags.view_of(), e) { return false }
-    if q.search is .Some(text) { return search_match(e, text.view_of()) }
+    if q.search is .Some(text) { return search_match(e, text) }
     true
 }

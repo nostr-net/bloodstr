@@ -1,0 +1,26 @@
+/// NIP-14: the `subject` tag of a text event.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/14.md>
+namespace nostr.nip14
+
+/// The subject of `event`, if it has a non-empty `subject` tag.
+pub fn subject(event: nostr.Event) -> Option<str> {
+    let value = event.tags.value("subject")?
+    if value.is_empty() { .None } else { .Some(value.to_owned()) }
+}
+
+/// Writes or replaces the `subject` tag of `draft`.
+pub fn set(mut draft: nostr.Draft, subject: str) {
+    let tags = nostr.Tags.new()
+    tags.push_row(["subject", subject])
+    for i in 0..draft.tags.len() {
+        let tag = draft.tags.at(i)
+        if tag.name() != "subject" { tags.append(tag) }
+    }
+    draft.tags = move tags
+}
+
+/// The subject of a reply: `Re:` in front, unless it is already there.
+pub fn reply(subject: str) -> str {
+    if subject.starts_with("Re:") || subject.starts_with("re:") { subject.clone() } else { "Re: $subject" }
+}

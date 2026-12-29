@@ -1,0 +1,121 @@
+/// NIP-84: highlights.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/84.md>
+namespace nostr.nip84
+
+/// Who a `p` tag names on a highlight.
+@derive(Copy, Eq, Show)
+pub enum Role { Author, Editor, Mention }
+
+pub fn Role.as_str(r: Role) -> view str {
+    match r { .Author => "author", .Editor => "editor", .Mention => "mention" }
+}
+
+pub fn Role.parse(text: str) -> Option<Role> {
+    match text {
+        "author" => .Some(.Author)
+        "editor" => .Some(.Editor)
+        "mention" => .Some(.Mention)
+        _ => .None
+    }
+}
+
+/// A person named by a highlight.
+@derive(Eq, Show)
+pub struct Person {
+    pub pubkey: nostr.PublicKey
+    pub relay: Option<nostr.RelayUrl> = .None
+    pub role: Option<Role> = .None
+}
+
+/// A highlight (kind 9802). The content is the highlighted text.
+@derive(Eq, Show)
+pub struct Highlight {
+    pub content: str = ""
+    /// Nostr events the highlight comes from.
+    pub events: Vec<nostr.nip19.Event> = []
+    pub addresses: Vec<nostr.nip19.Address> = []
+    /// Structured sources (NIP-73 `i` tags).
+    pub sources: Vec<nostr.nip73.ExternalId> = []
+    /// Other references: a URL or text. The highlighted source URL is written with `source`.
+    pub links: Vec<str> = []
+    pub people: Vec<Person> = []
+    /// Surrounding text, when the highlight is a subset of a paragraph.
+    pub context: Option<str> = .None
+    /// A quote highlight's comment.
+    pub comment: Option<str> = .None
+}
+
+pub fn Highlight.to_draft(h: Highlight) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    for event in h.events {
+        tags.push(nostr.nip01.Tag.Event { id: event.id, relay: nostr.internal.first_relay(event.relays), author: event.author })
+    }
+    for address in h.addresses {
+        if address.address.is_valid() {
+            tags.push(nostr.nip01.Tag.Address { address: address.address.clone(), relay: nostr.internal.first_relay(address.relays) })
+        }
+    }
+    for source in h.sources {
+        let id = "$source"
+        tags.push_row(["i", id])
+    }
+    for link in h.links { tags.push_row(["r", link]) }
+    for person in h.people {
+        let hex = person.pubkey.to_hex()
+        match (person.relay, person.role) {
+            (.Some(relay), .Some(role)) => tags.push_row(["p", hex, relay.as_str(), role.as_str()])
+            (.Some(relay), .None) => tags.push_row(["p", hex, relay.as_str()])
+            (.None, .Some(role)) => tags.push_row(["p", hex, "", role.as_str()])
+            (.None, .None) => tags.push_row(["p", hex])
+        }
+    }
+    if h.context is .Some(context) { tags.push_row(["context", context]) }
+    if h.comment is .Some(comment) { tags.push_row(["comment", comment]) }
+    nostr.Draft { kind: .Highlight, content: h.content.clone(), tags }
+}
+
+/// Invalid references are skipped.
+pub fn Highlight.parse(event: nostr.Event) -> Highlight fails { nostr.Error } {
+    if event.kind != .Highlight { fail nostr.Error.WrongKind { expected: .Highlight, found: event.kind } }
+    let highlight = Highlight { content: event.content.clone() }
+    for i in 0..event.tags.len() {
+        let tag = event.tags.at(i)
+        match tag.name() {
+            "e" => {
+                let parsed = try nostr.internal.event_pointer(tag, 3)
+                if move parsed is .Ok(found) { highlight.events.push(found) }
+            }
+            "a" => {
+                let parsed = try nostr.internal.address_pointer(tag)
+                if move parsed is .Ok(found) { highlight.addresses.push(found) }
+            }
+            "i" => {
+                if tag.value() is .Some(value) {
+                    let parsed = try nostr.nip73.ExternalId.parse(value.to_owned())
+                    if move parsed is .Ok(found) { highlight.sources.push(found) }
+                }
+            }
+            "r" => if tag.value() is .Some(value) && !value.is_empty() { highlight.links.push(value.to_owned()) }
+            "p" => {
+                if (try tag.public_key(1)) is .Ok(pubkey) {
+                    highlight.people.push(Person {
+                        pubkey,
+                        relay: nostr.internal.relay_hint(tag, 2),
+                        role: match tag.optional(3) {
+                            .Some(role) => Role.parse(role.to_owned())
+                            .None => match tag.optional(2) {
+                                .Some(role) => Role.parse(role.to_owned())
+                                .None => .None
+                            }
+                        },
+                    })
+                }
+            }
+            "context" => if highlight.context.is_none() { highlight.context = tag.value().map { move v => v.to_owned() } }
+            "comment" => if highlight.comment.is_none() { highlight.comment = tag.value().map { move v => v.to_owned() } }
+            _ => {}
+        }
+    }
+    highlight
+}

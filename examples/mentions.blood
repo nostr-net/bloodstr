@@ -1,0 +1,26 @@
+/// Reads NIP-27 mentions from a note and writes the tags that notify them.
+namespace examples.mentions
+
+pub fn main() fails { nostr.Error, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let profile = "nprofile1qqszclxx9f5haga8sfjjrulaxncvkfekj097t6f3pu65f86rvg49ehqj6f9dh"
+        let draft = nostr.Draft { kind: .TextNote, content: "hello nostr:$profile" }
+        nostr.nip27.tag(mut draft)
+        for entity in nostr.nip27.mentions(draft.content) {
+            std.sys.Stdio.write_out("mention ${nostr.nip19.encode(entity)?}\n")?
+        }
+        for i in 0..draft.tags.len() {
+            std.sys.Stdio.write_out("tag ${draft.tags.at(i).name()}\n")?
+        }
+    }
+}
+
+test "a mention becomes a p tag" {
+    let draft = nostr.Draft {
+        kind: .TextNote,
+        content: "hello nostr:nprofile1qqszclxx9f5haga8sfjjrulaxncvkfekj097t6f3pu65f86rvg49ehqj6f9dh",
+    }
+    nostr.nip27.tag(mut draft)
+    assert nostr.nip27.mentions(draft.content).len() == 1
+    assert draft.tags.len() == 1 && draft.tags.at(0).name() == "p"
+}

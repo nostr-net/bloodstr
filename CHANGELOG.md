@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- NIP-50 search matches the same fields in every store, in `Filter.Matcher` and in live relay
+  delivery: the content and the `title`, `description`, `subject` and `name` tags. An empty
+  search matches nothing.
+- NIP-14 subjects, NIP-27 mentions, NIP-36 content warnings, NIP-78 application data, NIP-84
+  highlights and NIP-92 `imeta` attachments.
+
 First version:
 
 - Events, keys, tags, filters, relay messages and 50+ NIPs.

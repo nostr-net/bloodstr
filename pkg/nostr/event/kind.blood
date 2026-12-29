@@ -69,6 +69,8 @@ pub enum Kind {
     GitStatusDraft
     /// Wallet Service Info (kind: 13194) <https://github.com/nostr-protocol/nips/blob/master/47.md>
     WalletConnectInfo
+    /// Application-specific Data (kind: 78) <https://github.com/nostr-protocol/nips/blob/master/78.md>
+    ApplicationData
     /// Reporting (kind: 1984) <https://github.com/nostr-protocol/nips/blob/master/56.md>
     Reporting
     /// Label (kind: 1985) <https://github.com/nostr-protocol/nips/blob/master/32.md>
@@ -283,6 +285,7 @@ pub fn Kind.from_u16(kind: u16) -> Kind {
         1632 => .GitStatusClosed
         1633 => .GitStatusDraft
         13194 => .WalletConnectInfo
+        78 => .ApplicationData
         1984 => .Reporting
         1985 => .Label
         9000 => .GroupPutUser
@@ -409,6 +412,7 @@ pub fn Kind.to_u16(kind: Kind) -> u16 {
         .GitStatusClosed => 1632
         .GitStatusDraft => 1633
         .WalletConnectInfo => 13194
+        .ApplicationData => 78
         .Reporting => 1984
         .Label => 1985
         .GroupPutUser => 9000

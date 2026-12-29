@@ -1,0 +1,57 @@
+/// NIP-78: application-specific data.
+///
+/// <https://github.com/nostr-protocol/nips/blob/master/78.md>
+namespace nostr.nip78
+
+/// An addressable record (kind 30078). `identifier` is the `d` tag: an app name, a context, or
+/// any other string the app chooses.
+@derive(Eq, Show)
+pub struct Data {
+    pub identifier: str
+    pub content: str = ""
+    /// Tags other than `d`.
+    pub tags: nostr.Tags = nostr.Tags.new()
+}
+
+/// A normal event (kind 78) for apps that store many records of one type.
+@derive(Eq, Show)
+pub struct Note {
+    pub content: str = ""
+    pub tags: nostr.Tags = nostr.Tags.new()
+}
+
+pub fn Data.to_draft(d: Data) -> nostr.Draft {
+    let tags = nostr.Tags.new()
+    tags.push_row(["d", d.identifier])
+    for i in 0..d.tags.len() {
+        let tag = d.tags.at(i)
+        if tag.name() != "d" { tags.append(tag) }
+    }
+    nostr.Draft { kind: .ApplicationSpecificData, content: d.content.clone(), tags }
+}
+
+pub fn Data.parse(event: nostr.Event) -> Data fails { nostr.Error } {
+    if event.kind != .ApplicationSpecificData {
+        fail nostr.Error.WrongKind { expected: .ApplicationSpecificData, found: event.kind }
+    }
+    let .Some(identifier) = event.tags.identifier() else { fail nostr.Error.MissingTag { name: "d" } }
+    Data { identifier: identifier.to_owned(), content: event.content.clone(), tags: without_d(event.tags) }
+}
+
+pub fn Note.to_draft(n: Note) -> nostr.Draft {
+    nostr.Draft { kind: .ApplicationData, content: n.content.clone(), tags: n.tags.clone() }
+}
+
+pub fn Note.parse(event: nostr.Event) -> Note fails { nostr.Error } {
+    if event.kind != .ApplicationData { fail nostr.Error.WrongKind { expected: .ApplicationData, found: event.kind } }
+    Note { content: event.content.clone(), tags: event.tags.clone() }
+}
+
+priv fn without_d(tags: nostr.Tags) -> nostr.Tags {
+    let kept = nostr.Tags.new()
+    for i in 0..tags.len() {
+        let tag = tags.at(i)
+        if tag.name() != "d" { kept.append(tag) }
+    }
+    kept
+}

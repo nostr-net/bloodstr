@@ -1,0 +1,35 @@
+namespace nostr.nip36
+
+test "a content-warning tag marks the event" {
+    let draft = nostr.Draft { kind: .TextNote, content: "sensitive" }
+    set(mut draft, "spoilers")
+    let event = nostr.internal.event_of(draft)
+    assert is_sensitive(event)
+    assert warning(event) == .Some("spoilers")
+    assert draft.tags == nostr.Tags.from_rows([["content-warning", "spoilers"]])?
+}
+
+test "a warning without a reason is still a warning" {
+    let draft = nostr.Draft { kind: .TextNote }
+    set(mut draft)
+    let event = nostr.internal.event_of(draft)
+    assert is_sensitive(event)
+    assert warning(event) == .Some("")
+}
+
+test "an event without the tag is not sensitive" {
+    let event = nostr.internal.event_of(nostr.Draft { kind: .TextNote, content: "plain" })
+    assert !is_sensitive(event)
+    assert warning(event).is_none()
+}
+
+test "the NIP-36 example tags are read" {
+    let tags = nostr.Tags.from_rows([
+        ["t", "hastag"],
+        ["L", "content-warning"],
+        ["l", "reason", "content-warning"],
+        ["content-warning", "optional reason"],
+    ])?
+    let event = nostr.internal.event_of(nostr.Draft { kind: .TextNote, tags })
+    assert warning(event) == .Some("optional reason")
+}

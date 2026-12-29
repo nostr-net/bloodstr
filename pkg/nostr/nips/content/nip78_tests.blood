@@ -1,0 +1,27 @@
+namespace nostr.nip78
+
+test "an addressable record writes its identifier" {
+    let data = Data { identifier: "app/settings", content: "{\"theme\":\"dark\"}", tags: nostr.Tags.from_rows([["t", "settings"]])? }
+    let draft = data.to_draft()
+    assert draft.kind == .ApplicationSpecificData
+    assert draft.tags == nostr.Tags.from_rows([["d", "app/settings"], ["t", "settings"]])?
+    assert Data.parse(nostr.internal.event_of(draft))? == data
+}
+
+test "an addressable record needs a d tag" {
+    let bare = nostr.internal.event_of(nostr.Draft { kind: .ApplicationSpecificData, content: "x" })
+    assert (try Data.parse(bare)) is .Err(.MissingTag { .. })
+}
+
+test "a normal record keeps its tags" {
+    let note = Note { content: "row", tags: nostr.Tags.from_rows([["d", "inbox"], ["t", "mail"]])? }
+    let draft = note.to_draft()
+    assert draft.kind == .ApplicationData
+    assert Note.parse(nostr.internal.event_of(draft))? == note
+}
+
+test "the wrong kind is refused" {
+    let event = nostr.internal.event_of(nostr.Draft { kind: .TextNote })
+    assert (try Data.parse(event)) is .Err(.WrongKind { .. })
+    assert (try Note.parse(event)) is .Err(.WrongKind { .. })
+}
